@@ -164,6 +164,21 @@ impl Worker {
     pub(super) fn send(&self, job: Job) -> bool {
         self.commands.send(job).is_ok()
     }
+
+    /// A worker without a connection: the test feeds its events and reads
+    /// the jobs it is sent.
+    #[cfg(test)]
+    pub(super) fn fake() -> (Self, mpsc::Sender<Event>, async_mpsc::UnboundedReceiver<Job>) {
+        let (commands, jobs) = async_mpsc::unbounded_channel();
+        let (events_tx, events) = mpsc::channel();
+        let (cancel, _) = tokio::sync::oneshot::channel();
+        let worker = Self {
+            commands,
+            events,
+            _cancel: cancel,
+        };
+        (worker, events_tx, jobs)
+    }
 }
 
 async fn run(

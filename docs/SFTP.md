@@ -1,11 +1,11 @@
 # Standalone SFTP
 
 Select **SFTP** in the standalone OptiVNC window and enter a server, SSH port
-and username. On the first connection compare the SHA-256 fingerprint with
-the one from your server administrator before choosing **Trust and connect**.
-OptiVNC remembers the verified fingerprint for that host and port and refuses
-a later mismatch. **Save profile** stores the endpoint and remote path. To
-store the password separately in the operating system keyring, select
+and username, or pick a saved host and account (see below). On the first
+connection compare the SHA-256 fingerprint with the one from your server
+administrator before choosing **Trust and connect**. OptiVNC remembers the
+verified fingerprint for that host and port and refuses a later mismatch.
+To store the password separately in the operating system keyring, select
 **Remember password** before connecting.
 
 Use the local and remote path fields or double-click a folder to navigate.
@@ -17,6 +17,95 @@ folders when they are empty. Transfers show progress by selected item.
 Each connection has a tab, a worker, and its own file selection. Tabs can be
 detached and docked. VNC and SFTP sessions remain open when switching
 workspaces.
+
+## Saved hosts
+
+The VNC and SFTP workspaces share one list of saved hosts. A host has a
+nickname, a host name, a VNC port, an optional SFTP port and any number of
+SFTP accounts. Each account has a username, a remote folder that opens after
+connecting and an optional local folder for the local pane.
+
+- **VNC**: **Saved connections** fills the host and VNC port. **Save as…**
+  stores the host under a nickname; overwriting a nickname changes only its
+  VNC address and keeps its SFTP accounts. If the host name changes, the
+  SFTP port and accounts stay with the old host name, on a new entry for
+  the old address (for example "Office (2)").
+- **SFTP**: **Saved hosts** fills the server, the SFTP port and the host's
+  first account; **Account** switches between its accounts, offers accounts
+  from your [rules](RULES.md), and starts a **New account…**. Edit
+  **Remote folder** and **Local folder** (or take both from the panes with
+  **Use current folders**), then **Save** to store the account on the host.
+  Folders are kept exactly as typed, including leading or trailing spaces;
+  a blank remote folder means `/`. Save adds the account to the selected host
+  only if that host already uses this server and SFTP port (or has no SFTP
+  port or accounts yet); otherwise it goes to the saved host using that
+  server and port, or to a new host. Saving never changes the SFTP port
+  of a host that already has accounts.
+  **Remove account** removes the selected username from the host, and is
+  available while the form shows that host's server and SFTP port.
+- A host without an SFTP port uses the port from the rules, else 22.
+
+Deleting a host (🗑 in VNC, **Delete host** in SFTP) asks for confirmation
+and removes it from both workspaces. Only the host the prompt showed is
+deleted: if it was removed, or replaced by another host under the same
+nickname, before you confirm, nothing is deleted and a message says so. Saved passwords stay in the system
+keyring and trusted host keys are kept, so connecting to the same address
+again still works without retyping them.
+
+Passwords are stored as before: VNC passwords under the keyring service
+`optivnc` (`host:port`), SFTP passwords under `optivnc_sftp`
+(`user@host:port`). The list is stored in the `hosts` setting. On the
+first start of this version, the separate lists of earlier versions are
+merged into it: every saved VNC connection becomes a host, and every SFTP
+profile becomes an account of the first host with the same name (case
+ignored) that already reaches that SFTP port, through its own port, your
+rules or the default 22. Failing that, it goes to the only host with that
+name if it has no SFTP port or accounts yet. Otherwise it becomes a host of
+its own with VNC port 5900 (or the port your rules derive). In each case
+the profile's SFTP port is stored on the host, so later changes to the
+rules do not move migrated accounts. Nothing is dropped, and the merge
+happens only once.
+
+Each host has a stable internal id. It stays the same when the host is
+renamed, and when a host name change splits the host it stays with the
+entry that keeps the SFTP accounts. Open SFTP tabs and delete prompts refer
+to hosts by this id. Hosts stored without an id get one when loaded.
+
+The old `saved_connections` setting is still written after every change,
+for applications that embed OptiVNC. It lists only hosts with a saved VNC
+connection: hosts migrated from `saved_connections` and hosts saved from
+the VNC workspace. Hosts created from SFTP (migrated SFTP profiles with no
+matching VNC host, or **Save** in SFTP for a new server) appear in the
+shared host list but are not exported, because their VNC port is only a
+guess; saving a VNC connection under such a host's nickname makes it a
+VNC host. Hosts stored by a build without this distinction count as VNC
+hosts, as that build exported all of them.
+
+## Switching between VNC and SFTP
+
+A connected VNC session offers **Open SFTP to this host**, and selecting
+**SFTP** in the top bar does the same while the VNC session is connected.
+OptiVNC looks up the saved host for that VNC address and uses its SFTP port
+and first account; without a saved host or account it uses the
+[rules](RULES.md), then port 22. An SFTP tab already connected to (or set up
+for) that address and account is reused; otherwise the empty tab or a new
+tab is filled in. If the keyring has a password for the account, the tab
+connects at once; otherwise the password field is focused. The host key is
+verified as for any connection, including the first-use prompt.
+
+A connected SFTP tab offers **Open VNC to this host**, and selecting **VNC**
+in the top bar does the same. OptiVNC uses the VNC port of the saved host
+the tab was opened with (from **Saved hosts**, **Save** or the VNC switch)
+while that host still uses this server and SFTP port, else the first saved
+host that does. If that host was created from SFTP, or there is none, it
+uses the rules' reverse mapping, else 5900. A VNC session
+already connected to, or connecting to, that address is only brought to the
+front. Otherwise an idle VNC tab showing that address is focused, the
+current form is filled in if it is idle, or a new VNC tab opens when the
+current one is busy. It connects only if the keyring has a password for that
+address, or has it marked as needing no password while no password is
+typed. Otherwise the password field is focused and a typed password is left
+for you to send.
 
 ## Flutter integration
 

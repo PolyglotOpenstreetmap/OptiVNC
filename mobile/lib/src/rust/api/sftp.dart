@@ -9,7 +9,7 @@ import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart';
 import 'package:freezed_annotation/freezed_annotation.dart' hide protected;
 part 'sftp.freezed.dart';
 
-// These functions are ignored because they are not marked as `pub`: `connected`
+// These functions are ignored because they are not marked as `pub`: `connected`, `until_closed`
 // These types are ignored because they are neither used by any `pub` functions nor (for structs and enums) marked `#[frb(unignore)]`: `PinCheck`
 // These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `check`, `fmt`, `from`
 
@@ -34,7 +34,9 @@ abstract class SftpSession implements RustOpaqueInterface {
 
   Future<void> createDir({required String remotePath});
 
-  /// Close the connection. Calls made after closing report `SessionClosed`.
+  /// Close the connection, abandoning any operation in progress. That
+  /// operation and every later call, including another `disconnect`, report
+  /// `SessionClosed`.
   Future<void> disconnect();
 
   /// Download to a new local file; an existing destination is left intact.

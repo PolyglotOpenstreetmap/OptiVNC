@@ -1,4 +1,10 @@
-use super::{InitialSettings, OptiVncApp, sftp_ui};
+use std::path::{Path, PathBuf};
+
+use egui::RichText;
+
+use super::{APP_ID, InitialSettings, OptiVncApp, sftp_ui};
+use crate::hosts::{DEFAULT_SFTP_PORT, DEFAULT_VNC_PORT, HostList, rule_accounts, same_host};
+use crate::rules::{Port, RULES_FILE, Rules};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Workspace {
@@ -10,42 +16,515 @@ pub(super) struct DesktopApp {
     vnc: OptiVncApp,
     sftp: sftp_ui::Workspace,
     workspace: Workspace,
+    rules: Rules,
+    /// Where `rules.toml` is read from; `None` where eframe has no storage
+    /// folder.
+    rules_path: Option<PathBuf>,
+    /// Latest rules load or import outcome, and whether it is an error.
+    rules_status: Option<(String, bool)>,
+    /// A validated file waiting for confirmation to replace the current one.
+    rules_replace: Option<PathBuf>,
+}
+
+/// `rules.toml` in the folder eframe keeps OptiVNC's settings in.
+fn rules_path() -> Option<PathBuf> {
+    eframe::storage_dir(APP_ID).map(|folder| folder.join(RULES_FILE))
+}
+
+/// Load the rules; any problem leaves no rules and a message to show.
+fn load_rules(path: Option<&Path>) -> (Rules, Option<(String, bool)>) {
+    let Some(path) = path else {
+        return (
+            Rules::default(),
+            Some((
+                "This system has no settings folder for a rules file.".into(),
+                true,
+            )),
+        );
+    };
+    match Rules::load(path) {
+        Ok(rules) => (rules, None),
+        Err(error) => (
+            Rules::default(),
+            Some((format!("Rules not loaded: {error}"), true)),
+        ),
+    }
+}
+
+/// Where VNC → SFTP goes for the VNC endpoint `host:port`: the saved host's
+/// SFTP port and first account, else what the rules derive, else port 22
+/// and no account.
+fn sftp_target(hosts: &HostList, rules: &Rules, host: &str, port: u16) -> sftp_ui::Target {
+    let profile = hosts.find_vnc(host, port);
+    let sftp_port = match profile {
+        Some(profile) => profile.effective_sftp_port(rules),
+        None => rules
+            .sftp_port_for_vnc(host, port)
+            .map_or(DEFAULT_SFTP_PORT, |(port, _)| port),
+    };
+    // Looked up for the VNC endpoint, like the account filled in; the SFTP
+    // form keeps offering them while it stays on this endpoint.
+    let suggested = rule_accounts(rules, host, Port::Vnc(port));
+    let account = profile
+        .and_then(|profile| profile.accounts.first().cloned())
+        .or_else(|| suggested.first().cloned());
+    sftp_ui::Target {
+        host: host.to_string(),
+        port: sftp_port,
+        account,
+        host_id: profile.map(|profile| profile.id),
+        suggested,
+    }
+}
+
+/// Where SFTP → VNC goes: the saved VNC endpoint of the host the tab is
+/// associated with (by id, so a rename or split cannot redirect it), while
+/// that host still reaches this SFTP endpoint; else of the first saved host
+/// that does. A host created from SFTP has no saved VNC endpoint, so then,
+/// as without any host, the rules' reverse mapping applies, else port 5900.
+fn vnc_endpoint(hosts: &HostList, rules: &Rules, sftp: &sftp_ui::Endpoint) -> (String, u16) {
+    let associated = sftp
+        .host_id
+        .and_then(|id| hosts.get_id(id))
+        .filter(|profile| {
+            same_host(&profile.host, &sftp.host) && profile.effective_sftp_port(rules) == sftp.port
+        });
+    let profile = associated.or_else(|| hosts.find_sftp(&sftp.host, sftp.port, rules));
+    if let Some(profile) = profile.filter(|profile| profile.vnc_saved) {
+        return (profile.host.clone(), profile.vnc_port);
+    }
+    let port = rules
+        .vnc_port_for_sftp(&sftp.host, sftp.port)
+        .map_or(DEFAULT_VNC_PORT, |(port, _)| port);
+    (sftp.host.clone(), port)
 }
 
 impl DesktopApp {
     pub(super) fn new(cc: &eframe::CreationContext<'_>, initial: Option<InitialSettings>) -> Self {
+        let rules_path = rules_path();
+        let (rules, rules_status) = load_rules(rules_path.as_deref());
+        let mut vnc = OptiVncApp::with_rules(cc, initial, &rules);
+        vnc.enable_sftp_switch();
         Self {
             sftp: sftp_ui::Workspace::new(cc.storage),
-            vnc: OptiVncApp::new(cc, initial),
+            vnc,
             workspace: Workspace::Vnc,
+            rules,
+            rules_path,
+            rules_status,
+            rules_replace: None,
+        }
+    }
+
+    fn open_sftp(&mut self, ctx: &egui::Context, host: &str, port: u16) {
+        let target = sftp_target(self.vnc.hosts(), &self.rules, host, port);
+        self.sftp.open(ctx, target);
+        self.workspace = Workspace::Sftp;
+    }
+
+    fn open_vnc(&mut self, endpoint: &sftp_ui::Endpoint) {
+        let (host, port) = vnc_endpoint(self.vnc.hosts(), &self.rules, endpoint);
+        // Leaves a session already connected to that endpoint untouched.
+        self.vnc.show_endpoint(&host, port);
+        self.workspace = Workspace::Vnc;
+    }
+
+    /// The user flipped the workspace toggle: follow the connected host.
+    fn switched(&mut self, ctx: &egui::Context, to: Workspace) {
+        match to {
+            Workspace::Sftp => {
+                if let Some((host, port)) = self
+                    .vnc
+                    .connected_endpoint()
+                    .map(|(host, port)| (host.to_string(), port))
+                {
+                    self.open_sftp(ctx, &host, port);
+                }
+            }
+            Workspace::Vnc => {
+                if let Some(endpoint) = self.sftp.connected_endpoint() {
+                    self.open_vnc(&endpoint);
+                }
+            }
+        }
+    }
+
+    fn rules_controls(&mut self, ui: &mut egui::Ui) {
+        let location = self
+            .rules_path
+            .as_ref()
+            .map_or_else(|| "unavailable".into(), |path| path.display().to_string());
+        if ui
+            .button("Import rules…")
+            .on_hover_text(format!(
+                "Validate a rules file and copy it to {location}. See docs/RULES.md."
+            ))
+            .clicked()
+        {
+            self.pick_rules();
+        }
+        match &self.rules_status {
+            Some((message, true)) => {
+                ui.add(
+                    egui::Label::new(RichText::new(message).color(ui.visuals().error_fg_color))
+                        .truncate(),
+                )
+                .on_hover_text(message);
+            }
+            Some((message, false)) => {
+                ui.add(egui::Label::new(RichText::new(message).weak()).truncate())
+                    .on_hover_text(&location);
+            }
+            None if !self.rules.is_empty() => {
+                ui.weak(format!("{} rule(s)", self.rules.len()))
+                    .on_hover_text(&location);
+            }
+            None => {}
+        }
+    }
+
+    fn pick_rules(&mut self) {
+        let Some(destination) = self.rules_path.clone() else {
+            self.rules_status = Some((
+                "This system has no settings folder for a rules file.".into(),
+                true,
+            ));
+            return;
+        };
+        let Some(source) = rfd::FileDialog::new()
+            .add_filter("Rules", &["toml"])
+            .pick_file()
+        else {
+            return;
+        };
+        // Validate before asking anything, so a broken file is reported and
+        // never replaces a working one.
+        let checked = std::fs::read_to_string(&source)
+            .map_err(|error| format!("Cannot read {}: {error}", source.display()))
+            .and_then(|text| Rules::parse(&text));
+        if let Err(error) = checked {
+            self.rules_status = Some((format!("Not imported: {error}"), true));
+            return;
+        }
+        if destination.exists() {
+            self.rules_replace = Some(source);
+        } else {
+            self.import_rules(&source, &destination);
+        }
+    }
+
+    fn import_rules(&mut self, source: &Path, destination: &Path) {
+        match Rules::import(source, destination).and_then(|_| Rules::load(destination)) {
+            Ok(rules) => {
+                self.rules_status = Some((format!("Imported {} rule(s).", rules.len()), false));
+                self.rules = rules;
+            }
+            Err(error) => self.rules_status = Some((format!("Not imported: {error}"), true)),
+        }
+    }
+
+    fn rules_dialog(&mut self, ctx: &egui::Context) {
+        let (Some(source), Some(destination)) =
+            (self.rules_replace.clone(), self.rules_path.clone())
+        else {
+            return;
+        };
+        let mut replace = false;
+        let response = egui::Modal::new(egui::Id::unique("replace_rules")).show(ctx, |ui| {
+            ui.heading("Replace rules file?");
+            ui.label(format!(
+                "{} already exists. Replace it with {}?",
+                destination.display(),
+                source.display()
+            ));
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                replace = ui.button("Replace").clicked();
+                if ui.button("Cancel").clicked() {
+                    ui.close();
+                }
+            });
+        });
+        if replace {
+            self.rules_replace = None;
+            self.import_rules(&source, &destination);
+        } else if response.should_close() {
+            self.rules_replace = None;
         }
     }
 }
 
 impl eframe::App for DesktopApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let before = self.workspace;
         egui::Panel::top("desktop_workspace").show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.selectable_value(&mut self.workspace, Workspace::Vnc, "VNC");
                 ui.selectable_value(&mut self.workspace, Workspace::Sftp, "SFTP");
+                ui.separator();
+                self.rules_controls(ui);
             });
         });
 
         let ctx = ui.ctx().clone();
+        if self.workspace != before {
+            self.switched(&ctx, self.workspace);
+        }
         self.sftp.poll(&ctx);
+        let rules = &self.rules;
         egui::CentralPanel::default().show(ui, |ui| match self.workspace {
             Workspace::Vnc => self.vnc.ui(ui),
             Workspace::Sftp => {
                 self.vnc.poll_session_events(&ctx);
                 self.vnc.show_detached_sessions(&ctx);
-                self.sftp.ui(ui);
+                self.sftp.ui(ui, self.vnc.hosts_mut(), rules);
             }
         });
-        self.sftp.show_detached(&ctx);
+        self.sftp
+            .show_detached(&ctx, self.vnc.hosts_mut(), &self.rules);
+
+        // Switch buttons clicked this frame; acting now (and repainting)
+        // shows the other workspace without waiting for more input.
+        if let Some((host, port)) = self.vnc.take_sftp_request() {
+            self.open_sftp(&ctx, &host, port);
+            ctx.request_repaint();
+        }
+        if let Some(endpoint) = self.sftp.take_vnc_request() {
+            self.open_vnc(&endpoint);
+            ctx.request_repaint();
+        }
+        self.rules_dialog(&ctx);
     }
 
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
         eframe::App::save(&mut self.vnc, storage);
         self.sftp.save(storage);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::hosts::{HostProfile, SftpAccount};
+
+    fn rules() -> Rules {
+        Rules::parse(
+            r#"
+[[rule]]
+name = "Example relay"
+hosts = ["relay.example.com"]
+vnc_port = "5####"
+sftp_port = "4####"
+[[rule.account]]
+username = "user"
+remote_dir = "/"
+"#,
+        )
+        .unwrap()
+    }
+
+    fn account(username: &str) -> SftpAccount {
+        SftpAccount {
+            username: username.into(),
+            remote_dir: "/srv".into(),
+            local_dir: String::new(),
+        }
+    }
+
+    #[test]
+    fn vnc_to_sftp_prefers_the_saved_host() {
+        let mut office = HostProfile::new("Office", "box.example.com", 5900);
+        office.sftp_port = Some(2222);
+        office.accounts = vec![account("alice"), account("bob")];
+        let hosts = HostList::from_hosts(vec![office]);
+        let target = sftp_target(&hosts, &rules(), "BOX.example.com", 5900);
+        assert_eq!(target.port, 2222);
+        assert_eq!(target.account.unwrap().username, "alice");
+        assert_eq!(target.host_id, Some(hosts.get("Office").unwrap().id));
+    }
+
+    #[test]
+    fn vnc_to_sftp_falls_back_to_rules_then_defaults() {
+        let hosts = HostList::from_hosts(vec![HostProfile::new("Dev", "relay.example.com", 51234)]);
+        let target = sftp_target(&hosts, &rules(), "relay.example.com", 51234);
+        assert_eq!(target.port, 41234);
+        assert_eq!(target.account.unwrap().username, "user");
+        // Unsaved endpoint: still the rules.
+        let target = sftp_target(&HostList::default(), &rules(), "relay.example.com", 55555);
+        assert_eq!((target.port, target.host_id), (45555, None));
+        // Nothing known at all.
+        let target = sftp_target(&HostList::default(), &rules(), "box.example.com", 5900);
+        assert_eq!(target.port, DEFAULT_SFTP_PORT);
+        assert!(target.account.is_none());
+    }
+
+    #[test]
+    fn sftp_to_vnc_resolution() {
+        let mut nas = HostProfile::new("NAS", "nas.example.com", 5901);
+        nas.sftp_port = Some(2200);
+        let hosts = HostList::from_hosts(vec![
+            nas,
+            HostProfile::new("Dev", "relay.example.com", 51234),
+        ]);
+        let endpoint = |host: &str, port| sftp_ui::Endpoint {
+            host: host.into(),
+            port,
+            username: "u".into(),
+            host_id: None,
+        };
+        let rules = rules();
+        assert_eq!(
+            vnc_endpoint(&hosts, &rules, &endpoint("nas.example.com", 2200)),
+            ("nas.example.com".into(), 5901)
+        );
+        assert_eq!(
+            vnc_endpoint(&hosts, &rules, &endpoint("relay.example.com", 41234)),
+            ("relay.example.com".into(), 51234)
+        );
+        assert_eq!(
+            vnc_endpoint(&hosts, &rules, &endpoint("relay.example.com", 47777)),
+            ("relay.example.com".into(), 57777)
+        );
+        assert_eq!(
+            vnc_endpoint(&hosts, &rules, &endpoint("other.example.com", 22)),
+            ("other.example.com".into(), DEFAULT_VNC_PORT)
+        );
+    }
+
+    fn endpoint(host_id: Option<u64>, port: u16) -> sftp_ui::Endpoint {
+        sftp_ui::Endpoint {
+            host: "box.example.com".into(),
+            port,
+            username: "u".into(),
+            host_id,
+        }
+    }
+
+    #[test]
+    fn sftp_to_vnc_prefers_the_associated_host() {
+        // Two devices on one name, both reaching SFTP port 22.
+        let hosts = HostList::from_hosts(vec![
+            HostProfile::new("First", "box.example.com", 5900),
+            HostProfile::new("Second", "box.example.com", 5901),
+        ]);
+        let second = hosts.get("Second").unwrap().id;
+        let rules = Rules::default();
+        assert_eq!(
+            vnc_endpoint(&hosts, &rules, &endpoint(Some(second), 22)).1,
+            5901
+        );
+        // Without, or with a stale association: the endpoint lookup.
+        assert_eq!(vnc_endpoint(&hosts, &rules, &endpoint(None, 22)).1, 5900);
+        assert_eq!(
+            vnc_endpoint(&hosts, &rules, &endpoint(Some(999), 22)).1,
+            5900
+        );
+        // An associated host that does not reach this port is not used.
+        assert_eq!(
+            vnc_endpoint(&hosts, &rules, &endpoint(Some(second), 2222)).1,
+            DEFAULT_VNC_PORT
+        );
+    }
+
+    #[test]
+    fn sftp_to_vnc_follows_the_association_through_a_host_name_change() {
+        let mut second = HostProfile::new("Second", "box.example.com", 5901);
+        second.accounts.push(account("alice"));
+        let mut hosts = HostList::from_hosts(vec![
+            HostProfile::new("First", "box.example.com", 5900),
+            second,
+        ]);
+        // A tab connected through "Second" holds its id.
+        let tab = endpoint(Some(hosts.get("Second").unwrap().id), 22);
+        // "Second" is overwritten with another box; its SFTP part is kept as
+        // "Second (2)" under the same id.
+        assert_eq!(
+            hosts.save_vnc("Second", "new.example.com", 5902).as_deref(),
+            Some("Second (2)")
+        );
+        assert_eq!(
+            vnc_endpoint(&hosts, &Rules::default(), &tab),
+            ("box.example.com".into(), 5901)
+        );
+    }
+
+    #[test]
+    fn sftp_only_hosts_use_the_rules_for_vnc() {
+        let mut hosts = HostList::default();
+        let id = hosts.save_sftp(None, "relay.example.com", 41234, account("u"), &rules());
+        assert!(!hosts.get_id(id).unwrap().vnc_saved);
+        let tab = sftp_ui::Endpoint {
+            host: "relay.example.com".into(),
+            port: 41234,
+            username: "u".into(),
+            host_id: Some(id),
+        };
+        assert_eq!(
+            vnc_endpoint(&hosts, &rules(), &tab),
+            ("relay.example.com".into(), 51234)
+        );
+        // Without rules: 5900, not the port guessed when it was created.
+        let mut hosts = HostList::default();
+        let id = hosts.save_sftp(None, "box.example.com", 22, account("u"), &Rules::default());
+        assert_eq!(
+            vnc_endpoint(&hosts, &Rules::default(), &endpoint(Some(id), 22)),
+            ("box.example.com".into(), DEFAULT_VNC_PORT)
+        );
+    }
+
+    #[test]
+    fn vnc_to_sftp_carries_all_rule_accounts_of_the_vnc_endpoint() {
+        // The first rule offers accounts for any VNC port but no SFTP port
+        // mapping; the second maps the port. An SFTP-port lookup would
+        // skip the first rule's accounts.
+        let rules = Rules::parse(
+            r#"
+[[rule]]
+name = "Accounts"
+hosts = ["relay.example.com"]
+sftp_port = "4####"
+[[rule.account]]
+username = "tech"
+[[rule.account]]
+username = "admin"
+
+[[rule]]
+name = "Ports"
+hosts = ["relay.example.com"]
+vnc_port = "5####"
+sftp_port = 2222
+[[rule.account]]
+username = "other"
+"#,
+        )
+        .unwrap();
+        let target = sftp_target(&HostList::default(), &rules, "relay.example.com", 51234);
+        assert_eq!(target.port, 2222);
+        assert_eq!(target.account.unwrap().username, "tech");
+        let names: Vec<_> = target
+            .suggested
+            .iter()
+            .map(|a| a.username.as_str())
+            .collect();
+        assert_eq!(names, ["tech", "admin"]);
+        assert_eq!(
+            rule_accounts(&rules, "relay.example.com", Port::Sftp(2222))[0].username,
+            "other"
+        );
+    }
+
+    #[test]
+    fn broken_rules_file_means_no_rules_and_an_error() {
+        let dir =
+            std::env::temp_dir().join(format!("optivnc-desktop-rules-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(RULES_FILE);
+        std::fs::write(&path, "[[rule]]\nname = \"A\"\nhosts = []\n").unwrap();
+        let (rules, status) = load_rules(Some(&path));
+        assert!(rules.is_empty());
+        assert!(status.is_some_and(|(message, error)| error && message.contains("hosts is empty")));
+        let (rules, status) = load_rules(Some(&dir.join("missing.toml")));
+        assert!(rules.is_empty() && status.is_none());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

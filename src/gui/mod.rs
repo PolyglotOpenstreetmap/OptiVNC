@@ -19,6 +19,9 @@ pub struct InitialSettings {
     pub auto_connect: bool,
 }
 
+/// eframe app id: names the settings folder (and with it `rules.toml`).
+pub(crate) const APP_ID: &str = "OptiVNC";
+
 pub fn run(initial: Option<InitialSettings>) -> anyhow::Result<()> {
     crate::keyring_pins::install();
     let options = eframe::NativeOptions {
@@ -29,7 +32,7 @@ pub fn run(initial: Option<InitialSettings>) -> anyhow::Result<()> {
         ..Default::default()
     };
     eframe::run_native(
-        "OptiVNC",
+        APP_ID,
         options,
         Box::new(move |cc| Ok(Box::new(desktop::DesktopApp::new(cc, initial)))),
     )

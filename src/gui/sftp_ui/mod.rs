@@ -8,12 +8,14 @@ use egui::{Color32, Context, Frame, Id, RichText, Ui};
 use serde::{Deserialize, Serialize};
 
 use crate::gui::session_windows;
+use crate::hosts::{HostList, HostProfile, SftpAccount, rule_accounts, same_host};
+use crate::rules::{Port, Rules};
 use crate::session_manager::{SessionId, SessionManager};
 use crate::ssh::SftpEntry;
 use worker::{Event, Job, Output, Worker};
 
 const CLIENT_ID: &str = concat!("SSH-2.0-OptiVNC_", env!("CARGO_PKG_VERSION"));
-const WORKSPACE_KEY: &str = "sftp_workspace";
+const WORKSPACE_KEY: &str = crate::hosts::SFTP_WORKSPACE_KEY;
 const VIEWPORT_NS: &str = "sftp";
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -44,8 +46,43 @@ impl Profile {
 
 #[derive(Default, Serialize, Deserialize)]
 struct Preferences {
+    /// Profiles of earlier versions. The shared host list took them over
+    /// (see `crate::hosts`); they are kept unchanged so a downgrade still
+    /// finds them, and never read otherwise.
+    #[serde(default)]
     profiles: Vec<Profile>,
     host_keys: BTreeMap<String, String>,
+}
+
+/// What a tab works with besides itself: the workspace's host-key pins and
+/// the host list and rules shared with the VNC workspace.
+struct Env<'a> {
+    prefs: &'a mut Preferences,
+    hosts: &'a mut HostList,
+    rules: &'a Rules,
+}
+
+/// An SFTP endpoint and login, as the VNC ↔ SFTP switch passes it around.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct Endpoint {
+    pub(super) host: String,
+    pub(super) port: u16,
+    pub(super) username: String,
+    /// Id of the saved host the tab is associated with; the caller checks
+    /// it still fits the endpoint before using it.
+    pub(super) host_id: Option<u64>,
+}
+
+/// Where the VNC → SFTP switch wants a tab.
+pub(super) struct Target {
+    pub(super) host: String,
+    pub(super) port: u16,
+    pub(super) account: Option<SftpAccount>,
+    /// Id of the saved host it came from, if any.
+    pub(super) host_id: Option<u64>,
+    /// Rule accounts found for the VNC endpoint, offered in the account
+    /// list while the form stays on this endpoint.
+    pub(super) suggested: Vec<SftpAccount>,
 }
 
 pub(super) struct Workspace {
@@ -81,21 +118,84 @@ impl Workspace {
         }
     }
 
-    pub(super) fn show_detached(&mut self, ctx: &Context) {
-        let preferences = &mut self.preferences;
+    /// The endpoint of the focused tab, while it is connected.
+    pub(super) fn connected_endpoint(&self) -> Option<Endpoint> {
+        let id = self.sessions.focused()?;
+        self.sessions.get(id)?.state.connected_endpoint()
+    }
+
+    /// The endpoint of a tab whose "Open VNC to this host" was clicked.
+    pub(super) fn take_vnc_request(&mut self) -> Option<Endpoint> {
+        self.sessions.iter_mut().find_map(|session| {
+            std::mem::take(&mut session.state.vnc_request)
+                .then(|| session.state.connected_endpoint())
+                .flatten()
+        })
+    }
+
+    /// Focus a tab for `target`: one already connected to (or set up for)
+    /// that endpoint and account is reused, else the focused blank tab or a
+    /// new one is filled in. Connects at once only when a password is saved
+    /// for the account; the host-key check runs as for any connection.
+    pub(super) fn open(&mut self, ctx: &Context, target: Target) {
+        let username = target.account.as_ref().map(|a| a.username.as_str());
+        let existing = self
+            .sessions
+            .ids()
+            .into_iter()
+            .filter(|id| {
+                self.sessions
+                    .get(*id)
+                    .is_some_and(|s| s.state.targets(&target.host, target.port, username))
+            })
+            .max_by_key(|id| self.sessions.get(*id).is_some_and(|s| s.state.connected));
+        let id = match existing {
+            Some(id) => {
+                if let Some(session) = self.sessions.get_mut(id) {
+                    session.state.associate(&target);
+                }
+                id
+            }
+            None => {
+                let blank = self
+                    .sessions
+                    .focused()
+                    .filter(|id| self.sessions.get(*id).is_some_and(|s| s.state.is_blank()));
+                let id = blank.unwrap_or_else(|| {
+                    self.sessions.open("", "New connection", Tab::new())
+                });
+                if let Some(session) = self.sessions.get_mut(id) {
+                    session.state.prefill(ctx, &target);
+                    session.title = session.state.title();
+                }
+                id
+            }
+        };
+        self.sessions.focus(id);
+        if let Some(session) = self.sessions.get_mut(id) {
+            session.state.connect_or_ask(ctx, &self.preferences);
+        }
+    }
+
+    pub(super) fn show_detached(&mut self, ctx: &Context, hosts: &mut HostList, rules: &Rules) {
+        let mut env = Env {
+            prefs: &mut self.preferences,
+            hosts,
+            rules,
+        };
         let outcome = session_windows::show_detached(
             ctx,
             VIEWPORT_NS,
             &mut self.sessions,
             [1150.0, 720.0],
-            |ui, id, tab| ui.push_id(id, |ui| tab.ui(ui, id, preferences)).inner,
+            |ui, id, tab| ui.push_id(id, |ui| tab.ui(ui, id, &mut env)).inner,
         );
         for id in outcome.close_requested {
             self.sessions.dock(id);
         }
     }
 
-    pub(super) fn ui(&mut self, ui: &mut Ui) {
+    pub(super) fn ui(&mut self, ui: &mut Ui, hosts: &mut HostList, rules: &Rules) {
         let current = self.sessions.active_docked();
         let mut focus = None;
         let mut dock = None;
@@ -148,7 +248,12 @@ impl Workspace {
         ui.add_space(8.0);
         if let Some(id) = self.sessions.active_docked() {
             if let Some(session) = self.sessions.get_mut(id) {
-                ui.push_id(id, |ui| session.state.ui(ui, id, &mut self.preferences));
+                let mut env = Env {
+                    prefs: &mut self.preferences,
+                    hosts,
+                    rules,
+                };
+                ui.push_id(id, |ui| session.state.ui(ui, id, &mut env));
             }
         } else {
             ui.label("Your connections are in separate windows.");
@@ -168,6 +273,8 @@ struct LocalPane {
     input: String,
     rows: Vec<LocalEntry>,
     waiting: Option<mpsc::Receiver<Result<(PathBuf, Vec<LocalEntry>), String>>>,
+    /// The path `waiting` lists, as requested.
+    pending: Option<PathBuf>,
     selection: Selection,
 }
 
@@ -179,11 +286,13 @@ impl LocalPane {
             path,
             rows: Vec::new(),
             waiting: None,
+            pending: None,
             selection: Selection::default(),
         }
     }
 
     fn open(&mut self, ctx: &Context, path: PathBuf) {
+        self.pending = Some(path.clone());
         let (sender, receiver) = mpsc::channel();
         let worker_ctx = ctx.clone();
         let worker = std::thread::Builder::new()
@@ -263,6 +372,13 @@ struct Confirmation {
     job: Job,
 }
 
+/// A connection field to give keyboard focus on the next frame.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FocusField {
+    Username,
+    Password,
+}
+
 struct Tab {
     host: String,
     username: String,
@@ -270,6 +386,20 @@ struct Tab {
     password: String,
     remember: bool,
     profile: Option<Profile>,
+    /// Id of the saved host the form is associated with (picked, saved to,
+    /// or passed by the VNC switch).
+    selected_host: Option<u64>,
+    /// Rule accounts the VNC switch found for `host:port`.
+    suggestions: Option<(String, u16, Vec<SftpAccount>)>,
+    /// The account's remote folder, opened after connecting.
+    start_remote: String,
+    /// The account's local folder, shown in the local pane.
+    start_local: String,
+    focus: Option<FocusField>,
+    /// "Open VNC to this host" was clicked; the workspace collects it.
+    vnc_request: bool,
+    /// Id and nickname of the saved host a delete prompt shows.
+    pending_delete: Option<(u64, String)>,
     trust_request: Option<String>,
     /// Saved and presented fingerprints of a server whose key changed.
     key_change: Option<(String, String)>,
@@ -298,6 +428,13 @@ impl Tab {
             password: String::new(),
             remember: false,
             profile: None,
+            selected_host: None,
+            suggestions: None,
+            start_remote: String::new(),
+            start_local: String::new(),
+            focus: None,
+            vnc_request: false,
+            pending_delete: None,
             trust_request: None,
             key_change: None,
             worker: None,
@@ -332,6 +469,145 @@ impl Tab {
         }
     }
 
+    /// A tab nobody has started to fill in.
+    fn is_blank(&self) -> bool {
+        self.host.trim().is_empty() && self.worker.is_none() && !self.connected
+    }
+
+    fn connected_endpoint(&self) -> Option<Endpoint> {
+        let profile = self.profile.as_ref().filter(|_| self.connected)?;
+        Some(Endpoint {
+            host: profile.host.clone(),
+            port: profile.port,
+            username: profile.username.clone(),
+            host_id: self.selected_host,
+        })
+    }
+
+    /// Take over the switch's host association and rule suggestions.
+    fn associate(&mut self, target: &Target) {
+        if target.host_id.is_some() {
+            self.selected_host = target.host_id;
+        }
+        self.suggestions = (!target.suggested.is_empty())
+            .then(|| (target.host.clone(), target.port, target.suggested.clone()));
+    }
+
+    /// The selected saved host, only while the form is on its SFTP
+    /// endpoint.
+    fn selected_record<'a>(&self, hosts: &'a HostList, rules: &Rules) -> Option<&'a HostProfile> {
+        let port = self.port.trim().parse::<u16>().ok()?;
+        self.selected_host
+            .and_then(|id| hosts.get_id(id))
+            .filter(|host| {
+                same_host(&host.host, &self.host) && host.effective_sftp_port(rules) == port
+            })
+    }
+
+    /// Whether this tab is connected to, or set up for, `host:port` (and
+    /// `username`, when given).
+    fn targets(&self, host: &str, port: u16, username: Option<&str>) -> bool {
+        let live = self
+            .profile
+            .as_ref()
+            .filter(|_| self.connected || self.worker.is_some());
+        let (tab_host, tab_port, tab_user) = match live {
+            Some(profile) => (profile.host.as_str(), Some(profile.port), profile.username.as_str()),
+            None => (
+                self.host.trim(),
+                self.port.trim().parse().ok(),
+                self.username.trim(),
+            ),
+        };
+        same_host(tab_host, host)
+            && tab_port == Some(port)
+            && username.is_none_or(|username| username == tab_user)
+    }
+
+    fn prefill(&mut self, ctx: &Context, target: &Target) {
+        self.host = target.host.clone();
+        self.port = target.port.to_string();
+        self.selected_host = target.host_id;
+        self.associate(target);
+        self.password.clear();
+        self.remember = false;
+        match &target.account {
+            Some(account) => self.apply_account(ctx, account),
+            None => {
+                self.username.clear();
+                self.start_remote.clear();
+                self.start_local.clear();
+                self.remote_input = "/".into();
+            }
+        }
+    }
+
+    /// Take over an account's username and folders.
+    fn apply_account(&mut self, ctx: &Context, account: &SftpAccount) {
+        if self.username != account.username {
+            self.password.clear();
+            self.remember = false;
+        }
+        self.username = account.username.clone();
+        self.start_remote = account.remote_dir.clone();
+        self.start_local = account.local_dir.clone();
+        self.remote_input = remote_start(&account.remote_dir);
+        self.open_start_local(ctx);
+    }
+
+    /// Show the account's local folder, unless the pane shows it and no
+    /// listing of another folder is pending (that would replace it).
+    fn open_start_local(&mut self, ctx: &Context) {
+        let local = folder(&self.start_local);
+        if local.is_empty() {
+            return;
+        }
+        let path = PathBuf::from(local);
+        let shown = match &self.local.pending {
+            Some(pending) => *pending == path,
+            None => path == self.local.path,
+        };
+        if !shown {
+            // Replaces the initial listing of the working directory.
+            self.local_initial = false;
+            self.local.open(ctx, path);
+        }
+    }
+
+    /// Connect when the keyring has a password for this login; otherwise
+    /// put the cursor where the user has to type next.
+    fn connect_or_ask(&mut self, ctx: &Context, prefs: &Preferences) {
+        if self.connected || self.worker.is_some() || self.trust_request.is_some() {
+            return;
+        }
+        if self.username.trim().is_empty() {
+            self.focus = Some(FocusField::Username);
+            return;
+        }
+        let saved = self
+            .draft()
+            .ok()
+            .and_then(|profile| profile.credential_entry().ok())
+            .and_then(|entry| entry.get_password().ok());
+        self.connect_with_saved(ctx, prefs, saved);
+    }
+
+    /// Connect with the password just read from the keyring, through the
+    /// usual host-key check; it replaces anything typed into the field.
+    fn connect_with_saved(&mut self, ctx: &Context, prefs: &Preferences, saved: Option<String>) {
+        match saved {
+            Some(password) => {
+                self.password = password;
+                self.remember = true;
+                self.connect(ctx, prefs);
+            }
+            None => {
+                self.focus = Some(FocusField::Password);
+                self.set_notice("Enter the password to connect.", false);
+            }
+        }
+    }
+
     fn draft(&self) -> Result<Profile, String> {
         let host = self.host.trim();
         let host = host
@@ -360,7 +636,7 @@ impl Tab {
             host: host.to_ascii_lowercase(),
             username: username.into(),
             port,
-            remote: self.remote_input.clone(),
+            remote: folder(&self.start_remote).into(),
         })
     }
 
@@ -414,6 +690,9 @@ impl Tab {
     fn connect(&mut self, ctx: &Context, prefs: &Preferences) {
         match self.draft() {
             Ok(profile) => {
+                // The account's local folder applies to every fresh
+                // connection; its remote folder is opened once connected.
+                self.open_start_local(ctx);
                 let key = prefs.host_keys.get(&profile.endpoint()).cloned();
                 self.start(ctx, profile, key);
             }
@@ -465,6 +744,7 @@ impl Tab {
             };
             if let Some(result) = result {
                 self.local.waiting = None;
+                self.local.pending = None;
                 match result {
                     Ok((path, rows)) => {
                         self.local.input = path.to_string_lossy().into_owned();
@@ -499,6 +779,10 @@ impl Tab {
                         self.set_notice("Connected. Host key verified.", false);
                     }
                     self.password.clear();
+                    // Every connection starts in the configured folder, or `/`.
+                    self.remote_input = remote_start(
+                        self.profile.as_ref().map_or("", |profile| profile.remote.as_str()),
+                    );
                     self.list_remote(self.remote_input.clone());
                 }
                 Event::ConnectionFailed(error) => {
@@ -561,11 +845,11 @@ impl Tab {
         Ok(())
     }
 
-    fn profile_controls(&mut self, ui: &mut Ui, prefs: &mut Preferences) {
+    fn profile_controls(&mut self, ui: &mut Ui, env: &mut Env) {
         let locked = self.worker.is_some()
             || self.trust_request.is_some()
             || self.key_change.is_some();
-        let mut selected = None;
+        let ctx = ui.ctx().clone();
         ui.horizontal_wrapped(|ui| {
             ui.add_enabled_ui(!locked, |ui| {
                 ui.horizontal_wrapped(|ui| {
@@ -574,16 +858,27 @@ impl Tab {
                     ui.label("Port");
                     let port_changed = field(ui, &mut self.port, 46.0, "22").changed();
                     ui.label("Username");
-                    let username_changed = field(ui, &mut self.username, 98.0, "").changed();
-                    if host_changed || port_changed || username_changed {
+                    let username = field(ui, &mut self.username, 98.0, "");
+                    if self.focus == Some(FocusField::Username) {
+                        username.request_focus();
+                        self.focus = None;
+                    }
+                    if host_changed || port_changed || username.changed() {
                         self.password.clear();
                         self.remember = false;
                     }
                     ui.label("Password");
-                    ui.add_sized(
+                    let password = ui.add_sized(
                         [108.0, 26.0],
                         egui::TextEdit::singleline(&mut self.password).password(true),
                     );
+                    if self.focus == Some(FocusField::Password) {
+                        password.request_focus();
+                        self.focus = None;
+                    }
+                    if submitted(ui, &password) && !locked {
+                        self.connect(ui.ctx(), env.prefs);
+                    }
                 });
             });
             if locked {
@@ -596,42 +891,59 @@ impl Tab {
                     self.disconnect();
                 }
             } else if primary(ui, "Connect", true) {
-                self.connect(ui.ctx(), prefs);
+                self.connect(ui.ctx(), env.prefs);
             }
         });
         ui.horizontal_wrapped(|ui| {
             ui.add_enabled_ui(!locked, |ui| {
-                ui.checkbox(&mut self.remember, "Remember password");
-                egui::ComboBox::from_id_salt("sftp_profiles")
-                    .selected_text("Saved profiles")
-                    .show_ui(ui, |ui| {
-                        if prefs.profiles.is_empty() {
-                            ui.weak("No profiles saved");
-                        }
-                        for profile in &prefs.profiles {
-                            if ui.selectable_label(false, profile.label()).clicked() {
-                                selected = Some(profile.clone());
-                            }
-                        }
-                    });
+                ui.horizontal_wrapped(|ui| {
+                    ui.checkbox(&mut self.remember, "Remember password");
+                    self.host_combo(ui, &ctx, env);
+                    self.account_combo(ui, &ctx, env);
+                });
             });
-            if ui.button("Save profile").clicked() {
-                match self.draft() {
-                    Ok(profile) => {
-                        let label = profile.label();
-                        if let Some(saved) = prefs
-                            .profiles
-                            .iter_mut()
-                            .find(|saved| saved.label() == label)
-                        {
-                            *saved = profile;
-                        } else {
-                            prefs.profiles.push(profile);
-                        }
-                        self.set_notice("Profile saved.", false);
-                    }
-                    Err(error) => self.set_notice(error, true),
+            if ui
+                .button("Save")
+                .on_hover_text("Save this server and account to the shared host list")
+                .clicked()
+            {
+                self.save_account(env);
+            }
+            let selected = self
+                .selected_host
+                .and_then(|id| env.hosts.get_id(id))
+                .map(|host| (host.id, host.nickname.clone()));
+            if let Some((host_id, nickname)) = selected {
+                let has_account = self
+                    .selected_record(env.hosts, env.rules)
+                    .is_some_and(|host| host.account(self.username.trim()).is_some());
+                if ui
+                    .add_enabled(has_account, egui::Button::new("Remove account"))
+                    .on_hover_text("Remove this username from the saved host")
+                    .clicked()
+                {
+                    env.hosts.remove_account(host_id, self.username.trim());
+                    self.set_notice(
+                        format!("Removed {} from {nickname}.", self.username.trim()),
+                        false,
+                    );
                 }
+                if ui
+                    .button("Delete host")
+                    .on_hover_text("Delete this host from the VNC and SFTP lists")
+                    .clicked()
+                {
+                    self.pending_delete = Some((host_id, nickname));
+                }
+            }
+            if self.connected
+                && ui
+                    .button("Open VNC to this host")
+                    .on_hover_text("Show this host in the VNC workspace")
+                    .clicked()
+            {
+                self.vnc_request = true;
+                ui.ctx().request_repaint();
             }
             let state = if self.connected {
                 "●  Verified SSH"
@@ -644,13 +956,196 @@ impl Tab {
                 ui.visuals().weak_text_color()
             }));
         });
-        if let Some(profile) = selected {
-            self.host = profile.host;
-            self.username = profile.username;
-            self.port = profile.port.to_string();
-            self.remote_input = profile.remote;
+        ui.horizontal_wrapped(|ui| {
+            ui.label("Remote folder").on_hover_text(
+                "Opened after connecting with this account; saved with it",
+            );
+            field(ui, &mut self.start_remote, 180.0, "/");
+            ui.label("Local folder")
+                .on_hover_text("Shown in the local pane for this account; saved with it");
+            field(ui, &mut self.start_local, 220.0, "current folder");
+            if ui.button("Browse").clicked()
+                && let Some(path) = rfd::FileDialog::new()
+                    .set_directory(&self.local.path)
+                    .pick_folder()
+            {
+                self.start_local = path.to_string_lossy().into_owned();
+                self.open_start_local(&ctx);
+            }
+            if ui
+                .button("Use current folders")
+                .on_hover_text("Take both folders from the panes below")
+                .clicked()
+            {
+                if self.connected && self.remote_ready {
+                    self.start_remote = self.remote_path.clone();
+                }
+                self.start_local = self.local.path.to_string_lossy().into_owned();
+            }
+        });
+    }
+
+    fn host_combo(&mut self, ui: &mut Ui, ctx: &Context, env: &mut Env) {
+        let selected = self
+            .selected_host
+            .and_then(|id| env.hosts.get_id(id))
+            .filter(|host| same_host(&host.host, &self.host))
+            .map_or_else(|| "Saved hosts".to_string(), |host| host.nickname.clone());
+        let mut picked = None;
+        egui::ComboBox::from_id_salt("sftp_hosts")
+            .selected_text(selected)
+            .height(ui.spacing().interact_size.y * 20.0)
+            .show_ui(ui, |ui| {
+                if env.hosts.is_empty() {
+                    ui.weak("No hosts saved");
+                }
+                for host in env.hosts.hosts() {
+                    let current = self.selected_host == Some(host.id);
+                    if ui
+                        .selectable_label(current, &host.nickname)
+                        .on_hover_text(format!("{}:{}", host.host, host.effective_sftp_port(env.rules)))
+                        .clicked()
+                    {
+                        picked = Some(host.clone());
+                    }
+                }
+            });
+        if let Some(host) = picked {
+            self.host = host.host.clone();
+            self.port = host.effective_sftp_port(env.rules).to_string();
+            self.selected_host = Some(host.id);
             self.password.clear();
             self.remember = false;
+            match host.accounts_or_defaults(env.rules).first() {
+                Some(account) => self.apply_account(ctx, account),
+                None => {
+                    self.username.clear();
+                    self.start_remote.clear();
+                    self.start_local.clear();
+                    self.focus = Some(FocusField::Username);
+                }
+            }
+        }
+    }
+
+    /// The saved host's accounts, then rule defaults it lacks, then a way to
+    /// start a new one.
+    fn account_combo(&mut self, ui: &mut Ui, ctx: &Context, env: &mut Env) {
+        let host = self
+            .selected_host
+            .and_then(|id| env.hosts.get_id(id))
+            .filter(|host| same_host(&host.host, &self.host));
+        let saved: Vec<SftpAccount> = host.map(|host| host.accounts.clone()).unwrap_or_default();
+        let suggested: Vec<SftpAccount> = self
+            .rule_suggestions(host, env.rules)
+            .into_iter()
+        .filter(|account| !saved.iter().any(|s| s.username == account.username))
+        .collect();
+        let mut picked = None;
+        let mut new_account = false;
+        let selected = if self.username.trim().is_empty() {
+            "Account".to_string()
+        } else {
+            self.username.trim().to_string()
+        };
+        egui::ComboBox::from_id_salt("sftp_accounts")
+            .selected_text(selected)
+            .show_ui(ui, |ui| {
+                for account in &saved {
+                    let current = account.username == self.username.trim();
+                    if ui.selectable_label(current, &account.username).clicked() {
+                        picked = Some(account.clone());
+                    }
+                }
+                for account in &suggested {
+                    if ui
+                        .selectable_label(false, format!("{} (from rules)", account.username))
+                        .clicked()
+                    {
+                        picked = Some(account.clone());
+                    }
+                }
+                if !saved.is_empty() || !suggested.is_empty() {
+                    ui.separator();
+                }
+                new_account = ui.selectable_label(false, "New account…").clicked();
+            });
+        if let Some(account) = picked {
+            self.apply_account(ctx, &account);
+        } else if new_account {
+            self.username.clear();
+            self.password.clear();
+            self.remember = false;
+            self.start_remote.clear();
+            self.start_local.clear();
+            self.focus = Some(FocusField::Username);
+            self.set_notice("Enter the new username, then select Save.", false);
+        }
+    }
+
+    /// Rule accounts to offer: the saved host's (looked up by its VNC
+    /// endpoint), else those the VNC switch found for this endpoint, else the
+    /// first rule matching the form's SFTP endpoint.
+    fn rule_suggestions(&self, host: Option<&HostProfile>, rules: &Rules) -> Vec<SftpAccount> {
+        match (host, self.port.trim().parse::<u16>()) {
+            (Some(host), _) => rule_accounts(rules, &host.host, Port::Vnc(host.vnc_port)),
+            (None, Ok(port)) => match &self.suggestions {
+                Some((host, suggested_port, accounts))
+                    if *suggested_port == port && same_host(host, &self.host) =>
+                {
+                    accounts.clone()
+                }
+                _ => rule_accounts(rules, self.host.trim(), Port::Sftp(port)),
+            },
+            (None, Err(_)) => Vec::new(),
+        }
+    }
+
+    /// Delete exactly the host the prompt showed, or nothing if it was
+    /// replaced, renamed or removed in the meantime.
+    fn confirm_delete(&mut self, hosts: &mut HostList) {
+        let Some((host_id, nickname)) = self.pending_delete.take() else {
+            return;
+        };
+        if hosts.remove_exact(host_id, &nickname).is_some() {
+            self.set_notice(format!("Deleted \"{nickname}\"."), false);
+            if self.selected_host == Some(host_id) {
+                self.selected_host = None;
+            }
+        } else {
+            self.set_notice(
+                format!("\"{nickname}\" changed or was removed in the meantime; nothing was deleted."),
+                true,
+            );
+        }
+    }
+
+    fn save_account(&mut self, env: &mut Env) {
+        match self.draft() {
+            Ok(profile) => {
+                let account = SftpAccount {
+                    username: profile.username.clone(),
+                    remote_dir: folder(&self.start_remote).into(),
+                    local_dir: folder(&self.start_local).into(),
+                };
+                let host_id = env.hosts.save_sftp(
+                    self.selected_host,
+                    &profile.host,
+                    profile.port,
+                    account,
+                    env.rules,
+                );
+                let nickname = env
+                    .hosts
+                    .get_id(host_id)
+                    .map_or_else(String::new, |host| host.nickname.clone());
+                self.set_notice(
+                    format!("Saved {} on host \"{nickname}\".", profile.username),
+                    false,
+                );
+                self.selected_host = Some(host_id);
+            }
+            Err(error) => self.set_notice(error, true),
         }
     }
 
@@ -907,7 +1402,8 @@ impl Tab {
         }
     }
 
-    fn dialogs(&mut self, ctx: &Context, id: SessionId, prefs: &mut Preferences) {
+    fn dialogs(&mut self, ctx: &Context, id: SessionId, env: &mut Env) {
+        let prefs = &mut *env.prefs;
         if let (Some(key), Some(profile)) = (self.trust_request.clone(), self.profile.clone()) {
             let mut accept = false;
             let response = egui::Modal::new(Id::unique(("sftp_host_key", id))).show(ctx, |ui| {
@@ -995,6 +1491,28 @@ impl Tab {
                 self.confirmation = None;
             }
         }
+        if let Some((_, nickname)) = self.pending_delete.clone() {
+            let mut delete = false;
+            let response = egui::Modal::new(Id::unique(("sftp_delete_host", id))).show(ctx, |ui| {
+                ui.heading("Delete host?");
+                ui.label(format!(
+                    "Delete \"{nickname}\" from the saved hosts? It is removed from both the VNC and the SFTP lists, including its SFTP accounts."
+                ));
+                ui.weak("Saved passwords stay in the system keyring and trusted host keys are kept.");
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    delete = primary(ui, "Delete", true);
+                    if ui.button("Cancel").clicked() {
+                        ui.close();
+                    }
+                });
+            });
+            if delete {
+                self.confirm_delete(env.hosts);
+            } else if response.should_close() {
+                self.pending_delete = None;
+            }
+        }
         if let Some(name) = &mut self.directory_name {
             let mut create = false;
             let response = egui::Modal::new(Id::unique(("sftp_new_folder", id))).show(ctx, |ui| {
@@ -1017,7 +1535,7 @@ impl Tab {
         }
     }
 
-    fn ui(&mut self, ui: &mut Ui, id: SessionId, prefs: &mut Preferences) {
+    fn ui(&mut self, ui: &mut Ui, id: SessionId, env: &mut Env) {
         ui.spacing_mut().item_spacing = egui::vec2(8.0, 8.0);
         Frame::new()
             .fill(surface(ui))
@@ -1025,7 +1543,7 @@ impl Tab {
             .inner_margin(12)
             .show(ui, |ui| {
                 ui.set_min_width(ui.available_width());
-                self.profile_controls(ui, prefs);
+                self.profile_controls(ui, env);
             });
         self.actions(ui);
         egui::Panel::bottom(("sftp_status", id)).show(ui, |ui| {
@@ -1056,7 +1574,7 @@ impl Tab {
             self.local_ui(&mut panes[0], height);
             self.remote_ui(&mut panes[1], height);
         });
-        self.dialogs(ui.ctx(), id, prefs);
+        self.dialogs(ui.ctx(), id, env);
     }
 }
 
@@ -1180,6 +1698,20 @@ fn file_rows<'a>(
     opened
 }
 
+/// A folder setting as typed, or empty when it is blank. Folder names may
+/// really start or end with spaces, so nothing else is trimmed.
+fn folder(value: &str) -> &str {
+    if value.trim().is_empty() { "" } else { value }
+}
+
+/// The remote folder a connection starts in: the configured one, or `/`.
+fn remote_start(configured: &str) -> String {
+    match folder(configured) {
+        "" => "/".into(),
+        path => path.into(),
+    }
+}
+
 fn valid_component(name: &str) -> bool {
     !name.is_empty() && name != "." && name != ".." && !name.contains(['/', '\\', ':', '\0'])
 }
@@ -1197,5 +1729,238 @@ fn size_label(size: u64) -> String {
         format!("{:.1} MiB", size as f64 / (1024.0 * 1024.0))
     } else {
         format!("{:.1} GiB", size as f64 / (1024.0 * 1024.0 * 1024.0))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Targets without an account: the tab asks for a username instead of
+    // reading the keyring, so these tests never touch it.
+    fn target(host: &str, port: u16) -> Target {
+        Target {
+            host: host.into(),
+            port,
+            account: None,
+            host_id: None,
+            suggested: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn open_fills_the_blank_tab_then_reuses_it() {
+        let ctx = Context::default();
+        let mut workspace = Workspace::new(None);
+        assert_eq!(workspace.sessions.len(), 1);
+        workspace.open(&ctx, target("box.example.com", 2222));
+        assert_eq!(workspace.sessions.len(), 1, "the blank tab is filled in");
+        let id = workspace.sessions.focused().unwrap();
+        let tab = &workspace.sessions.get(id).unwrap().state;
+        assert_eq!((tab.host.as_str(), tab.port.as_str()), ("box.example.com", "2222"));
+        assert!(tab.focus == Some(FocusField::Username));
+        assert!(tab.worker.is_none(), "nothing connects without a login");
+
+        workspace.open(&ctx, target("BOX.example.com", 2222));
+        assert_eq!(workspace.sessions.len(), 1, "same endpoint: same tab");
+        workspace.open(&ctx, target("box.example.com", 22));
+        assert_eq!(workspace.sessions.len(), 2, "another port: a new tab");
+        assert_ne!(workspace.sessions.focused(), Some(id));
+    }
+
+    #[test]
+    fn targets_compares_endpoint_and_account() {
+        let mut tab = Tab::new();
+        tab.host = "Box.example.com ".into();
+        tab.port = "22".into();
+        tab.username = "alice".into();
+        assert!(tab.targets("box.example.com", 22, None));
+        assert!(tab.targets("box.example.com", 22, Some("alice")));
+        assert!(!tab.targets("box.example.com", 22, Some("bob")));
+        assert!(!tab.targets("box.example.com", 2222, None));
+        assert!(!tab.is_blank());
+        assert_eq!(tab.connected_endpoint(), None);
+    }
+
+    #[test]
+    fn apply_account_sets_login_and_folders() {
+        let ctx = Context::default();
+        let mut tab = Tab::new();
+        tab.host = "box.example.com".into();
+        tab.password = "old".into();
+        tab.apply_account(
+            &ctx,
+            &SftpAccount {
+                username: "alice".into(),
+                remote_dir: "/srv/data".into(),
+                local_dir: String::new(),
+            },
+        );
+        assert_eq!(tab.username, "alice");
+        assert_eq!(tab.remote_input, "/srv/data");
+        assert!(tab.password.is_empty(), "a different login drops the typed password");
+        assert_eq!(tab.draft().unwrap().remote, "/srv/data");
+    }
+
+    #[test]
+    fn folders_are_kept_exactly_and_blank_means_root() {
+        let ctx = Context::default();
+        let mut tab = Tab::new();
+        tab.host = "box.example.com".into();
+        tab.apply_account(
+            &ctx,
+            &SftpAccount {
+                username: "alice".into(),
+                remote_dir: "/srv/data ".into(),
+                local_dir: String::new(),
+            },
+        );
+        assert_eq!(tab.remote_input, "/srv/data ");
+        assert_eq!(tab.draft().unwrap().remote, "/srv/data ");
+        tab.start_remote = "  ".into();
+        assert_eq!(tab.draft().unwrap().remote, "");
+        assert_eq!(remote_start("  "), "/");
+        assert_eq!(remote_start("/a b "), "/a b ");
+        assert_eq!(folder(" /x "), " /x ");
+    }
+
+    #[test]
+    fn every_connection_starts_in_the_configured_folder() {
+        let ctx = Context::default();
+        let mut tab = Tab::new();
+        tab.local_initial = false;
+        for (configured, expected) in [("", "/"), ("/srv/data ", "/srv/data ")] {
+            // Left over from browsing in an earlier connection.
+            tab.remote_input = "/somewhere/else".into();
+            let (worker, events, mut jobs) = Worker::fake();
+            tab.worker = Some(worker);
+            tab.profile = Some(Profile {
+                host: "box.example.com".into(),
+                username: "alice".into(),
+                port: 22,
+                remote: configured.into(),
+            });
+            events.send(Event::Connected).unwrap();
+            tab.poll(&ctx);
+            assert_eq!(tab.remote_input, expected);
+            assert!(matches!(jobs.try_recv(), Ok(Job::List(path)) if path == expected));
+            tab.disconnect();
+        }
+    }
+
+    #[test]
+    fn a_saved_password_replaces_the_typed_one_for_the_automatic_connection() {
+        let ctx = Context::default();
+        let prefs = Preferences::default();
+        let mut tab = Tab::new();
+        tab.password = "typed".into();
+        // No server, so `connect` stops at the form check and starts nothing.
+        tab.connect_with_saved(&ctx, &prefs, Some("saved".into()));
+        assert_eq!(tab.password, "saved");
+        assert!(tab.remember && tab.worker.is_none());
+        let mut tab = Tab::new();
+        tab.password = "typed".into();
+        tab.connect_with_saved(&ctx, &prefs, None);
+        assert_eq!(tab.password, "typed");
+        assert!(tab.focus == Some(FocusField::Password));
+    }
+
+    #[test]
+    fn reused_tab_takes_the_host_association_and_suggestions() {
+        let ctx = Context::default();
+        let mut workspace = Workspace::new(None);
+        workspace.open(&ctx, target("box.example.com", 22));
+        let id = workspace.sessions.focused().unwrap();
+        let mut again = target("box.example.com", 22);
+        again.host_id = Some(7);
+        again.suggested = vec![SftpAccount {
+            username: "tech".into(),
+            ..Default::default()
+        }];
+        workspace.open(&ctx, again);
+        assert_eq!(workspace.sessions.focused(), Some(id));
+        let tab = &mut workspace.sessions.get_mut(id).unwrap().state;
+        assert_eq!(tab.selected_host, Some(7));
+        // The switch's suggestions are offered while the form stays there.
+        let names = |tab: &Tab| -> Vec<String> {
+            tab.rule_suggestions(None, &Rules::default())
+                .into_iter()
+                .map(|a| a.username)
+                .collect()
+        };
+        assert_eq!(names(tab), ["tech"]);
+        tab.port = "2222".into();
+        assert!(names(tab).is_empty());
+        tab.port = "22".into();
+        // The association travels with the connected endpoint.
+        tab.connected = true;
+        tab.profile = Some(Profile {
+            host: "box.example.com".into(),
+            username: "u".into(),
+            port: 22,
+            remote: String::new(),
+        });
+        assert_eq!(
+            tab.connected_endpoint().unwrap().host_id,
+            Some(7)
+        );
+    }
+
+    #[test]
+    fn remove_account_needs_the_selected_host_on_the_form_endpoint() {
+        let mut office = HostProfile::new("Office", "box.example.com", 5900);
+        office.sftp_port = Some(2222);
+        let hosts = HostList::from_hosts(vec![office]);
+        let rules = Rules::default();
+        let mut tab = Tab::new();
+        tab.selected_host = Some(hosts.get("Office").unwrap().id);
+        tab.host = "box.example.com".into();
+        tab.port = "2222".into();
+        assert!(tab.selected_record(&hosts, &rules).is_some());
+        tab.port = "22".into();
+        assert!(tab.selected_record(&hosts, &rules).is_none());
+        tab.port = "2222".into();
+        tab.host = "other.example.com".into();
+        assert!(tab.selected_record(&hosts, &rules).is_none());
+    }
+
+    #[test]
+    fn delete_prompt_removes_only_the_record_it_showed() {
+        let mut hosts = HostList::from_hosts(vec![HostProfile::new("A", "a.example.com", 5900)]);
+        let shown = hosts.get("A").unwrap().id;
+        let mut tab = Tab::new();
+        tab.selected_host = Some(shown);
+        tab.pending_delete = Some((shown, "A".into()));
+        // Replaced meanwhile by another record under the same nickname.
+        hosts.remove("A");
+        hosts.save_vnc("A", "other.example.com", 5900);
+        tab.confirm_delete(&mut hosts);
+        assert_eq!(hosts.hosts().len(), 1);
+        assert!(tab.error && tab.pending_delete.is_none());
+        // The record shown is deleted.
+        let current = hosts.get("A").unwrap().id;
+        tab.selected_host = Some(current);
+        tab.pending_delete = Some((current, "A".into()));
+        tab.confirm_delete(&mut hosts);
+        assert!(hosts.is_empty());
+        assert_eq!(tab.selected_host, None);
+    }
+
+    #[test]
+    fn account_folder_supersedes_a_pending_local_listing() {
+        let ctx = Context::default();
+        let dir = std::env::temp_dir().join(format!("optivnc-sftp-local-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut tab = Tab::new();
+        let shown = tab.local.path.clone();
+        // Showing `shown` with nothing pending: no new listing.
+        tab.start_local = shown.to_string_lossy().into_owned();
+        tab.open_start_local(&ctx);
+        assert!(tab.local.pending.is_none());
+        // Browsing elsewhere is pending: the account's folder replaces it.
+        tab.local.open(&ctx, dir.clone());
+        tab.open_start_local(&ctx);
+        assert_eq!(tab.local.pending.as_ref(), Some(&shown));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
