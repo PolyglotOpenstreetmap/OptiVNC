@@ -2445,7 +2445,9 @@ class SftpSessionImpl extends RustOpaque implements SftpSession {
       .api
       .crateApiSftpSftpSessionCreateDir(that: this, remotePath: remotePath);
 
-  /// Close the connection. Calls made after closing report `SessionClosed`.
+  /// Close the connection, abandoning any operation in progress. That
+  /// operation and every later call, including another `disconnect`, report
+  /// `SessionClosed`.
   Future<void> disconnect() =>
       OptiVncRust.instance.api.crateApiSftpSftpSessionDisconnect(that: this);
 
