@@ -1,0 +1,1122 @@
+//! Macro playback inside the bridge task (the `macros` feature).
+
+use std::sync::mpsc;
+use std::time::Duration;
+
+use base64::Engine as _;
+
+use super::{BridgeEvent, VncCommand};
+use crate::input::{button, keysym};
+use crate::macro_engine::{MacroStep, Sub};
+use crate::vnc::client::VncClient;
+
+// ── Play-control helpers ──────────────────────────────────────────────────────
+
+#[derive(Eq, PartialEq)]
+enum PlayCtrl {
+    Continue,
+    Pause,
+    Skip,
+    Stop,
+}
+
+/// Non-blocking drain of play-control commands; returns the first one found.
+fn poll_play_ctrl(cmd_rx: &mpsc::Receiver<VncCommand>) -> PlayCtrl {
+    while let Ok(cmd) = cmd_rx.try_recv() {
+        match cmd {
+            VncCommand::PlayStop => return PlayCtrl::Stop,
+            VncCommand::PlayPause => return PlayCtrl::Pause,
+            VncCommand::PlaySkip => return PlayCtrl::Skip,
+            VncCommand::PlayResume => {} // stale resume — ignore
+            _ => {}                      // other commands dropped while playing
+        }
+    }
+    PlayCtrl::Continue
+}
+
+/// Async wait while paused: polls every 50 ms for Resume / Skip / Stop.
+async fn wait_for_resume(cmd_rx: &mut mpsc::Receiver<VncCommand>) -> PlayCtrl {
+    loop {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        while let Ok(cmd) = cmd_rx.try_recv() {
+            match cmd {
+                VncCommand::PlayResume => return PlayCtrl::Continue,
+                VncCommand::PlaySkip => return PlayCtrl::Skip,
+                VncCommand::PlayStop => return PlayCtrl::Stop,
+                _ => {}
+            }
+        }
+    }
+}
+
+// ── Macro execution (sequential, inside the bridge task) ─────────────────────
+
+/// Release all mouse buttons on the VNC server.  Called after every playback
+/// termination (stop, fail, done) so the server never ends up with a stuck button.
+async fn release_mouse(client: &Option<VncClient>) {
+    if let Some(c) = client {
+        c.send_pointer(0, 0, 0).await.ok();
+    }
+}
+
+pub(super) async fn execute_macro(
+    steps: Vec<MacroStep>,
+    subs: Vec<Sub>,
+    scale_x: f32,
+    scale_y: f32,
+    client: &mut Option<VncClient>,
+    event_tx: &mpsc::Sender<BridgeEvent>,
+    cmd_rx: &mut mpsc::Receiver<VncCommand>,
+) {
+    let total = steps.len();
+    let mut i = 0;
+
+    while i < total {
+        // Empty groups and Labels are UI/anchor-only; skip them silently.
+        if matches!(&steps[i], MacroStep::Group { steps: s, .. } if s.is_empty())
+            || matches!(&steps[i], MacroStep::Label { .. })
+        {
+            i += 1;
+            continue;
+        }
+
+        let label = step_label(&steps[i]);
+        let _ = event_tx.send(BridgeEvent::PlaybackStep {
+            index: i,
+            total,
+            label,
+        });
+
+        // Groups with nested steps and If* steps use exec_nested; all others use run_step.
+        // `step_result` is `Result<Option<String>, String>`:
+        //   Ok(None)        → continue normally
+        //   Ok(Some(label)) → jump to that label
+        //   Err(reason)     → step failed
+        let step_result: Result<Option<String>, String> = match &steps[i] {
+            MacroStep::JumpTo { label } => Ok(Some(label.clone())),
+            MacroStep::Group { steps: nested, .. } => {
+                exec_nested(nested, scale_x, scale_y, &subs, client, event_tx, cmd_rx).await
+            }
+            MacroStep::Repeat {
+                count,
+                steps: nested,
+            } => {
+                let nested = nested.clone();
+                let mut result: Result<Option<String>, String> = Ok(None);
+                for _ in 0..*count {
+                    result =
+                        exec_nested(&nested, scale_x, scale_y, &subs, client, event_tx, cmd_rx)
+                            .await;
+                    match &result {
+                        Ok(None) => {} // keep looping
+                        _ => break,    // jump-out or error — propagate
+                    }
+                }
+                result
+            }
+            MacroStep::IfPixelMatch {
+                x,
+                y,
+                r,
+                g,
+                b,
+                tolerance,
+                on_pass,
+                on_fail,
+            } => {
+                let matched = {
+                    let c = match client.as_ref() {
+                        Some(c) => c,
+                        None => {
+                            i += 1;
+                            continue;
+                        }
+                    };
+                    c.request_update(true).await.ok();
+                    c.wait_for_update(200).await.ok();
+                    let fb = c.framebuffer.read().await;
+                    let (pr, pg, pb, _) = fb.get_pixel(*x as usize, *y as usize);
+                    let t = *tolerance as i32;
+                    (pr as i32 - *r as i32).abs() <= t
+                        && (pg as i32 - *g as i32).abs() <= t
+                        && (pb as i32 - *b as i32).abs() <= t
+                };
+                let branch = if matched { on_pass } else { on_fail };
+                exec_nested(branch, scale_x, scale_y, &subs, client, event_tx, cmd_rx).await
+            }
+            MacroStep::IfRegionMatch {
+                x,
+                y,
+                w,
+                h,
+                expected_r,
+                expected_g,
+                expected_b,
+                tolerance,
+                on_pass,
+                on_fail,
+            } => {
+                let (sx, sy) = (sc(*x, scale_x), sc(*y, scale_y));
+                let (sw, sh) = (sc(*w, scale_x), sc(*h, scale_y));
+                let matched = {
+                    let c = match client.as_ref() {
+                        Some(c) => c,
+                        None => {
+                            i += 1;
+                            continue;
+                        }
+                    };
+                    c.request_update(true).await.ok();
+                    c.wait_for_update(200).await.ok();
+                    let fb = c.framebuffer.read().await;
+                    let (r, g, b) = fb.region_avg_color(sx, sy, sw, sh);
+                    let t = *tolerance as i32;
+                    (r as i32 - *expected_r as i32).abs() <= t
+                        && (g as i32 - *expected_g as i32).abs() <= t
+                        && (b as i32 - *expected_b as i32).abs() <= t
+                };
+                let branch = if matched { on_pass } else { on_fail };
+                exec_nested(branch, scale_x, scale_y, &subs, client, event_tx, cmd_rx).await
+            }
+            MacroStep::IfOcrContains {
+                x,
+                y,
+                w,
+                h,
+                expected_text,
+                on_pass,
+                on_fail,
+            } => {
+                let (sx, sy) = (sc(*x, scale_x), sc(*y, scale_y));
+                let (sw, sh) = (sc(*w, scale_x), sc(*h, scale_y));
+                let engine_res = tokio::task::spawn_blocking(crate::ocr::load_engine)
+                    .await
+                    .map_err(|e| e.to_string())
+                    .and_then(|r| r.map_err(|e| e.to_string()));
+                let matched = match engine_res {
+                    Err(e) => {
+                        i += 1;
+                        let _ = event_tx.send(BridgeEvent::Error(e));
+                        continue;
+                    }
+                    Ok(engine) => {
+                        let engine = std::sync::Arc::new(engine);
+                        let c = match client.as_ref() {
+                            Some(c) => c,
+                            None => {
+                                i += 1;
+                                continue;
+                            }
+                        };
+                        c.request_update(true).await.ok();
+                        c.wait_for_update(200).await.ok();
+                        let (fb_data, fw, fh) = {
+                            let fb = c.framebuffer.read().await;
+                            (fb.data.clone(), fb.width, fb.height)
+                        };
+                        let expected = expected_text.clone();
+                        let recognized = tokio::task::spawn_blocking(move || {
+                            crate::ocr::recognize_region(&engine, &fb_data, fw, fh, sx, sy, sw, sh)
+                        })
+                        .await
+                        .map_err(|e| e.to_string())
+                        .and_then(|r| r.map_err(|e| e.to_string()));
+                        match recognized {
+                            Err(e) => {
+                                i += 1;
+                                let _ = event_tx.send(BridgeEvent::Error(e));
+                                continue;
+                            }
+                            Ok(text) => text.contains(expected.as_str()),
+                        }
+                    }
+                };
+                let branch = if matched { on_pass } else { on_fail };
+                exec_nested(branch, scale_x, scale_y, &subs, client, event_tx, cmd_rx).await
+            }
+            MacroStep::CallSub { name } => {
+                if let Some(sub) = subs.iter().find(|s| &s.name == name) {
+                    // Clone the steps to release the borrow on `subs` before the await.
+                    let sub_steps: Vec<MacroStep> = sub.steps.clone();
+                    exec_nested(
+                        &sub_steps, scale_x, scale_y, &subs, client, event_tx, cmd_rx,
+                    )
+                    .await
+                } else {
+                    Err(format!("Subroutine \"{name}\" not found"))
+                }
+            }
+            _ => run_step(
+                &steps[i], i, total, scale_x, scale_y, client, event_tx, cmd_rx,
+            )
+            .await
+            .map(|_| None),
+        };
+
+        match step_result {
+            Ok(None) => {
+                // Check for a pending Pause or Stop after successful step
+                match poll_play_ctrl(cmd_rx) {
+                    PlayCtrl::Stop => {
+                        release_mouse(client).await;
+                        let _ = event_tx.send(BridgeEvent::PlaybackDone);
+                        return;
+                    }
+                    PlayCtrl::Pause => {
+                        let _ = event_tx.send(BridgeEvent::PlaybackPaused {
+                            step: i,
+                            reason: "Paused by user".into(),
+                        });
+                        match wait_for_resume(cmd_rx).await {
+                            PlayCtrl::Stop => {
+                                release_mouse(client).await;
+                                let _ = event_tx.send(BridgeEvent::PlaybackDone);
+                                return;
+                            }
+                            _ => {} // Resume or Skip — just continue
+                        }
+                    }
+                    _ => {}
+                }
+                i += 1;
+            }
+            Ok(Some(target_label)) => {
+                // JumpTo: scan the top-level step list for a matching Label.
+                if let Some(j) = steps
+                    .iter()
+                    .position(|s| matches!(s, MacroStep::Label { name } if name == &target_label))
+                {
+                    i = j + 1; // resume execution after the label
+                } else {
+                    let _ = event_tx.send(BridgeEvent::Error(format!(
+                        "JumpTo: label '{target_label}' not found"
+                    )));
+                    i += 1;
+                }
+            }
+            Err(reason) => {
+                // Check for an on_timeout recovery path defined on the step.
+                let timeout_branch: Option<Vec<MacroStep>> = match &steps[i] {
+                    MacroStep::VerifyRegion { on_timeout, .. } if !on_timeout.is_empty() => {
+                        Some(on_timeout.clone())
+                    }
+                    MacroStep::VerifyRegionOcr { on_timeout, .. } if !on_timeout.is_empty() => {
+                        Some(on_timeout.clone())
+                    }
+                    MacroStep::WaitForPixel { on_timeout, .. } if !on_timeout.is_empty() => {
+                        Some(on_timeout.clone())
+                    }
+                    MacroStep::VerifyRegionImage { on_timeout, .. } if !on_timeout.is_empty() => {
+                        Some(on_timeout.clone())
+                    }
+                    _ => None,
+                };
+                if let Some(branch) = timeout_branch {
+                    match exec_nested(&branch, scale_x, scale_y, &subs, client, event_tx, cmd_rx)
+                        .await
+                    {
+                        Ok(None) => {
+                            i += 1;
+                        }
+                        Ok(Some(target_label)) => {
+                            if let Some(j) = steps.iter().position(
+                                |s| matches!(s, MacroStep::Label { name } if name == &target_label),
+                            ) {
+                                i = j + 1;
+                            } else {
+                                let _ = event_tx.send(BridgeEvent::Error(format!(
+                                    "JumpTo: label '{target_label}' not found"
+                                )));
+                                i += 1;
+                            }
+                        }
+                        Err(e) => {
+                            release_mouse(client).await;
+                            let _ =
+                                event_tx.send(BridgeEvent::PlaybackFailed { step: i, reason: e });
+                            return;
+                        }
+                    }
+                } else {
+                    // Step failed — pause and let the user retry / skip / abort
+                    release_mouse(client).await;
+                    let _ = event_tx.send(BridgeEvent::PlaybackPaused {
+                        step: i,
+                        reason: reason.clone(),
+                    });
+                    match wait_for_resume(cmd_rx).await {
+                        PlayCtrl::Continue => { /* retry — do not advance i */ }
+                        PlayCtrl::Skip => {
+                            i += 1;
+                        }
+                        PlayCtrl::Stop | PlayCtrl::Pause => {
+                            let _ = event_tx.send(BridgeEvent::PlaybackFailed { step: i, reason });
+                            return;
+                        }
+                    }
+                }
+            }
+        }
+
+        // Push a fresh frame so the UI stays live between steps
+        if let Some(c) = client.as_ref() {
+            c.request_update(true).await.ok();
+            c.wait_for_update(300).await.ok();
+            let fb = c.framebuffer.read().await;
+            let _ = event_tx.send(BridgeEvent::Frame {
+                data: fb.data.clone(),
+                width: fb.width,
+                height: fb.height,
+            });
+        }
+    }
+    release_mouse(client).await;
+    let _ = event_tx.send(BridgeEvent::PlaybackDone);
+}
+
+/// Scale a coordinate by a ratio, clamped to u16 range.
+#[inline]
+fn sc(v: u16, scale: f32) -> u16 {
+    ((v as f32 * scale).round() as u32).min(u16::MAX as u32) as u16
+}
+
+// ── Recursive nested-step executor ───────────────────────────────────────────
+
+/// Maximum call-stack depth for nested subroutine / group execution.
+/// Prevents infinite loops from circular `CallSub` references.
+const MAX_NEST_DEPTH: usize = 32;
+
+/// Execute a slice of steps with no retry/pause logic (used for branches inside
+/// `Group`, `IfPixelMatch`, `IfRegionMatch`, and `IfOcrContains`).
+/// Returns `Ok(Some(label))` when a `JumpTo` step is encountered — the label
+/// is propagated up to `execute_macro` which resolves it in the top-level list.
+/// Box::pin is required because the function is async-recursive.
+fn exec_nested<'a>(
+    steps: &'a [MacroStep],
+    scale_x: f32,
+    scale_y: f32,
+    subs: &'a [Sub],
+    client: &'a mut Option<VncClient>,
+    event_tx: &'a mpsc::Sender<BridgeEvent>,
+    cmd_rx: &'a mut mpsc::Receiver<VncCommand>,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Option<String>, String>> + 'a>> {
+    exec_nested_depth(steps, scale_x, scale_y, subs, client, event_tx, cmd_rx, 0)
+}
+
+fn exec_nested_depth<'a>(
+    steps: &'a [MacroStep],
+    scale_x: f32,
+    scale_y: f32,
+    subs: &'a [Sub],
+    client: &'a mut Option<VncClient>,
+    event_tx: &'a mpsc::Sender<BridgeEvent>,
+    cmd_rx: &'a mut mpsc::Receiver<VncCommand>,
+    depth: usize,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Option<String>, String>> + 'a>> {
+    Box::pin(async move {
+        if depth > MAX_NEST_DEPTH {
+            return Err(format!(
+                "Maximum subroutine nesting depth ({MAX_NEST_DEPTH}) exceeded — possible circular CallSub"
+            ));
+        }
+        for step in steps {
+            match step {
+                MacroStep::Label { .. } => {} // anchor — no-op inside branches
+                MacroStep::JumpTo { label } => return Ok(Some(label.clone())),
+                MacroStep::Group { steps: nested, .. } => {
+                    if let Some(lbl) = exec_nested_depth(
+                        nested,
+                        scale_x,
+                        scale_y,
+                        subs,
+                        client,
+                        event_tx,
+                        cmd_rx,
+                        depth + 1,
+                    )
+                    .await?
+                    {
+                        return Ok(Some(lbl));
+                    }
+                }
+                MacroStep::Repeat {
+                    count,
+                    steps: nested,
+                } => {
+                    for _ in 0..*count {
+                        if let Some(lbl) = exec_nested_depth(
+                            nested,
+                            scale_x,
+                            scale_y,
+                            subs,
+                            client,
+                            event_tx,
+                            cmd_rx,
+                            depth + 1,
+                        )
+                        .await?
+                        {
+                            return Ok(Some(lbl));
+                        }
+                    }
+                }
+                MacroStep::IfPixelMatch {
+                    x,
+                    y,
+                    r,
+                    g,
+                    b,
+                    tolerance,
+                    on_pass,
+                    on_fail,
+                } => {
+                    let matched = {
+                        let c = client.as_ref().ok_or("Not connected")?;
+                        c.request_update(true).await.ok();
+                        c.wait_for_update(200).await.ok();
+                        let fb = c.framebuffer.read().await;
+                        let (pr, pg, pb, _) = fb.get_pixel(*x as usize, *y as usize);
+                        let t = *tolerance as i32;
+                        (pr as i32 - *r as i32).abs() <= t
+                            && (pg as i32 - *g as i32).abs() <= t
+                            && (pb as i32 - *b as i32).abs() <= t
+                    };
+                    let branch = if matched { on_pass } else { on_fail };
+                    if let Some(lbl) = exec_nested_depth(
+                        branch,
+                        scale_x,
+                        scale_y,
+                        subs,
+                        client,
+                        event_tx,
+                        cmd_rx,
+                        depth + 1,
+                    )
+                    .await?
+                    {
+                        return Ok(Some(lbl));
+                    }
+                }
+                MacroStep::IfRegionMatch {
+                    x,
+                    y,
+                    w,
+                    h,
+                    expected_r,
+                    expected_g,
+                    expected_b,
+                    tolerance,
+                    on_pass,
+                    on_fail,
+                } => {
+                    let (sx, sy) = (sc(*x, scale_x), sc(*y, scale_y));
+                    let (sw, sh) = (sc(*w, scale_x), sc(*h, scale_y));
+                    let matched = {
+                        let c = client.as_ref().ok_or("Not connected")?;
+                        c.request_update(true).await.ok();
+                        c.wait_for_update(200).await.ok();
+                        let fb = c.framebuffer.read().await;
+                        let (r, g, b) = fb.region_avg_color(sx, sy, sw, sh);
+                        let t = *tolerance as i32;
+                        (r as i32 - *expected_r as i32).abs() <= t
+                            && (g as i32 - *expected_g as i32).abs() <= t
+                            && (b as i32 - *expected_b as i32).abs() <= t
+                    };
+                    let branch = if matched { on_pass } else { on_fail };
+                    if let Some(lbl) = exec_nested_depth(
+                        branch,
+                        scale_x,
+                        scale_y,
+                        subs,
+                        client,
+                        event_tx,
+                        cmd_rx,
+                        depth + 1,
+                    )
+                    .await?
+                    {
+                        return Ok(Some(lbl));
+                    }
+                }
+                MacroStep::IfOcrContains {
+                    x,
+                    y,
+                    w,
+                    h,
+                    expected_text,
+                    on_pass,
+                    on_fail,
+                } => {
+                    let (sx, sy) = (sc(*x, scale_x), sc(*y, scale_y));
+                    let (sw, sh) = (sc(*w, scale_x), sc(*h, scale_y));
+                    let engine = std::sync::Arc::new(
+                        tokio::task::spawn_blocking(crate::ocr::load_engine)
+                            .await
+                            .map_err(|e| e.to_string())?
+                            .map_err(|e| e.to_string())?,
+                    );
+                    let (fb_data, fw, fh) = {
+                        let c = client.as_ref().ok_or("Not connected")?;
+                        c.request_update(true).await.ok();
+                        c.wait_for_update(200).await.ok();
+                        let fb = c.framebuffer.read().await;
+                        (fb.data.clone(), fb.width, fb.height)
+                    };
+                    let expected = expected_text.clone();
+                    let recognized = tokio::task::spawn_blocking(move || {
+                        crate::ocr::recognize_region(&engine, &fb_data, fw, fh, sx, sy, sw, sh)
+                    })
+                    .await
+                    .map_err(|e| e.to_string())?
+                    .map_err(|e| e.to_string())?;
+                    let branch = if recognized.contains(expected.as_str()) {
+                        on_pass
+                    } else {
+                        on_fail
+                    };
+                    if let Some(lbl) = exec_nested_depth(
+                        branch,
+                        scale_x,
+                        scale_y,
+                        subs,
+                        client,
+                        event_tx,
+                        cmd_rx,
+                        depth + 1,
+                    )
+                    .await?
+                    {
+                        return Ok(Some(lbl));
+                    }
+                }
+                MacroStep::CallSub { name } => {
+                    if let Some(sub) = subs.iter().find(|s| &s.name == name) {
+                        let sub_steps = sub.steps.clone();
+                        if let Some(lbl) = exec_nested_depth(
+                            &sub_steps,
+                            scale_x,
+                            scale_y,
+                            subs,
+                            client,
+                            event_tx,
+                            cmd_rx,
+                            depth + 1,
+                        )
+                        .await?
+                        {
+                            return Ok(Some(lbl));
+                        }
+                    } else {
+                        return Err(format!("Subroutine \"{name}\" not found"));
+                    }
+                }
+                // All other step types are leaf steps.
+                step => {
+                    run_step(step, 0, 0, scale_x, scale_y, client, event_tx, cmd_rx).await?;
+                }
+            }
+        }
+        Ok(None)
+    })
+}
+
+async fn run_step(
+    step: &MacroStep,
+    index: usize,
+    total: usize,
+    scale_x: f32,
+    scale_y: f32,
+    client: &mut Option<VncClient>,
+    event_tx: &mpsc::Sender<BridgeEvent>,
+    cmd_rx: &mut mpsc::Receiver<VncCommand>,
+) -> Result<(), String> {
+    let c = client.as_ref().ok_or("Not connected")?;
+
+    match step {
+        MacroStep::Click { x, y } => {
+            let (x, y) = (sc(*x, scale_x), sc(*y, scale_y));
+            c.send_pointer(x, y, button::LEFT)
+                .await
+                .map_err(|e| e.to_string())?;
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            c.send_pointer(x, y, 0).await.map_err(|e| e.to_string())?;
+        }
+        MacroStep::DoubleClick { x, y } => {
+            let (x, y) = (sc(*x, scale_x), sc(*y, scale_y));
+            for _ in 0..2 {
+                c.send_pointer(x, y, button::LEFT).await.ok();
+                tokio::time::sleep(Duration::from_millis(30)).await;
+                c.send_pointer(x, y, 0).await.ok();
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        }
+        MacroStep::RightClick { x, y } => {
+            let (x, y) = (sc(*x, scale_x), sc(*y, scale_y));
+            c.send_pointer(x, y, button::RIGHT).await.ok();
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            c.send_pointer(x, y, 0).await.ok();
+        }
+        MacroStep::Drag {
+            from_x,
+            from_y,
+            to_x,
+            to_y,
+        } => {
+            let (fx, fy) = (sc(*from_x, scale_x), sc(*from_y, scale_y));
+            let (tx, ty) = (sc(*to_x, scale_x), sc(*to_y, scale_y));
+            c.send_pointer(fx, fy, button::LEFT).await.ok();
+            tokio::time::sleep(Duration::from_millis(80)).await;
+            for step in 1..=10usize {
+                let r = step as f32 / 10.0;
+                let ix = (fx as f32 + (tx as f32 - fx as f32) * r) as u16;
+                let iy = (fy as f32 + (ty as f32 - fy as f32) * r) as u16;
+                c.send_pointer(ix, iy, button::LEFT).await.ok();
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                // Forward live frame so the drag is visible in the UI
+                c.request_update(true).await.ok();
+                c.wait_for_update(16).await.ok();
+                let fb = c.framebuffer.read().await;
+                let _ = event_tx.send(BridgeEvent::Frame {
+                    data: fb.data.clone(),
+                    width: fb.width,
+                    height: fb.height,
+                });
+            }
+            c.send_pointer(tx, ty, 0).await.ok();
+        }
+        MacroStep::TypeText { text } => {
+            for ch in text.chars() {
+                let sym = keysym::from_char(ch);
+                if ch.is_ascii_uppercase() {
+                    c.send_key(keysym::SHIFT_L, true).await.ok();
+                    c.send_key(sym, true).await.ok();
+                    c.send_key(sym, false).await.ok();
+                    c.send_key(keysym::SHIFT_L, false).await.ok();
+                } else {
+                    c.send_key(sym, true).await.ok();
+                    c.send_key(sym, false).await.ok();
+                }
+                tokio::time::sleep(Duration::from_millis(30)).await;
+            }
+        }
+        MacroStep::KeyPress { keysym } => {
+            c.send_key(*keysym, true).await.ok();
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            c.send_key(*keysym, false).await.ok();
+        }
+        MacroStep::KeyCombo { modifiers, key } => {
+            for &m in modifiers {
+                c.send_key(m, true).await.ok();
+            }
+            c.send_key(*key, true).await.ok();
+            c.send_key(*key, false).await.ok();
+            for &m in modifiers.iter().rev() {
+                c.send_key(m, false).await.ok();
+            }
+        }
+        MacroStep::WaitMs { ms } => {
+            // Allow stop during long waits by sleeping in small chunks.
+            // Also forward frames so the user sees the screen updating.
+            let end = tokio::time::Instant::now() + Duration::from_millis(*ms);
+            while tokio::time::Instant::now() < end {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                if let Ok(VncCommand::PlayStop) = cmd_rx.try_recv() {
+                    return Err("Stopped by user".into());
+                }
+                c.request_update(true).await.ok();
+                c.wait_for_update(16).await.ok();
+                let fb = c.framebuffer.read().await;
+                let _ = event_tx.send(BridgeEvent::Frame {
+                    data: fb.data.clone(),
+                    width: fb.width,
+                    height: fb.height,
+                });
+            }
+        }
+        MacroStep::VerifyRegion {
+            x,
+            y,
+            w,
+            h,
+            expected_r,
+            expected_g,
+            expected_b,
+            tolerance,
+            timeout_ms,
+            label,
+            ..
+        } => {
+            let (x, y) = (sc(*x, scale_x), sc(*y, scale_y));
+            let (w, h) = (sc(*w, scale_x), sc(*h, scale_y));
+            let t = *tolerance as i32;
+            let deadline = tokio::time::Instant::now() + Duration::from_millis(*timeout_ms);
+            loop {
+                c.request_update(true).await.ok();
+                c.wait_for_update(200).await.ok();
+                let (matched, fb_data, fw, fh) = {
+                    let fb = c.framebuffer.read().await;
+                    let (r, g, b) = fb.region_avg_color(x, y, w, h);
+                    let matched = (r as i32 - *expected_r as i32).abs() <= t
+                        && (g as i32 - *expected_g as i32).abs() <= t
+                        && (b as i32 - *expected_b as i32).abs() <= t;
+                    (matched, fb.data.clone(), fb.width, fb.height)
+                };
+                let _ = event_tx.send(BridgeEvent::Frame {
+                    data: fb_data,
+                    width: fw,
+                    height: fh,
+                });
+                if matched {
+                    break;
+                }
+                if tokio::time::Instant::now() >= deadline {
+                    return Err(format!(
+                        "Verify region '{label}' timed out after {timeout_ms}ms"
+                    ));
+                }
+                if let Ok(VncCommand::PlayStop) = cmd_rx.try_recv() {
+                    return Err("Stopped by user".into());
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        }
+        MacroStep::VerifyRegionImage {
+            x,
+            y,
+            w,
+            h,
+            reference_png,
+            tolerance,
+            match_pct,
+            timeout_ms,
+            label,
+            ..
+        } => {
+            if reference_png.is_empty() {
+                return Err(format!(
+                    "Image verify '{label}': no reference image captured"
+                ));
+            }
+            let ref_bytes = base64::engine::general_purpose::STANDARD
+                .decode(reference_png)
+                .map_err(|e| format!("Image verify '{label}': bad base64 — {e}"))?;
+            let ref_img = image::load_from_memory(&ref_bytes)
+                .map_err(|e| format!("Image verify '{label}': bad PNG — {e}"))?
+                .to_rgba8();
+
+            let (x, y) = (sc(*x, scale_x), sc(*y, scale_y));
+            let (w, h) = (sc(*w, scale_x), sc(*h, scale_y));
+            let deadline = tokio::time::Instant::now() + Duration::from_millis(*timeout_ms);
+            loop {
+                c.request_update(true).await.ok();
+                c.wait_for_update(200).await.ok();
+                let (fb_data, fw, fh) = {
+                    let fb = c.framebuffer.read().await;
+                    (fb.data.clone(), fb.width, fb.height)
+                };
+                let _ = event_tx.send(BridgeEvent::Frame {
+                    data: fb_data.clone(),
+                    width: fw,
+                    height: fh,
+                });
+                if region_image_matches(
+                    &fb_data, fw, fh, x, y, w, h, &ref_img, *tolerance, *match_pct,
+                ) {
+                    break;
+                }
+                if tokio::time::Instant::now() >= deadline {
+                    return Err(format!(
+                        "Image verify '{label}' timed out after {timeout_ms}ms"
+                    ));
+                }
+                if let Ok(VncCommand::PlayStop) = cmd_rx.try_recv() {
+                    return Err("Stopped by user".into());
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        }
+        MacroStep::WaitForPixel {
+            x,
+            y,
+            r,
+            g,
+            b,
+            tolerance,
+            timeout_ms,
+            ..
+        } => {
+            let (x, y) = (sc(*x, scale_x), sc(*y, scale_y));
+            let t = *tolerance as i32;
+            let deadline = tokio::time::Instant::now() + Duration::from_millis(*timeout_ms);
+            loop {
+                c.request_update(true).await.ok();
+                c.wait_for_update(200).await.ok();
+                let (matched, fb_data, fw, fh) = {
+                    let fb = c.framebuffer.read().await;
+                    let (pr, pg, pb, _) = fb.get_pixel(x as usize, y as usize);
+                    let matched = (pr as i32 - *r as i32).abs() <= t
+                        && (pg as i32 - *g as i32).abs() <= t
+                        && (pb as i32 - *b as i32).abs() <= t;
+                    (matched, fb.data.clone(), fb.width, fb.height)
+                };
+                let _ = event_tx.send(BridgeEvent::Frame {
+                    data: fb_data,
+                    width: fw,
+                    height: fh,
+                });
+                if matched {
+                    break;
+                }
+                if tokio::time::Instant::now() >= deadline {
+                    return Err(format!("WaitForPixel at ({x},{y}) timed out"));
+                }
+                if let Ok(VncCommand::PlayStop) = cmd_rx.try_recv() {
+                    return Err("Stopped by user".into());
+                }
+                // Pace the polling: when the server answers update requests
+                // immediately this loop would otherwise spin flat out.
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        }
+        MacroStep::Screenshot { path } => {
+            c.framebuffer
+                .read()
+                .await
+                .save_png(path)
+                .map_err(|e| e.to_string())?;
+        }
+        MacroStep::VerifyRegionOcr {
+            x,
+            y,
+            w,
+            h,
+            expected_text,
+            timeout_ms,
+            label,
+            ..
+        } => {
+            let (x, y) = (sc(*x, scale_x), sc(*y, scale_y));
+            let (w, h) = (sc(*w, scale_x), sc(*h, scale_y));
+
+            let engine = std::sync::Arc::new(
+                tokio::task::spawn_blocking(crate::ocr::load_engine)
+                    .await
+                    .map_err(|e| e.to_string())?
+                    .map_err(|e| e.to_string())?,
+            );
+
+            let deadline = tokio::time::Instant::now() + Duration::from_millis(*timeout_ms);
+            loop {
+                c.request_update(true).await.ok();
+                c.wait_for_update(200).await.ok();
+
+                let (fb_data, fw, fh) = {
+                    let fb = c.framebuffer.read().await;
+                    (fb.data.clone(), fb.width, fb.height)
+                };
+                let _ = event_tx.send(BridgeEvent::Frame {
+                    data: fb_data.clone(),
+                    width: fw,
+                    height: fh,
+                });
+                let engine_ref = engine.clone();
+                let recognized = tokio::task::spawn_blocking(move || {
+                    crate::ocr::recognize_region(&engine_ref, &fb_data, fw, fh, x, y, w, h)
+                })
+                .await
+                .map_err(|e| e.to_string())?
+                .map_err(|e| e.to_string())?;
+
+                let _ = event_tx.send(BridgeEvent::PlaybackStep {
+                    index,
+                    total,
+                    label: format!("OCR '{label}': read \"{}\"", recognized),
+                });
+
+                if recognized.contains(expected_text.as_str()) {
+                    break;
+                }
+                if tokio::time::Instant::now() >= deadline {
+                    return Err(format!(
+                        "OCR verify '{label}' timed out: expected \"{expected_text}\", last read \"{recognized}\""
+                    ));
+                }
+                if let Ok(VncCommand::PlayStop) = cmd_rx.try_recv() {
+                    return Err("Stopped by user".into());
+                }
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+        }
+        MacroStep::Comment { .. }
+        | MacroStep::Group { .. }
+        | MacroStep::IfPixelMatch { .. }
+        | MacroStep::IfRegionMatch { .. }
+        | MacroStep::IfOcrContains { .. }
+        | MacroStep::CallSub { .. }
+        | MacroStep::Label { .. }
+        | MacroStep::JumpTo { .. }
+        | MacroStep::Repeat { .. } => {
+            // These are handled at the execute_macro / exec_nested level, not here.
+        }
+    }
+    Ok(())
+}
+
+fn step_label(step: &MacroStep) -> String {
+    match step {
+        MacroStep::Click { x, y } => format!("Click ({x},{y})"),
+        MacroStep::DoubleClick { x, y } => format!("Double-click ({x},{y})"),
+        MacroStep::RightClick { x, y } => format!("Right-click ({x},{y})"),
+        MacroStep::Drag {
+            from_x,
+            from_y,
+            to_x,
+            to_y,
+        } => format!("Drag ({from_x},{from_y})→({to_x},{to_y})"),
+        MacroStep::TypeText { text } => format!("Type {:?}", &text[..text.len().min(20)]),
+        MacroStep::KeyPress { keysym } => format!("Key 0x{keysym:04X}"),
+        MacroStep::KeyCombo { key, .. } => format!("Combo 0x{key:04X}"),
+        MacroStep::WaitMs { ms } => format!("Wait {ms} ms"),
+        MacroStep::VerifyRegion { label, .. } => format!("Verify \"{label}\""),
+        MacroStep::VerifyRegionOcr {
+            label,
+            expected_text,
+            ..
+        } => {
+            format!(
+                "OCR verify \"{label}\" ← \"{}\"",
+                &expected_text[..expected_text.len().min(20)]
+            )
+        }
+        MacroStep::WaitForPixel { x, y, .. } => format!("Wait pixel ({x},{y})"),
+        MacroStep::Screenshot { path } => format!("Screenshot → {path}"),
+        MacroStep::Comment { text } => format!("# {text}"),
+        MacroStep::Group { name, steps } => {
+            if steps.is_empty() {
+                format!("◆ {name}")
+            } else {
+                format!("◆ {name} ({} steps)", steps.len())
+            }
+        }
+        MacroStep::IfPixelMatch {
+            x,
+            y,
+            on_pass,
+            on_fail,
+            ..
+        } => format!("If pixel ({x},{y}) → ✓{} ✗{}", on_pass.len(), on_fail.len()),
+        MacroStep::IfRegionMatch {
+            x,
+            y,
+            w,
+            h,
+            on_pass,
+            on_fail,
+            ..
+        } => format!(
+            "If region ({x},{y} {w}×{h}) → ✓{} ✗{}",
+            on_pass.len(),
+            on_fail.len()
+        ),
+        MacroStep::IfOcrContains {
+            expected_text,
+            on_pass,
+            on_fail,
+            ..
+        } => {
+            let preview = &expected_text[..expected_text.len().min(15)];
+            format!(
+                "If OCR \"{preview}\" → ✓{} ✗{}",
+                on_pass.len(),
+                on_fail.len()
+            )
+        }
+        MacroStep::CallSub { name } => format!("Call «{name}»"),
+        MacroStep::Label { name } => format!(":{name}"),
+        MacroStep::JumpTo { label } => format!("→ :{label}"),
+        MacroStep::VerifyRegionImage { label, .. } => format!("[img] \"{label}\""),
+        MacroStep::Repeat { count, steps } => format!("↺ ×{count} ({} steps)", steps.len()),
+    }
+}
+
+// ── Image comparison helper ───────────────────────────────────────────────────
+
+/// Extract a rectangular region from a raw RGBA framebuffer into an RgbaImage.
+fn extract_fb_region(
+    fb: &[u8],
+    fw: u16,
+    fh: u16,
+    x: u16,
+    y: u16,
+    w: u16,
+    h: u16,
+) -> image::RgbaImage {
+    let (fw, fh) = (fw as usize, fh as usize);
+    let (x, y, w, h) = (x as usize, y as usize, w as usize, h as usize);
+    let mut out = image::RgbaImage::new(w as u32, h as u32);
+    for row in 0..h {
+        let fy = y + row;
+        if fy >= fh {
+            break;
+        }
+        for col in 0..w {
+            let fx = x + col;
+            if fx >= fw {
+                break;
+            }
+            let i = (fy * fw + fx) * 4;
+            if i + 3 < fb.len() {
+                out.put_pixel(
+                    col as u32,
+                    row as u32,
+                    image::Rgba([fb[i], fb[i + 1], fb[i + 2], fb[i + 3]]),
+                );
+            }
+        }
+    }
+    out
+}
+
+/// Compare a framebuffer region against a reference RGBA image.
+/// Returns true when the fraction of matching pixels ≥ `match_pct`.
+fn region_image_matches(
+    fb: &[u8],
+    fw: u16,
+    fh: u16,
+    x: u16,
+    y: u16,
+    w: u16,
+    h: u16,
+    reference: &image::RgbaImage,
+    tolerance: u8,
+    match_pct: f32,
+) -> bool {
+    let current = extract_fb_region(fb, fw, fh, x, y, w, h);
+    // Resize current to reference dimensions if they differ (handles scale changes).
+    let current = if current.width() != reference.width() || current.height() != reference.height()
+    {
+        image::imageops::resize(
+            &current,
+            reference.width(),
+            reference.height(),
+            image::imageops::FilterType::Nearest,
+        )
+    } else {
+        current
+    };
+    let t = tolerance as i32;
+    let total = (reference.width() * reference.height()) as u64;
+    if total == 0 {
+        return false;
+    }
+    let matching = current
+        .pixels()
+        .zip(reference.pixels())
+        .filter(|(c, r)| {
+            (c[0] as i32 - r[0] as i32).abs() <= t
+                && (c[1] as i32 - r[1] as i32).abs() <= t
+                && (c[2] as i32 - r[2] as i32).abs() <= t
+        })
+        .count() as u64;
+    (matching as f32 / total as f32) >= match_pct
+}

@@ -1,0 +1,4 @@
+OPTIVNC_LIBRARY[sdk=iphoneos*] = $(PROJECT_DIR)/RustLibraries/device/liboptivnc_ffi.a
+OPTIVNC_LIBRARY[sdk=iphonesimulator*] = $(PROJECT_DIR)/RustLibraries/simulator/liboptivnc_ffi.a
+OTHER_LDFLAGS = $(inherited) -force_load "$(OPTIVNC_LIBRARY)" -Wl,-export_dynamic -framework Security -liconv
+CODE_SIGN_ENTITLEMENTS = Runner/Runner.entitlements

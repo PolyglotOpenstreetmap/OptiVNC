@@ -1,0 +1,79 @@
+[workspace]
+members = [".", "crates/optivnc_core", "crates/optivnc_ffi", "crates/optivnc_ssh"]
+resolver = "3"
+
+[package]
+name = "optivnc"
+version = "0.1.0"
+edition = "2024"
+license = "MPL-2.0"
+
+[lib]
+name = "optivnc"
+path = "src/lib.rs"
+
+[[bin]]
+name = "optivnc"
+path = "src/main.rs"
+
+[features]
+default = []
+# Macro recording, playback and editing (GUI, `play` subcommand, OCR).
+macros = ["dep:base64", "dep:ocrs", "dep:rten", "dep:serde_json"]
+
+[dependencies]
+optivnc_core = { path = "crates/optivnc_core" }
+optivnc_ssh = { path = "crates/optivnc_ssh" }
+tokio = { version = "1", features = ["full"] }
+bytes = "1"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+anyhow = "1"
+thiserror = "2"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", optional = true }
+clap = { version = "4", features = ["derive"] }
+des = "0.8"
+
+# GUI
+eframe = { version = "0.37", features = ["persistence"] }
+egui = { version = "0.37", features = ["monochrome_emoji_fonts"] } # 0.37 no longer bundles emoji by default
+rfd = "0.15" # same as CommCenterII, so the app builds one rfd
+
+base64 = { version = "0.22", optional = true }
+
+# OCR (only the macro verify steps use it)
+ocrs = { version = "0.11", optional = true }
+rten = { version = "0.22", optional = true }
+
+[dev-dependencies]
+# The SSH loopback fixtures use russh's server API.
+russh = "0.60.3"
+rand = "0.10"
+
+# Credential storage
+# NOTE: keyring 3.x ships with *no* platform backend enabled by default —
+# without an explicit backend feature, every Entry/get_password/set_password
+# call silently fails (swallowed by our own `.ok()` calls), so nothing ever
+# actually persists. This was the root cause of saved passwords never
+# surviving a restart.
+[target.'cfg(windows)'.dependencies]
+keyring = { version = "3", default-features = false, features = ["windows-native"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+keyring = { version = "3", default-features = false, features = ["sync-secret-service", "crypto-rust"] }
+
+# Keep the egui family on the storytold fork used by craft-libs (must match CommCenterII).
+[patch.crates-io]
+ecolor = { git = "https://github.com/storytold/egui.git", rev = "6d518fc799681571963842f95b55a6b68431b15a" }
+emath = { git = "https://github.com/storytold/egui.git", rev = "6d518fc799681571963842f95b55a6b68431b15a" }
+epaint = { git = "https://github.com/storytold/egui.git", rev = "6d518fc799681571963842f95b55a6b68431b15a" }
+epaint_default_fonts = { git = "https://github.com/storytold/egui.git", rev = "6d518fc799681571963842f95b55a6b68431b15a" }
+egui = { git = "https://github.com/storytold/egui.git", rev = "6d518fc799681571963842f95b55a6b68431b15a" }
+egui-winit = { git = "https://github.com/storytold/egui.git", rev = "6d518fc799681571963842f95b55a6b68431b15a" }
+egui-wgpu = { git = "https://github.com/storytold/egui.git", rev = "6d518fc799681571963842f95b55a6b68431b15a" }
+egui_glow = { git = "https://github.com/storytold/egui.git", rev = "6d518fc799681571963842f95b55a6b68431b15a" }
+egui_extras = { git = "https://github.com/storytold/egui.git", rev = "6d518fc799681571963842f95b55a6b68431b15a" }
+eframe = { git = "https://github.com/storytold/egui.git", rev = "6d518fc799681571963842f95b55a6b68431b15a" }
+winit = { git = "https://github.com/storytold/winit.git", rev = "a517b3846ee8457d84ee4975110bfda6797c44dc" }

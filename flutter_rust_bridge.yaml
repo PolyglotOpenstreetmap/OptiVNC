@@ -1,0 +1,6 @@
+rust_input: crate::api,crate::api::sftp
+rust_root: crates/optivnc_ffi/
+rust_output: crates/optivnc_ffi/src/frb_generated.rs
+dart_output: mobile/lib/src/rust
+dart_entrypoint_class_name: OptiVncRust
+stop_on_error: true

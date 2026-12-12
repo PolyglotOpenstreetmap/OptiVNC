@@ -1,0 +1,203 @@
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, mpsc};
+use std::time::Duration;
+
+use tokio::sync::mpsc as async_mpsc;
+
+use crate::ssh::{HashAlg, HostKeyPolicy, PublicKey, SftpConnection, SftpEntry, SshConnectOptions};
+
+pub(super) enum Job {
+    List(String),
+    Upload {
+        files: Vec<(PathBuf, String)>,
+    },
+    Download {
+        targets: Vec<(String, bool)>,
+        directory: PathBuf,
+    },
+    Remove(Vec<(String, bool)>),
+    CreateDirectory(String),
+}
+
+impl Job {
+    pub(super) fn activity(&self) -> &'static str {
+        match self {
+            Self::List(_) => "Reading remote folder",
+            Self::Upload { .. } => "Uploading",
+            Self::Download { .. } => "Downloading",
+            Self::Remove(_) => "Deleting",
+            Self::CreateDirectory(_) => "Creating folder",
+        }
+    }
+}
+
+pub(super) enum Event {
+    Connected,
+    ConnectionFailed(String),
+    UnverifiedKey(String),
+    Progress { done: usize, total: usize },
+    Complete(Result<Output, String>),
+}
+
+pub(super) enum Output {
+    Listing {
+        path: String,
+        entries: Vec<SftpEntry>,
+    },
+    Change(String),
+}
+
+struct VerifyHost {
+    expected: Option<String>,
+    presented: Mutex<Option<String>>,
+}
+
+impl HostKeyPolicy for VerifyHost {
+    fn check(&self, _host: &str, _port: u16, key: &PublicKey) -> bool {
+        let fingerprint = key.fingerprint(HashAlg::Sha256).to_string();
+        let matches = self.expected.as_ref() == Some(&fingerprint);
+        if !matches {
+            if let Ok(mut presented) = self.presented.lock() {
+                *presented = Some(fingerprint);
+            }
+        }
+        matches
+    }
+}
+
+pub(super) struct Worker {
+    commands: async_mpsc::UnboundedSender<Job>,
+    pub(super) events: mpsc::Receiver<Event>,
+    // Dropping the sender resolves the worker's cancellation receiver.
+    _cancel: tokio::sync::oneshot::Sender<()>,
+}
+
+impl Worker {
+    pub(super) fn start(
+        ctx: egui::Context,
+        mut options: SshConnectOptions,
+        expected_key: Option<String>,
+    ) -> Result<Self, String> {
+        let (commands, mut jobs) = async_mpsc::unbounded_channel();
+        let (out, events) = mpsc::channel();
+        let (cancel, canceled) = tokio::sync::oneshot::channel();
+        let host_key = Arc::new(VerifyHost {
+            expected: expected_key,
+            presented: Mutex::new(None),
+        });
+        options = options.with_host_key_policy(host_key.clone());
+        std::thread::Builder::new()
+            .name("optivnc-sftp".into())
+            .spawn(move || {
+                let emit = |event| {
+                    let _ = out.send(event);
+                    ctx.request_repaint_of(egui::ViewportId::ROOT);
+                };
+                let runtime = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
+                    Ok(runtime) => runtime,
+                    Err(error) => {
+                        emit(Event::ConnectionFailed(format!("Could not start SFTP: {error}")));
+                        return;
+                    }
+                };
+                runtime.block_on(async {
+                    tokio::select! {
+                        biased;
+                        _ = canceled => {}
+                        _ = async {
+                            let client = match tokio::time::timeout(
+                                Duration::from_secs(30),
+                                SftpConnection::connect(options),
+                            ).await {
+                                Ok(Ok(client)) => client,
+                                result => {
+                                    let presented = host_key.presented.lock().ok()
+                                        .and_then(|mut key| key.take());
+                                    let event = match (presented, &host_key.expected) {
+                                        (Some(presented), None) => Event::UnverifiedKey(presented),
+                                        (Some(presented), Some(expected)) => Event::ConnectionFailed(
+                                            format!("Host key changed. Expected {expected}, received {presented}.")
+                                        ),
+                                        _ => Event::ConnectionFailed(match result {
+                                            Ok(Err(err)) => err,
+                                            Err(_) => "Timed out connecting to the server.".into(),
+                                            Ok(Ok(_)) => unreachable!(),
+                                        }),
+                                    };
+                                    emit(event);
+                                    return;
+                                }
+                            };
+                            emit(Event::Connected);
+                            while let Some(job) = jobs.recv().await {
+                                let result = run(&client, job, |done, total| {
+                                    emit(Event::Progress { done, total });
+                                }).await;
+                                emit(Event::Complete(result));
+                            }
+                        } => {}
+                    }
+                });
+            })
+            .map_err(|error| format!("Could not start SFTP: {error}"))?;
+        Ok(Self {
+            commands,
+            events,
+            _cancel: cancel,
+        })
+    }
+
+    pub(super) fn send(&self, job: Job) -> bool {
+        self.commands.send(job).is_ok()
+    }
+}
+
+async fn run(
+    client: &SftpConnection,
+    job: Job,
+    progress: impl Fn(usize, usize),
+) -> Result<Output, String> {
+    let output = match job {
+        Job::List(path) => {
+            let entries =
+                tokio::time::timeout(Duration::from_secs(30), client.files().list_dir(&path))
+                    .await
+                    .map_err(|_| format!("Timed out reading {path}"))??;
+            Output::Listing { path, entries }
+        }
+        Job::Upload { files } => {
+            let total = files.len();
+            progress(0, total);
+            for (index, (local, remote)) in files.into_iter().enumerate() {
+                client.files().upload_file(&local, &remote).await?;
+                progress(index + 1, total);
+            }
+            Output::Change(format!("Uploaded {total} file(s)."))
+        }
+        Job::Download { targets, directory } => {
+            progress(0, targets.len());
+            let mut files = 0;
+            for (index, target) in targets.iter().enumerate() {
+                files += client
+                    .download_many(std::slice::from_ref(target), &directory)
+                    .await?
+                    .files;
+                progress(index + 1, targets.len());
+            }
+            Output::Change(format!("Downloaded {files} file(s)."))
+        }
+        Job::Remove(targets) => {
+            progress(0, targets.len());
+            for (index, target) in targets.iter().enumerate() {
+                client.remove_many(std::slice::from_ref(target)).await?;
+                progress(index + 1, targets.len());
+            }
+            Output::Change(format!("Deleted {} item(s).", targets.len()))
+        }
+        Job::CreateDirectory(path) => {
+            client.files().create_dir(&path).await?;
+            Output::Change(format!("Created {path}."))
+        }
+    };
+    Ok(output)
+}

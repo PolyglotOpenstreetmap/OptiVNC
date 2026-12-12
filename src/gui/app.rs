@@ -1,0 +1,2016 @@
+use std::time::Duration;
+
+use egui::{
+    Color32, Rect, RichText, Sense, Stroke, TextureHandle,
+    TextureOptions, vec2,
+};
+
+use tracing::{debug, warn};
+
+use crate::bridge::{Bridge, BridgeEvent, TlsPolicy, VncCommand};
+use crate::connections::SavedConnection;
+use crate::gui::overlay::screen_to_vnc;
+use crate::input::{button, keysym};
+use crate::gui::session_windows;
+use crate::session_manager::{SessionId, SessionManager};
+
+#[cfg(feature = "macros")]
+mod macro_ui;
+
+// ── App state ─────────────────────────────────────────────────────────────────
+
+#[derive(PartialEq)]
+enum ConnState {
+    Disconnected,
+    Connecting,
+    Connected,
+    Error(String),
+}
+
+
+/// What the post-connect "save this connection?" prompt should offer.
+enum SaveConnectionPrompt {
+    /// host:port isn't in the saved-connections list at all.
+    New,
+    /// host:port is already saved as `nickname`, but we just connected with
+    /// a password the keyring didn't already have on file for it.
+    UpdatedCredential { nickname: String },
+}
+
+/// A save-under-`nickname` request that collided with an existing entry —
+/// staged until the user confirms (or cancels) overwriting it.
+struct PendingOverwrite {
+    nickname: String,
+    host: String,
+    port: u16,
+}
+
+// ── Main app struct ───────────────────────────────────────────────────────────
+
+/// Per-connection state: the connection form, the live bridge and the macro
+/// recorder/player/overlays of ONE VNC session. Shared preferences stay on
+/// [`OptiVncApp`].
+pub struct VncSession {
+    // ── Connection form ───────────────────────────────────────────────────────
+    host: String,
+    port_str: String,
+    password: String,
+    show_password: bool,
+    /// The `host:port` the most recent Connect was actually sent to. The form
+    /// fields can be edited while connected, so this (not the form) says
+    /// which endpoint the live connection talks to.
+    connect_target: Option<(String, u16)>,
+    /// The endpoint of the attempt whose `Connected` event the bridge has
+    /// confirmed; only this (never the merely requested `connect_target`)
+    /// says what the live connection talks to.
+    confirmed_target: Option<(String, u16)>,
+    /// Id of the most recent Connect sent (0 = none / disconnected). Carried
+    /// through the bridge so only the matching attempt's `Connected` event
+    /// confirms an endpoint.
+    attempt_seq: u64,
+    /// Set right before sending Connect: true if the password we're about to
+    /// try is *not* what the keyring already has on file for this host:port
+    /// (i.e. the user typed it fresh, or corrected a stale/missing one).
+    connecting_with_new_credential: bool,
+    /// The current session runs inside a TLS tunnel.
+    encrypted: bool,
+    /// Set when the server's certificate differs from the pinned one and the
+    /// user has to decide whether to trust the new one.
+    cert_prompt: Option<CertPrompt>,
+    /// Path of the `.vnc` file this session was opened from, if any — lets
+    /// "save as .vnc file" update that same file instead of always prompting
+    /// for a fresh location.
+    current_vnc_path: Option<std::path::PathBuf>,
+    // Drafts belong to the session that is editing or connecting.
+    selected_connection: Option<String>,
+    new_nickname: String,
+    pending_save_connection: Option<SaveConnectionPrompt>,
+    pending_overwrite: Option<PendingOverwrite>,
+
+    // ── Runtime state ─────────────────────────────────────────────────────────
+    conn: ConnState,
+    vnc_w: u16,
+    vnc_h: u16,
+    vnc_name: String,
+
+    // ── Bridge ────────────────────────────────────────────────────────────────
+    bridge: Option<Bridge>,
+
+    // ── Framebuffer display ───────────────────────────────────────────────────
+    texture: Option<TextureHandle>,
+    /// Latest raw RGBA bytes (kept for colour sampling when adding regions)
+    last_frame: Vec<u8>,
+
+    #[cfg(feature = "macros")]
+    mac: macro_ui::MacroState,
+
+    /// Last (x, y) sent as a hover/move PointerEvent — used to suppress
+    /// redundant duplicate sends on frames where the mouse hasn't moved
+    /// (egui reports `hovered()` every repaint, not just on movement).
+    last_pointer_sent: Option<(u16, u16)>,
+
+    // ── Status bar ────────────────────────────────────────────────────────────
+    status: String,
+
+}
+
+impl VncSession {
+    /// Start a new connection attempt to the form's host on `port`: records the
+    /// requested target, invalidates any earlier confirmation and returns the
+    /// id to tag the Connect command with.
+    fn begin_attempt(&mut self, port: u16) -> u64 {
+        self.attempt_seq += 1;
+        self.connect_target = Some((self.host.clone(), port));
+        self.confirmed_target = None;
+        self.attempt_seq
+    }
+
+    /// A `Connected` event for `attempt` arrived. Confirms the requested target
+    /// and returns true only if it is the latest attempt.
+    fn confirm_attempt(&mut self, attempt: u64) -> bool {
+        if attempt == 0 || attempt != self.attempt_seq {
+            return false;
+        }
+        self.confirmed_target = self.connect_target.clone();
+        self.confirmed_target.is_some()
+    }
+
+    /// Send a command to this session's bridge. Errors (like a closed
+    /// channel) are returned so call sites can keep their `.ok()`.
+    fn send_cmd(&self, cmd: VncCommand) -> Result<(), std::sync::mpsc::SendError<VncCommand>> {
+        match &self.bridge {
+            Some(b) => b.cmd_tx.send(cmd),
+            None => Err(std::sync::mpsc::SendError(cmd)),
+        }
+    }
+
+    /// Next pending bridge event, if any.
+    fn try_event(&self) -> Option<BridgeEvent> {
+        self.bridge.as_ref().and_then(|b| b.event_rx.try_recv().ok())
+    }
+
+    /// Cheap stand-in (no bridge thread) parked in `OptiVncApp::s` while no
+    /// session is swapped in.
+    fn placeholder() -> Self {
+        Self {
+            host: String::new(),
+            port_str: String::new(),
+            password: String::new(),
+            show_password: false,
+            connect_target: None,
+            confirmed_target: None,
+            attempt_seq: 0,
+            connecting_with_new_credential: false,
+            encrypted: false,
+            cert_prompt: None,
+            current_vnc_path: None,
+            selected_connection: None,
+            new_nickname: String::new(),
+            pending_save_connection: None,
+            pending_overwrite: None,
+            conn: ConnState::Disconnected,
+            vnc_w: 0,
+            vnc_h: 0,
+            vnc_name: String::new(),
+            bridge: None,
+            texture: None,
+            last_frame: Vec::new(),
+            last_pointer_sent: None,
+            #[cfg(feature = "macros")]
+            mac: macro_ui::MacroState::default(),
+            status: "Disconnected".into(),
+        }
+    }
+
+    /// Fresh session for `host:port` (spawns its bridge).
+    fn fresh(host: String, port_str: String, password: String) -> Self {
+        let mut s = Self::placeholder();
+        s.host = host;
+        s.port_str = port_str;
+        s.password = password;
+        s.bridge = Some(Bridge::spawn());
+        s
+    }
+}
+
+/// Viewport-id namespace of the embedded VNC sessions' detached windows.
+pub const VNC_WINDOW_NS: &str = "vnc";
+
+pub struct OptiVncApp {
+
+    // ── Saved connections ─────────────────────────────────────────────────────
+    connections: Vec<SavedConnection>,
+    /// Set whenever `connections` is pushed/overwritten/removed; consumed by
+    /// [`OptiVncApp::take_connections_dirty`] so an embedding host can re-import
+    /// on the frame something actually changed, instead of polling.
+    connections_dirty: bool,
+    /// Whether to use TLS (VeNCrypt) when the server offers it.
+    tls_policy: TlsPolicy,
+
+    // ── Connection persistence ────────────────────────────────────────────────
+    /// Auto-connect to the last host on startup
+    auto_connect: bool,
+    /// Set for exactly one frame on launch to fire the automatic connect
+    connect_on_first_frame: bool,
+
+    // ── OCR engine (loaded lazily on first use) ───────────────────────────────
+    #[cfg(feature = "macros")]
+    ocr_engine: Option<ocrs::OcrEngine>,
+    /// Error message from the last attempt to load the OCR engine
+    #[cfg(feature = "macros")]
+    ocr_load_error: Option<String>,
+
+    // ── Session state ─────────────────────────────────────────────────────────
+    /// Every open connection (docked tab or detached window).
+    sessions: SessionManager<VncSession>,
+    /// The session currently "swapped in" while its UI / events run; a
+    /// cheap placeholder otherwise. All per-connection code uses `self.s`.
+    s: VncSession,
+    /// Id of the session currently swapped into `s` (None outside).
+    cur_id: Option<SessionId>,
+}
+
+/// A refused certificate change awaiting the user's decision.
+struct CertPrompt {
+    host: String,
+    port: u16,
+    stored: String,
+    presented: String,
+}
+
+/// `ab12cd…` → `AB:12:CD:…` for display.
+fn format_fingerprint(hex: &str) -> String {
+    hex.as_bytes()
+        .chunks(2)
+        .map(|c| String::from_utf8_lossy(c).to_uppercase())
+        .collect::<Vec<_>>()
+        .join(":")
+}
+
+impl OptiVncApp {
+    /// Set the default encryption policy (e.g. from the embedding host).
+    pub fn set_tls_policy(&mut self, policy: TlsPolicy) {
+        self.tls_policy = policy;
+    }
+
+    /// True while the current session runs inside a TLS tunnel.
+    pub fn is_encrypted(&self) -> bool {
+        self.focused_state().is_some_and(|s| matches!(s.conn, ConnState::Connected) && s.encrypted)
+    }
+
+    pub fn new(
+        cc: &eframe::CreationContext<'_>,
+        initial: Option<crate::gui::InitialSettings>,
+    ) -> Self {
+        crate::keyring_pins::install();
+        // Restore connection details saved by the previous session
+        let stored_host = cc
+            .storage
+            .and_then(|s| eframe::get_value::<String>(s, "host"))
+            .unwrap_or_else(|| "localhost".into());
+        let stored_port = cc
+            .storage
+            .and_then(|s| eframe::get_value::<String>(s, "port"))
+            .unwrap_or_else(|| "5900".into());
+        let stored_auto_connect = cc
+            .storage
+            .and_then(|s| eframe::get_value::<bool>(s, "auto_connect"))
+            .unwrap_or(false);
+
+        // Command-line / .vnc file settings override stored ones
+        let (host, port_str, cli_password, cli_auto_connect) = match initial {
+            Some(ref init) => (
+                init.host.clone(),
+                init.port.to_string(),
+                init.password.clone(),
+                init.auto_connect,
+            ),
+            None => (stored_host, stored_port, None, false),
+        };
+
+        // Retrieve the saved password from the OS credential store.
+        // We distinguish three states:
+        //   • No entry in keyring   → password unknown, do NOT auto-connect (avoids
+        //                             failed attempts that could trigger firewalls)
+        //   • Entry == "__no_auth__" → server needs no password, auto-connect is safe
+        //   • Entry == <actual pw>  → use it, auto-connect is safe
+        debug!(
+            "startup: restored host='{host}' port='{port_str}' (checking keyring for this exact key)"
+        );
+        let (keyring_password, keyring_ready) = Self::keyring_lookup(&host, &port_str);
+        // A password supplied in memory by the launch source (.vnc file / CLI)
+        // is the device's real credential — used to connect now, and persisted
+        // to the keyring on a successful connect like any other working one.
+        let password = cli_password.unwrap_or(keyring_password);
+
+        let auto_connect = stored_auto_connect || cli_auto_connect;
+
+        let connections = cc
+            .storage
+            .and_then(|s| eframe::get_value::<Vec<SavedConnection>>(s, "saved_connections"))
+            .unwrap_or_default();
+
+        // Only fire the stored auto-connect when keyring has a usable credential.
+        // For CLI / file-association opens the user explicitly asked, so always fire.
+        let connect_on_first_frame = cli_auto_connect || (stored_auto_connect && keyring_ready);
+
+        let s = VncSession {
+            host,
+            port_str,
+            password,
+            show_password: false,
+            connect_target: None,
+            confirmed_target: None,
+            attempt_seq: 0,
+            connecting_with_new_credential: false,
+            encrypted: false,
+            cert_prompt: None,
+            current_vnc_path: None,
+            selected_connection: None,
+            new_nickname: String::new(),
+            pending_save_connection: None,
+            pending_overwrite: None,
+            conn: ConnState::Disconnected,
+            vnc_w: 0,
+            vnc_h: 0,
+            vnc_name: String::new(),
+            bridge: Some(Bridge::spawn()),
+            texture: None,
+            last_frame: Vec::new(),
+            last_pointer_sent: None,
+            #[cfg(feature = "macros")]
+            mac: macro_ui::MacroState::default(),
+            status: "Disconnected".into(),
+        };
+        let tls_policy = cc
+            .storage
+            .and_then(|s| eframe::get_value::<TlsPolicy>(s, "tls_policy"))
+            .unwrap_or_default();
+        Self::assemble(s, connections, tls_policy, auto_connect, connect_on_first_frame)
+    }
+
+    /// Build the app around its first session.
+    fn assemble(
+        first: VncSession,
+        connections: Vec<SavedConnection>,
+        tls_policy: TlsPolicy,
+        auto_connect: bool,
+        connect_on_first_frame: bool,
+    ) -> Self {
+        let mut sessions = SessionManager::new();
+        let label = format!("{}:{}", first.host, first.port_str);
+        sessions.open(label.clone(), label, first);
+        Self {
+            auto_connect,
+            connect_on_first_frame,
+            connections,
+            connections_dirty: false,
+            tls_policy,
+            #[cfg(feature = "macros")]
+            ocr_engine: None,
+            #[cfg(feature = "macros")]
+            ocr_load_error: None,
+            sessions,
+            s: VncSession::placeholder(),
+            cur_id: None,
+        }
+    }
+
+    /// Look up a saved credential for `host:port`. Classifies the keyring
+    /// entry into: no usable credential (`ready == false`, don't auto-connect
+    /// so we never send a blank password and trigger firewalls), a server
+    /// that needs no password (`"__no_auth__"`), or a real saved password.
+    fn keyring_lookup(host: &str, port_str: &str) -> (String, bool) {
+        let key = format!("{host}:{port_str}");
+        let entry = keyring::Entry::new("optivnc", &key);
+        let raw = match &entry {
+            Ok(e) => match e.get_password() {
+                Ok(pw) => Some(pw),
+                Err(e) => {
+                    debug!("keyring: no credential for '{key}' ({e})");
+                    None
+                }
+            },
+            Err(e) => {
+                warn!("keyring: could not open entry for '{key}': {e}");
+                None
+            }
+        };
+        match raw.as_deref() {
+            Some("__no_auth__") => {
+                debug!("keyring: '{key}' -> no-auth marker");
+                (String::new(), true)
+            }
+            Some(pw) if !pw.is_empty() => {
+                debug!(
+                    "keyring: '{key}' -> found a stored password ({} chars)",
+                    pw.len()
+                );
+                (pw.to_string(), true)
+            }
+            _ => (String::new(), false),
+        }
+    }
+
+    // ── Bridge event pump ─────────────────────────────────────────────────────
+
+    fn drain_events(&mut self, ctx: &egui::Context) {
+        while let Some(evt) = self.s.try_event() {
+            match evt {
+                BridgeEvent::CertificateChanged {
+                    host,
+                    port,
+                    stored,
+                    presented,
+                } => {
+                    self.s.conn = ConnState::Error(format!(
+                        "The TLS certificate of {host}:{port} changed — connection refused"
+                    ));
+                    self.s.cert_prompt = Some(CertPrompt {
+                        host,
+                        port,
+                        stored,
+                        presented,
+                    });
+                }
+                BridgeEvent::Connected {
+                    width,
+                    height,
+                    name,
+                    encrypted,
+                    attempt,
+                } => {
+                    // An earlier attempt that finished after a newer Connect
+                    // (or a Disconnect) was sent says nothing about the
+                    // current target: ignore it entirely.
+                    if !self.s.confirm_attempt(attempt) {
+                        continue;
+                    }
+                    self.s.encrypted = encrypted;
+                    self.s.cert_prompt = None;
+                    // Save the credential that just worked — this is the only
+                    // place we write to the keyring so failed attempts can never
+                    // corrupt a previously working password. Passwords supplied
+                    // in memory by a launch source (.vnc file / CLI) are the
+                    // device's real credential and get persisted here too.
+                    let keyring_key = format!("{}:{}", self.s.host, self.s.port_str);
+                    match keyring::Entry::new("optivnc", &keyring_key) {
+                        Ok(entry) => {
+                            let stored = if self.s.password.is_empty() {
+                                "__no_auth__"
+                            } else {
+                                &self.s.password
+                            };
+                            match entry.set_password(stored) {
+                                Ok(()) => {
+                                    debug!("keyring: saved credential for '{keyring_key}'")
+                                }
+                                Err(e) => warn!(
+                                    "keyring: failed to save credential for '{keyring_key}': {e}"
+                                ),
+                            }
+                        }
+                        Err(e) => {
+                            warn!("keyring: could not open entry for '{keyring_key}': {e}")
+                        }
+                    }
+                    self.s.vnc_w = width;
+                    self.s.vnc_h = height;
+                    self.s.vnc_name = name.clone();
+                    self.s.conn = ConnState::Connected;
+                    self.s.status = format!(
+                        "{} Connected — {name}  ({width}×{height}){}",
+                        if encrypted { "🔒" } else { "🔓" },
+                        if encrypted { "" } else { "  not encrypted" }
+                    );
+
+                    // Offer to save this connection: either it's brand new, or it's
+                    // an existing saved connection we just connected to using a
+                    // password the keyring didn't already have (e.g. it was
+                    // missing/stale and the user just typed the working one).
+                    let port_num: u16 = self.s.port_str.parse().unwrap_or(0);
+                    let existing = self
+                        .connections
+                        .iter()
+                        .find(|c| c.host == self.s.host && c.port == port_num);
+                    self.s.pending_save_connection = match existing {
+                        Some(c) if self.s.connecting_with_new_credential => {
+                            Some(SaveConnectionPrompt::UpdatedCredential {
+                                nickname: c.nickname.clone(),
+                            })
+                        }
+                        Some(_) => None,
+                        None => {
+                            self.s.new_nickname.clear();
+                            Some(SaveConnectionPrompt::New)
+                        }
+                    };
+                }
+                BridgeEvent::Disconnected => {
+                    self.s.confirmed_target = None;
+                    self.s.conn = ConnState::Disconnected;
+                    self.s.texture = None;
+                    self.s.status = "Disconnected".into();
+                }
+                BridgeEvent::Frame {
+                    data,
+                    width,
+                    height,
+                } => {
+                    self.s.last_frame = data.clone();
+                    let img = egui::ColorImage::from_rgba_unmultiplied(
+                        [width as usize, height as usize],
+                        &data,
+                    );
+                    self.s.texture = Some(ctx.load_texture("vnc-fb", img, TextureOptions::LINEAR));
+                }
+                BridgeEvent::Clipboard(text) => {
+                    // Mirror the remote's clipboard locally so a remote copy can be
+                    // pasted back with Ctrl+V: egui only raises a Paste event (which
+                    // we forward as a Ctrl+V chord) when the local clipboard is set.
+                    if !text.is_empty() {
+                        ctx.copy_text(text);
+                    }
+                }
+                #[cfg(feature = "macros")]
+                evt @ (BridgeEvent::PlaybackStep { .. }
+                | BridgeEvent::PlaybackDone
+                | BridgeEvent::PlaybackFailed { .. }
+                | BridgeEvent::PlaybackPaused { .. }) => self.on_playback_event(evt),
+                BridgeEvent::Error(e) => {
+                    self.s.conn = ConnState::Error(e.clone());
+                    self.s.status = format!("Error: {e}");
+                }
+            }
+        }
+    }
+
+    // ── Connect / disconnect ──────────────────────────────────────────────────
+
+    fn do_connect(&mut self) {
+        let port: u16 = self.s.port_str.parse().unwrap_or(5900);
+
+        // Is the password we're about to try different from (or better than)
+        // what the keyring already has on file? If so, a successful connect
+        // is worth prompting to save — even for an already-saved connection
+        // whose stored credential was missing or stale.
+        let (keyring_password, keyring_ready) = Self::keyring_lookup(&self.s.host, &self.s.port_str);
+        self.s.connecting_with_new_credential = !keyring_ready || keyring_password != self.s.password;
+
+        // NOTE: we do NOT write to the keyring here.  We write only on a
+        // *successful* connection (BridgeEvent::Connected) so that failed
+        // attempts — including those with an empty password — can never
+        // overwrite a previously working credential.
+        let attempt = self.s.begin_attempt(port);
+        self.s.send_cmd(VncCommand::Connect {
+                attempt,
+                host: self.s.host.clone(),
+                port,
+                password: if self.s.password.is_empty() {
+                    None
+                } else {
+                    Some(self.s.password.clone())
+                },
+                tls: self.tls_policy,
+            })
+            .ok();
+        self.s.conn = ConnState::Connecting;
+        self.s.status = format!("Connecting to {}:{}…", self.s.host, port);
+    }
+
+    fn do_disconnect(&mut self) {
+        self.s.send_cmd(VncCommand::Disconnect).ok();
+        self.s.conn = ConnState::Disconnected;
+        self.s.connect_target = None;
+        self.s.confirmed_target = None;
+        self.s.pending_save_connection = None;
+        self.s.attempt_seq = 0;
+        self.s.texture = None;
+        #[cfg(feature = "macros")]
+        self.s.mac.halt();
+        self.s.status = "Disconnected".into();
+    }
+
+    // ── Toolbar ───────────────────────────────────────────────────────────────
+
+    fn toolbar(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            let connected = self.s.conn == ConnState::Connected;
+
+            // Connect / Disconnect
+            if connected {
+                if ui.button("⏏ Disconnect").clicked() {
+                    self.do_disconnect();
+                }
+                if self.s.encrypted {
+                    ui.label(
+                        RichText::new("🔒 Encrypted (TLS)").color(Color32::from_rgb(90, 200, 120)),
+                    )
+                    .on_hover_text("This session runs inside a TLS (VeNCrypt) tunnel");
+                } else {
+                    ui.label(
+                        RichText::new("🔓 Not encrypted").color(Color32::from_rgb(230, 170, 60)),
+                    )
+                    .on_hover_text(
+                        "The server did not offer TLS (or TLS failed and policy was Prefer); \
+                         traffic is plaintext",
+                    );
+                }
+            }
+            #[cfg(feature = "macros")]
+            self.macro_toolbar(ui, connected);
+        });
+    }
+
+
+    // ── Connection form (shown when not connected) ────────────────────────────
+
+    fn connection_form(&mut self, ui: &mut egui::Ui) {
+        ui.vertical_centered(|ui| {
+            ui.add_space(60.0);
+            ui.label(RichText::new("OptiVNC").size(28.0).strong());
+            ui.add_space(24.0);
+
+            egui::Frame::NONE
+                .inner_margin(egui::Margin::symmetric(20, 16))
+                .corner_radius(8)
+                .stroke(Stroke::new(1.0, Color32::from_gray(70)))
+                .show(ui, |ui| {
+                    ui.set_width(280.0);
+                    let mut host_resp: Option<egui::Response> = None;
+                    let mut port_resp: Option<egui::Response> = None;
+                    let mut pw_resp: Option<egui::Response> = None;
+                    egui::Grid::new("conn")
+                        .num_columns(2)
+                        .spacing([8.0, 6.0])
+                        .show(ui, |ui| {
+                            ui.label("Host:");
+                            host_resp = Some(ui.text_edit_singleline(&mut self.s.host));
+                            ui.end_row();
+
+                            ui.label("Port:");
+                            port_resp = Some(ui.text_edit_singleline(&mut self.s.port_str));
+                            ui.end_row();
+
+                            ui.label("Encryption:");
+                            egui::ComboBox::from_id_salt("tls_policy_combo")
+                                .selected_text(match self.tls_policy {
+                                    TlsPolicy::Off => "Off",
+                                    TlsPolicy::Prefer => "Prefer",
+                                    TlsPolicy::Require => "Require",
+                                })
+                                .show_ui(ui, |ui| {
+                                    ui.selectable_value(&mut self.tls_policy, TlsPolicy::Off, "Off")
+                                        .on_hover_text("Plaintext types first; TLS only if nothing else is offered");
+                                    ui.selectable_value(
+                                        &mut self.tls_policy,
+                                        TlsPolicy::Prefer,
+                                        "Prefer",
+                                    )
+                                    .on_hover_text("Use TLS when the server offers it, else connect unencrypted");
+                                    ui.selectable_value(
+                                        &mut self.tls_policy,
+                                        TlsPolicy::Require,
+                                        "Require",
+                                    )
+                                    .on_hover_text("Connect only over TLS; fail otherwise");
+                                });
+                            ui.end_row();
+
+                            ui.label("Password:");
+                            ui.horizontal(|ui| {
+                                pw_resp = Some(
+                                    ui.add(
+                                        egui::TextEdit::singleline(&mut self.s.password)
+                                            .password(!self.s.show_password),
+                                    ),
+                                );
+                                ui.checkbox(&mut self.s.show_password, "Show");
+                            });
+                            ui.end_row();
+                        });
+
+                    // Enter in any field triggers connect
+                    let enter = ui.ctx().input(|i| i.key_pressed(egui::Key::Enter));
+                    let field_lost_focus = [&host_resp, &port_resp, &pw_resp]
+                        .iter()
+                        .any(|r| r.as_ref().map_or(false, |r| r.lost_focus()));
+                    if enter && field_lost_focus && self.s.conn != ConnState::Connecting {
+                        self.do_connect();
+                    }
+
+                    ui.add_space(8.0);
+                    ui.label(RichText::new("Saved connections").small());
+                    // Show up to 20 rows before the dropdown scrolls internally.
+                    // If 20 rows wouldn't fit before the bottom of the window,
+                    // egui's ComboBox already flips to open upward instead, so
+                    // this alone covers "or the bottom of the window" too.
+                    let combo_row_height = ui.spacing().interact_size.y;
+                    egui::ComboBox::from_id_salt("saved_connections_combo")
+                        .height(combo_row_height * 20.0)
+                        .selected_text(
+                            self.s
+                                .selected_connection
+                                .as_deref()
+                                .filter(|nickname| {
+                                    self.connections.iter().any(|c| c.nickname == *nickname)
+                                })
+                                .unwrap_or("— select —"),
+                        )
+                        .show_ui(ui, |ui| {
+                            for i in 0..self.connections.len() {
+                                let nickname = self.connections[i].nickname.clone();
+                                let picked = ui
+                                    .selectable_value(
+                                        &mut self.s.selected_connection,
+                                        Some(nickname.clone()),
+                                        nickname,
+                                    )
+                                    .clicked();
+                                if picked {
+                                    let c = &self.connections[i];
+                                    self.s.host = c.host.clone();
+                                    self.s.port_str = c.port.to_string();
+                                    let (pw, _ready) =
+                                        Self::keyring_lookup(&self.s.host, &self.s.port_str);
+                                    self.s.password = pw;
+                                    // Switching to a list-backed connection — any previously
+                                    // opened .vnc file no longer applies.
+                                    self.s.current_vnc_path = None;
+                                }
+                            }
+                        });
+                    ui.horizontal(|ui| {
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.s.new_nickname)
+                                .hint_text("nickname")
+                                .desired_width(120.0),
+                        );
+                        if ui.button("💾 Save as…").clicked()
+                            && !self.s.new_nickname.trim().is_empty()
+                        {
+                            let nickname = std::mem::take(&mut self.s.new_nickname);
+                            let host = self.s.host.clone();
+                            let port = self.s.port_str.parse().unwrap_or(5900);
+                            self.request_save_connection(nickname, host, port);
+                        }
+                        if let Some(i) =
+                            self.s.selected_connection.as_ref().and_then(|nickname| {
+                                self.connections.iter().position(|c| &c.nickname == nickname)
+                            })
+                        {
+                            if ui.button("🗑").clicked() {
+                                self.connections.remove(i);
+                                self.s.selected_connection = None;
+                                self.connections_dirty = true;
+                            }
+                        }
+                    });
+
+                    ui.add_space(6.0);
+                    let cb = ui.checkbox(&mut self.auto_connect, "Auto-connect on launch");
+                    if cb.changed() && self.auto_connect && !self.s.password.is_empty() {
+                        // Persist the password right now so it's in the keyring on the
+                        // next launch even if the user never clicked Connect this session.
+                        if let Ok(entry) = keyring::Entry::new(
+                            "optivnc",
+                            &format!("{}:{}", self.s.host, self.s.port_str),
+                        ) {
+                            entry.set_password(&self.s.password).ok();
+                        }
+                    }
+
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        // Load a .vnc config file
+                        if ui.button("📂 Open .vnc file…").clicked() {
+                            if let Some(path) = rfd::FileDialog::new()
+                                .add_filter("VNC config", &["vnc"])
+                                .pick_file()
+                            {
+                                if let Ok(content) = std::fs::read_to_string(&path) {
+                                    if let Some(cfg) = crate::vnc_file::parse_vnc_file(&content) {
+                                        self.s.host = cfg.host;
+                                        self.s.port_str = cfg.port.to_string();
+                                        // The file carries the device's real password —
+                                        // use it to connect; it persists on success.
+                                        if let Some(pw) = cfg.password {
+                                            self.s.password = pw;
+                                        }
+                                        self.s.current_vnc_path = Some(path);
+                                        self.s.status =
+                                            "Loaded .vnc file — click Connect to proceed".into();
+                                    } else {
+                                        self.s.status = "Could not parse .vnc file".into();
+                                    }
+                                }
+                            }
+                        }
+
+                        // One-click Windows file-association registration
+                        #[cfg(target_os = "windows")]
+                        if ui.button("🔗 Register .vnc").clicked() {
+                            match crate::vnc_file::register_file_association() {
+                                Ok(()) => {
+                                    self.s.status =
+                                        "Registered: .vnc files now open with OptiVNC".into()
+                                }
+                                Err(e) => self.s.status = format!("Registration failed: {e}"),
+                            }
+                        }
+
+                        // Hand this connection to a standalone VNC client
+                        // instead of the embedded viewer.
+                        #[cfg(target_os = "windows")]
+                        if ui
+                            .add_enabled(
+                                !self.s.host.trim().is_empty(),
+                                egui::Button::new("🖥 Open in external viewer…"),
+                            )
+                            .on_hover_text(
+                                "Write a .vnc file for this host/port (with the saved \
+                                 password) and open the Windows \"Open with\" dialog, so \
+                                 you can connect with a standalone client such as TightVNC, \
+                                 RealVNC or UltraVNC",
+                            )
+                            .clicked()
+                        {
+                            let port = self.s.port_str.parse().unwrap_or(5900);
+                            self.s.status = match crate::vnc_file::open_with_external_viewer(
+                                &self.s.host,
+                                port,
+                                &self.s.password,
+                            ) {
+                                Ok(path) => format!(
+                                    "Wrote {path} — pick your VNC client in the \"Open with\" dialog"
+                                ),
+                                Err(e) => format!("External viewer: {e}"),
+                            };
+                        }
+                    });
+
+                    ui.add_space(8.0);
+                    ui.vertical_centered(|ui| {
+                        let connecting = self.s.conn == ConnState::Connecting;
+                        let btn = ui.add_enabled(
+                            !connecting,
+                            egui::Button::new(if connecting {
+                                "Connecting…"
+                            } else {
+                                "   Connect   "
+                            }),
+                        );
+                        if btn.clicked() {
+                            self.do_connect();
+                        }
+                    });
+                });
+
+            if let ConnState::Error(msg) = &self.s.conn {
+                ui.add_space(12.0);
+                ui.label(RichText::new(msg).color(Color32::LIGHT_RED));
+                if ui.button("Retry").clicked() {
+                    self.do_connect();
+                }
+            }
+
+            // Pinned-certificate mismatch: let the user decide.
+            let mut trust = false;
+            let mut cancel = false;
+            if let Some(p) = &self.s.cert_prompt {
+                egui::Window::new("⚠ Server certificate changed")
+                    .collapsible(false)
+                    .resizable(false)
+                    .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+                    .show(ui.ctx(), |ui| {
+                        ui.label(format!(
+                            "The TLS certificate presented by {}:{} differs from the one \
+                             saved earlier.",
+                            p.host, p.port
+                        ));
+                        ui.label(
+                            "This is expected if the device's certificate was renewed or the \
+                             device was replaced or reset. It can also mean someone is \
+                             intercepting the connection.",
+                        );
+                        ui.add_space(6.0);
+                        ui.label("Saved:");
+                        ui.monospace(format_fingerprint(&p.stored));
+                        ui.label("Now presented:");
+                        ui.monospace(format_fingerprint(&p.presented));
+                        ui.add_space(8.0);
+                        ui.horizontal(|ui| {
+                            if ui.button("Trust new certificate").clicked() {
+                                trust = true;
+                            }
+                            if ui.button("Cancel").clicked() {
+                                cancel = true;
+                            }
+                        });
+                    });
+            }
+            if trust {
+                if let Some(p) = self.s.cert_prompt.take() {
+                    if crate::vnc::vencrypt::pin_certificate(&p.host, p.port, &p.presented) {
+                        self.do_connect();
+                    } else {
+                        self.s.conn = ConnState::Error(
+                            "Could not save the new certificate to the OS credential store".into(),
+                        );
+                    }
+                }
+            } else if cancel {
+                self.s.cert_prompt = None;
+            }
+
+            if ui
+                .small_button("Forget saved certificate")
+                .on_hover_text("Delete the pinned TLS certificate for this host:port")
+                .clicked()
+            {
+                let port: u16 = self.s.port_str.parse().unwrap_or(5900);
+                self.s.status = if crate::vnc::vencrypt::forget_pin(&self.s.host, port) {
+                    "Saved certificate removed — the next TLS connection will be trusted on first use".into()
+                } else {
+                    "No saved certificate for this host".into()
+                };
+            }
+        });
+    }
+
+    // ── VNC canvas ────────────────────────────────────────────────────────────
+
+    fn vnc_canvas(&mut self, ui: &mut egui::Ui) {
+        // Clone ctx (cheap Arc bump) so we can use it after ui borrows end
+        let ctx = ui.ctx().clone();
+        // Clone texture handle (cheap Arc bump) to release the borrow on self
+        let texture = match self.s.texture.clone() {
+            Some(t) => t,
+            None => {
+                ui.centered_and_justified(|ui| ui.spinner());
+                return;
+            }
+        };
+
+        let avail = ui.available_size();
+        let scale = (avail.x / self.s.vnc_w as f32).min(avail.y / self.s.vnc_h as f32);
+        let disp = vec2(self.s.vnc_w as f32 * scale, self.s.vnc_h as f32 * scale);
+
+        // Centre vertically
+        ui.add_space(((avail.y - disp.y) * 0.5).max(0.0));
+
+        let resp = ui.add(
+            egui::Image::from_texture(&texture)
+                .fit_to_exact_size(disp)
+                .sense(Sense::click_and_drag()),
+        );
+        let img = resp.rect;
+        let painter = ui.painter_at(img);
+
+        // Frame the screen so its edges stay visible against a black
+        // remote background (otherwise "where does the screen end" is
+        // ambiguous against the app's own dark theme).
+        painter.rect_stroke(
+            img,
+            0.0,
+            egui::Stroke::new(1.5, Color32::from_gray(110)),
+            egui::StrokeKind::Middle,
+        );
+
+        #[cfg(feature = "macros")]
+        self.paint_macro_overlays(ui, &painter, img);
+
+
+        // ── Input handling ────────────────────────────────────────────────────
+        #[cfg(feature = "macros")]
+        self.handle_canvas_input(&resp, img, &ctx);
+        #[cfg(not(feature = "macros"))]
+        self.handle_normal_input(&resp, img);
+
+        // Forward keyboard events to VNC whenever no egui text-field is focused.
+        // ctx.wants_keyboard_input() is true only when a TextEdit/similar widget
+        // has focus (e.g. the label dialog or the macro-name field), so this
+        // naturally avoids stealing those keystrokes.
+        if !ctx.egui_wants_keyboard_input() {
+            self.handle_keyboard(&ctx);
+        }
+    }
+
+    fn handle_normal_input(&mut self, resp: &egui::Response, img: Rect) {
+        let Some(pos) = resp.interact_pointer_pos() else {
+            return;
+        };
+        if !img.contains(pos) {
+            return;
+        }
+
+        let (vx, vy) = screen_to_vnc(pos, img, self.s.vnc_w, self.s.vnc_h);
+
+        if resp.clicked() {
+            self.s.send_cmd(VncCommand::Pointer {
+                    x: vx,
+                    y: vy,
+                    buttons: button::LEFT,
+                })
+                .ok();
+            self.s.send_cmd(VncCommand::Pointer {
+                    x: vx,
+                    y: vy,
+                    buttons: 0,
+                })
+                .ok();
+            #[cfg(feature = "macros")]
+            self.record_click(vx, vy);
+        }
+        if resp.secondary_clicked() {
+            self.s.send_cmd(VncCommand::Pointer {
+                    x: vx,
+                    y: vy,
+                    buttons: button::RIGHT,
+                })
+                .ok();
+            self.s.send_cmd(VncCommand::Pointer {
+                    x: vx,
+                    y: vy,
+                    buttons: 0,
+                })
+                .ok();
+            #[cfg(feature = "macros")]
+            self.record_right_click(vx, vy);
+        }
+        #[cfg(feature = "macros")]
+        if resp.double_clicked() {
+            self.record_double_click(vx, vy);
+        }
+        // Move (no buttons). egui reports `hovered()` on every repaint (~60/s)
+        // even when the pointer hasn't moved, so gate on an actual position
+        // change — otherwise a stationary mouse floods the link with
+        // identical PointerEvents, and on a slow/high-latency link (e.g. the
+        // cloud relay) that backlog delays real clicks/keys behind it.
+        if resp.hovered() && self.s.last_pointer_sent != Some((vx, vy)) {
+            self.s.send_cmd(VncCommand::Pointer {
+                    x: vx,
+                    y: vy,
+                    buttons: 0,
+                })
+                .ok();
+            self.s.last_pointer_sent = Some((vx, vy));
+        }
+    }
+
+    // ── Saved-connections list: add / overwrite ──────────────────────────────
+
+    /// Save `nickname` -> host:port to the connections list. If `nickname`
+    /// is already used by another entry, stage an overwrite-confirmation
+    /// prompt instead of silently creating a duplicate.
+    fn request_save_connection(&mut self, nickname: String, host: String, port: u16) {
+        // Saving a connection is an explicit request to remember it: persist the
+        // current password now for this host:port so the saved connection has a
+        // usable credential even if the user hasn't connected yet this session.
+        if self.s.host == host && self.s.port_str == port.to_string() && !self.s.password.is_empty() {
+            if let Ok(entry) = keyring::Entry::new("optivnc", &format!("{host}:{port}")) {
+                entry.set_password(&self.s.password).ok();
+            }
+        }
+        if self.connections.iter().any(|c| c.nickname == nickname) {
+            self.s.pending_overwrite = Some(PendingOverwrite {
+                nickname,
+                host,
+                port,
+            });
+        } else {
+            self.s.selected_connection = Some(nickname.clone());
+            self.connections.push(SavedConnection {
+                nickname,
+                host,
+                port,
+            });
+            self.connections_dirty = true;
+        }
+    }
+
+    fn overwrite_connection_dialog(&mut self, ctx: &egui::Context) {
+        let Some(pending) = &self.s.pending_overwrite else {
+            return;
+        };
+        let nickname = pending.nickname.clone();
+        let mut confirmed: Option<bool> = None;
+
+        egui::Window::new("Overwrite connection?")
+            .id(egui::Id::unique(("overwrite_connection_dlg", self.cur_id)))
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .show(ctx, |ui| {
+                ui.label(format!(
+                    "A connection named \"{nickname}\" already exists. Overwrite it?"
+                ));
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    if ui.button("Overwrite").clicked() {
+                        confirmed = Some(true);
+                    }
+                    if ui.button("Cancel").clicked() {
+                        confirmed = Some(false);
+                    }
+                });
+            });
+
+        match confirmed {
+            Some(true) => {
+                let pending = self.s.pending_overwrite.take().unwrap();
+                if let Some(idx) = self
+                    .connections
+                    .iter()
+                    .position(|c| c.nickname == pending.nickname)
+                {
+                    self.connections[idx].host = pending.host;
+                    self.connections[idx].port = pending.port;
+                    self.s.selected_connection = Some(pending.nickname);
+                    self.connections_dirty = true;
+                }
+            }
+            Some(false) => self.s.pending_overwrite = None,
+            None => {}
+        }
+    }
+
+    // ── Post-connect "save this connection?" prompt ──────────────────────────
+
+    fn save_connection_dialog(&mut self, ctx: &egui::Context) {
+        let Some(prompt) = &self.s.pending_save_connection else {
+            return;
+        };
+        // Extract owned data up front — `prompt` must not still be borrowed
+        // from `self.s.pending_save_connection` once the closure below calls
+        // `&mut self` methods like `request_save_connection`.
+        let is_new = matches!(prompt, SaveConnectionPrompt::New);
+        let updated_credential_nickname = match prompt {
+            SaveConnectionPrompt::New => None,
+            SaveConnectionPrompt::UpdatedCredential { nickname } => Some(nickname.clone()),
+        };
+        let mut dismiss = false;
+
+        let title = if is_new {
+            "Save this connection?"
+        } else {
+            "Password saved"
+        };
+        egui::Window::new(title)
+            .id(egui::Id::unique(("save_connection_dlg", self.cur_id)))
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .show(ctx, |ui| {
+                if is_new {
+                    ui.label(format!(
+                        "{}:{} isn't in your saved connections yet.",
+                        self.s.host, self.s.port_str
+                    ));
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        ui.label("Nickname:");
+                        ui.text_edit_singleline(&mut self.s.new_nickname);
+                    });
+                } else if let Some(nickname) = &updated_credential_nickname {
+                    ui.label(format!(
+                        "The password for \"{nickname}\" was missing or out of date — the \
+                         working one you just entered has been saved."
+                    ));
+                }
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    if is_new && ui.button("💾 Save to list").clicked() {
+                        let port = self.s.port_str.parse().unwrap_or(5900);
+                        let nickname = self.s.new_nickname.trim();
+                        let nickname = if nickname.is_empty() {
+                            self.s.host.clone()
+                        } else {
+                            nickname.to_string()
+                        };
+                        let host = self.s.host.clone();
+                        self.request_save_connection(nickname, host, port);
+                        dismiss = true;
+                    }
+                    // If this session came from an opened .vnc file, update that
+                    // same file directly instead of prompting for a location every
+                    // time — otherwise this button silently writes a *different*
+                    // file and the one the user actually opened stays stale.
+                    let update_label = self.s.current_vnc_path.as_ref().map(|p| {
+                        format!(
+                            "📄 Update {}",
+                            p.file_name()
+                                .map(|n| n.to_string_lossy())
+                                .unwrap_or_default()
+                        )
+                    });
+                    let label = update_label.as_deref().unwrap_or("📄 Save as .vnc file…");
+                    if ui.button(label).clicked() {
+                        let path = match &self.s.current_vnc_path {
+                            Some(p) => Some(p.clone()),
+                            None => rfd::FileDialog::new()
+                                .add_filter("VNC config", &["vnc"])
+                                .set_file_name(format!("{}.vnc", self.s.host))
+                                .save_file(),
+                        };
+                        if let Some(path) = path {
+                            let port = self.s.port_str.parse().unwrap_or(5900);
+                            let pw = if self.s.password.is_empty() {
+                                None
+                            } else {
+                                Some(self.s.password.as_str())
+                            };
+                            let content = crate::vnc_file::write_vnc_file(&self.s.host, port, pw);
+                            match std::fs::write(&path, content) {
+                                Ok(()) => {
+                                    self.s.status = format!("Saved {}", path.display());
+                                    self.s.current_vnc_path = Some(path);
+                                }
+                                Err(e) => self.s.status = format!("Could not save .vnc file: {e}"),
+                            }
+                        }
+                        dismiss = true;
+                    }
+                    if ui.button(if is_new { "Not now" } else { "OK" }).clicked() {
+                        dismiss = true;
+                    }
+                });
+            });
+
+        if dismiss {
+            self.s.pending_save_connection = None;
+        }
+    }
+
+    // ── Keyboard forwarding ───────────────────────────────────────────────────
+
+    fn handle_keyboard(&mut self, ctx: &egui::Context) {
+        // Snapshot the event list so we can iterate without holding an input lock
+        let events: Vec<egui::Event> = ctx.input(|i| i.events.clone());
+
+        for event in events {
+            match event {
+                // ── Printable text ────────────────────────────────────────────
+                egui::Event::Text(ref text) if !text.is_empty() => {
+                    for ch in text.chars() {
+                        // Uppercase: hold Shift and send the *uppercase* keysym
+                        // (for 'A' that's XK_A 0x41). Embedded RFB servers map a
+                        // keysym straight to a glyph, so sending the lowercase
+                        // keysym + Shift yields 'a' — the separate Shift keysym is
+                        // ignored. The X keysym for an ASCII char equals its code
+                        // point, so `ch as u32` is already correct.
+                        if ch.is_ascii_uppercase() {
+                            self.send_key(keysym::SHIFT_L, true);
+                            self.send_key(ch as u32, true);
+                            self.send_key(ch as u32, false);
+                            self.send_key(keysym::SHIFT_L, false);
+                        } else {
+                            self.send_key(ch as u32, true);
+                            self.send_key(ch as u32, false);
+                        }
+                    }
+                    #[cfg(feature = "macros")]
+                    self.record_text(text);
+                }
+
+                // ── Special keys and modifier combos ──────────────────────────
+                egui::Event::Key {
+                    key,
+                    pressed,
+                    modifiers,
+                    ..
+                } => {
+                    let has_mod = modifiers.ctrl || modifiers.alt || modifiers.mac_cmd;
+                    let special = is_special_key(key);
+
+                    // Plain printable key without modifiers → Event::Text handles it
+                    if !has_mod && !special {
+                        continue;
+                    }
+
+                    let Some(sym) = egui_key_to_keysym(key) else {
+                        continue;
+                    };
+
+                    if pressed {
+                        // Press modifiers first, then the key
+                        if modifiers.shift {
+                            self.send_key(keysym::SHIFT_L, true);
+                        }
+                        if modifiers.ctrl {
+                            self.send_key(keysym::CTRL_L, true);
+                        }
+                        if modifiers.alt {
+                            self.send_key(keysym::ALT_L, true);
+                        }
+                        self.send_key(sym, true);
+
+                        #[cfg(feature = "macros")]
+                        self.record_key(modifiers, has_mod, sym);
+                    } else {
+                        // Release key first, then modifiers
+                        self.send_key(sym, false);
+                        if modifiers.alt {
+                            self.send_key(keysym::ALT_L, false);
+                        }
+                        if modifiers.ctrl {
+                            self.send_key(keysym::CTRL_L, false);
+                        }
+                        if modifiers.shift {
+                            self.send_key(keysym::SHIFT_L, false);
+                        }
+                    }
+                }
+
+                // ── Clipboard chords ──────────────────────────────────────────
+                // egui-winit intercepts Ctrl+C/X/V and turns them into these
+                // semantic events *instead of* an Event::Key (see egui-winit
+                // fn on_keyboard_input), so the only way to forward the chord to
+                // the remote is to re-synthesise it here. The remote then does its
+                // own copy/paste — the same action as its right-click menu.
+                egui::Event::Copy => self.send_ctrl_combo(keysym::from_char('c')),
+                egui::Event::Cut => self.send_ctrl_combo(keysym::from_char('x')),
+                egui::Event::Paste(_) => self.send_ctrl_combo(keysym::from_char('v')),
+
+                _ => {}
+            }
+        }
+    }
+
+    /// Forward a Ctrl+<key> chord to the remote: Ctrl_L down, key down/up, Ctrl_L up.
+    #[inline]
+    fn send_ctrl_combo(&self, sym: u32) {
+        self.send_key(keysym::CTRL_L, true);
+        self.send_key(sym, true);
+        self.send_key(sym, false);
+        self.send_key(keysym::CTRL_L, false);
+    }
+
+    #[inline]
+    fn send_key(&self, sym: u32, down: bool) {
+        self.s.send_cmd(VncCommand::Key { keysym: sym, down })
+            .ok();
+    }
+
+}
+
+// ── eframe::App impl ─────────────────────────────────────────────────────────
+
+impl OptiVncApp {
+    // ── Session plumbing ──────────────────────────────────────────────────────
+
+    /// Swap the parked state of session `id` with the active slot `self.s`
+    /// (symmetric: calling it twice puts everything back).
+    fn swap_slot(&mut self, id: SessionId) -> bool {
+        match self.sessions.get_mut(id) {
+            Some(sess) => {
+                std::mem::swap(&mut self.s, &mut sess.state);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Run `f` with session `id` swapped into `self.s`, so every per-connection
+    /// method operates on it.
+    fn with_session<R>(&mut self, id: SessionId, f: impl FnOnce(&mut Self) -> R) -> Option<R> {
+        if !self.swap_slot(id) {
+            return None;
+        }
+        let prev = self.cur_id.replace(id);
+        let r = f(self);
+        self.cur_id = prev;
+        self.swap_slot(id);
+        Some(r)
+    }
+
+    fn with_focused<R>(&mut self, f: impl FnOnce(&mut Self) -> R) -> Option<R> {
+        let id = self.sessions.focused()?;
+        self.with_session(id, f)
+    }
+
+    /// State of the focused session (the one the host-facing API acts on).
+    fn focused_state(&self) -> Option<&VncSession> {
+        let id = self.sessions.focused()?;
+        self.sessions.get(id).map(|s| &s.state)
+    }
+
+    /// Keep each session's tab label / dedupe key in step with its form.
+    /// Only call while no session is swapped in.
+    fn sync_session_labels(&mut self) {
+        for sess in self.sessions.iter_mut() {
+            let st = &sess.state;
+            let label = if st.host.is_empty() {
+                "New".to_string()
+            } else {
+                format!("{}:{}", st.host, st.port_str)
+            };
+            if sess.title != label {
+                sess.title = label.clone();
+            }
+            if sess.key != label {
+                sess.key = label;
+            }
+        }
+    }
+
+    /// Open (or focus, when `host:port` is already open) a session for
+    /// `host:port`. A new session's password comes from the keyring.
+    pub fn open_session(&mut self, host: impl Into<String>, port: u16) -> SessionId {
+        let host = host.into();
+        let port_str = port.to_string();
+        let key = format!("{host}:{port_str}");
+        let (id, _new) = self.sessions.open_or_focus(&key, key.clone(), || {
+            let (password, _ready) = Self::keyring_lookup(&host, &port_str);
+            VncSession::fresh(host.clone(), port_str.clone(), password)
+        });
+        id
+    }
+
+    /// Open a blank session (default host form) and focus it.
+    fn open_blank_session(&mut self) -> SessionId {
+        let s = VncSession::fresh("localhost".into(), "5900".into(), String::new());
+        self.sessions.open("New", "New", s)
+    }
+
+    /// Close a session (dropping its bridge/tunnel); the last one is kept.
+    fn close_session(&mut self, id: SessionId) {
+        if self.sessions.len() <= 1 {
+            return;
+        }
+        self.sessions.close(id);
+    }
+
+    // ── Host-facing API (acts on the focused session) ─────────────────────────
+
+    /// The host currently shown in the connection form (whether or not a
+    /// connection is active). Lets embedding hosts (e.g. CommCenterII) offer
+    /// "use this host" shortcuts elsewhere in their own UI.
+    pub fn current_host(&self) -> &str {
+        self.focused_state().map_or("", |s| s.host.as_str())
+    }
+
+    /// The live in-memory saved-connections list — reflects nicknames the
+    /// user has saved *this session*, unlike the `eframe::get_value` snapshot
+    /// embedding hosts read from storage at startup (storage is only written
+    /// back out on save/exit). Lets an embedding host (e.g. CommCenterII)
+    /// re-import newly saved connections without waiting for a restart.
+    pub fn saved_connections(&self) -> &[SavedConnection] {
+        &self.connections
+    }
+
+    /// True the first time this is called after `connections` changed
+    /// (saved/overwritten/deleted); false otherwise. Lets an embedding host
+    /// re-import only on the frame something actually changed, rather than
+    /// re-scanning every frame.
+    pub fn take_connections_dirty(&mut self) -> bool {
+        std::mem::take(&mut self.connections_dirty)
+    }
+
+    /// Programmatically set the host/port shown in the focused session's
+    /// connection form — e.g. an embedding host jumping here with a
+    /// freshly-computed address. Drops any active connection first, and
+    /// re-runs the keyring lookup so the password field matches the new
+    /// host/port instead of the old one.
+    pub fn set_host_port(&mut self, host: impl Into<String>, port: u16) {
+        let host = host.into();
+        self.with_focused(|a| {
+            a.do_disconnect();
+            a.s.host = host;
+            a.s.port_str = port.to_string();
+            let (password, _ready) = Self::keyring_lookup(&a.s.host, &a.s.port_str);
+            a.s.password = password;
+            a.s.status.clear();
+        });
+        self.sync_session_labels();
+    }
+
+    /// True while the focused session's VNC connection is established.
+    pub fn is_connected(&self) -> bool {
+        self.focused_state()
+            .is_some_and(|s| matches!(s.conn, ConnState::Connected))
+    }
+
+    /// Type `text` into the focused session's remote as keystrokes (no-op
+    /// when not connected).
+    pub fn type_text(&self, text: &str) {
+        self.try_type_text(text);
+    }
+
+    /// [`Self::type_text`] reporting whether the command was actually queued
+    /// to the bridge (false when not connected or the bridge is gone).
+    fn try_type_text(&self, text: &str) -> bool {
+        match self.focused_state() {
+            Some(s) if matches!(s.conn, ConnState::Connected) => s
+                .send_cmd(VncCommand::TypeText {
+                    text: text.to_string(),
+                })
+                .is_ok(),
+            _ => false,
+        }
+    }
+
+    /// The `(host, port)` the focused session is actually connected to, or
+    /// `None` when it is not in the connected state. Unlike
+    /// [`Self::current_host`] this ignores later edits of the form fields.
+    pub fn connected_endpoint(&self) -> Option<(&str, u16)> {
+        let s = self.focused_state()?;
+        if !matches!(s.conn, ConnState::Connected) {
+            return None;
+        }
+        s.confirmed_target.as_ref().map(|(h, p)| (h.as_str(), *p))
+    }
+
+    /// Whether the focused session is connected to exactly `host:port`
+    /// (host compared case-insensitively). Use before offering to send
+    /// per-device secrets.
+    pub fn is_connected_to(&self, host: &str, port: u16) -> bool {
+        self.connected_endpoint()
+            .is_some_and(|(h, p)| p == port && h.eq_ignore_ascii_case(host))
+    }
+
+    /// Like [`Self::type_text`] but only sends when the focused session is
+    /// connected to exactly `host:port`. Returns whether it was queued.
+    pub fn type_text_to(&self, host: &str, port: u16, text: &str) -> bool {
+        if !self.is_connected_to(host, port) {
+            return false;
+        }
+        self.try_type_text(text)
+    }
+
+    /// Connect the focused session immediately if its form already has enough
+    /// to try: a host and a password (from the keyring, typically just
+    /// populated by `set_host_port`), and no connection already in flight.
+    /// Lets an embedding host auto-connect (e.g. on tab switch) without ever
+    /// forcing a connection attempt with an empty/unknown password.
+    pub fn connect_if_ready(&mut self) {
+        self.with_focused(|a| {
+            if !a.s.host.is_empty()
+                && !a.s.password.is_empty()
+                && matches!(a.s.conn, ConnState::Disconnected | ConnState::Error(_))
+            {
+                a.do_connect();
+            }
+        });
+    }
+
+    // ── Session strip ─────────────────────────────────────────────────────────
+
+    /// One tab per docked session, a chip per detached one, plus New /
+    /// Detach / Close (mirrors the CommCenterII sFTP strip).
+    fn session_strip(&mut self, ui: &mut egui::Ui) {
+        let current = self.sessions.active_docked();
+        let docked = self.sessions.docked_ids();
+        let detached = self.sessions.detached_ids();
+        let can_close = self.sessions.len() > 1;
+        let mut focus = None;
+        let mut detach = None;
+        let mut close = None;
+        let mut dock = None;
+        let mut new = false;
+        egui::Panel::top("vnc_sessions").show(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                for id in &docked {
+                    let Some(s) = self.sessions.get(*id) else { continue };
+                    if ui
+                        .selectable_label(Some(*id) == current, &s.title)
+                        .on_hover_text(&s.key)
+                        .clicked()
+                    {
+                        focus = Some(*id);
+                    }
+                }
+                if ui.button("➕").on_hover_text("Open another host").clicked() {
+                    new = true;
+                }
+                if let Some(cur) = current {
+                    if ui
+                        .button("⧉")
+                        .on_hover_text("Move this host into its own window")
+                        .clicked()
+                    {
+                        detach = Some(cur);
+                    }
+                    if can_close
+                        && ui
+                            .button("✖")
+                            .on_hover_text("Close this host session")
+                            .clicked()
+                    {
+                        close = Some(cur);
+                    }
+                }
+                if !detached.is_empty() {
+                    ui.separator();
+                    ui.weak("In windows:");
+                    for id in &detached {
+                        let Some(s) = self.sessions.get(*id) else { continue };
+                        if ui
+                            .small_button(&s.title)
+                            .on_hover_text("Bring this window to the front")
+                            .clicked()
+                        {
+                            focus = Some(*id);
+                        }
+                        if ui
+                            .small_button("↩")
+                            .on_hover_text("Move back into a tab")
+                            .clicked()
+                        {
+                            dock = Some(*id);
+                        }
+                    }
+                }
+            });
+        });
+        if new {
+            self.open_blank_session();
+        }
+        if let Some(id) = detach {
+            self.sessions.detach(id);
+            // Detaching the focused tab keeps focus on it (now a window).
+            self.sessions.focus(id);
+        }
+        if let Some(id) = dock {
+            self.sessions.dock(id);
+        }
+        if let Some(id) = close {
+            self.close_session(id);
+        }
+        if let Some(id) = focus {
+            self.sessions.focus(id);
+        }
+    }
+
+    /// The full per-session UI (toolbar, status, sidebar, viewer / form and
+    /// dialogs) for the session currently swapped into `self.s`. Used for the
+    /// active tab and for every detached window.
+    fn session_ui(&mut self, ui: &mut egui::Ui) {
+        let ctx = ui.ctx().clone();
+
+        // Toolbar. Without macros it only holds the connected-state controls, so
+        // it would be an empty strip otherwise.
+        if cfg!(feature = "macros") || self.s.conn == ConnState::Connected {
+            egui::Panel::top("toolbar").min_size(32.0).show(ui, |ui| {
+                ui.add_space(4.0);
+                self.toolbar(ui);
+                ui.add_space(2.0);
+            });
+        }
+
+        // Status bar
+        let status = self.s.status.clone();
+        egui::Panel::bottom("status").show(ui, |ui| {
+            ui.add_space(2.0);
+            ui.label(RichText::new(&status).weak().small());
+        });
+
+        // Sidebar / flow panel
+        #[cfg(feature = "macros")]
+        self.macro_panel(ui);
+
+        // Central panel
+        egui::CentralPanel::default().show(ui, |ui| match &self.s.conn {
+            ConnState::Connected => self.vnc_canvas(ui),
+            _ => self.connection_form(ui),
+        });
+
+        #[cfg(feature = "macros")]
+        self.macro_dialogs(&ctx);
+
+
+        self.save_connection_dialog(&ctx);
+        self.overwrite_connection_dialog(&ctx);
+    }
+
+    pub(super) fn poll_session_events(&mut self, ctx: &egui::Context) {
+        // Fire auto-connect exactly once on the first frame after launch
+        if self.connect_on_first_frame {
+            self.connect_on_first_frame = false;
+            self.with_focused(|a| a.do_connect());
+        }
+
+        // Poll bridge events for ALL sessions, not just the visible one.
+        for id in self.sessions.ids() {
+            self.with_session(id, |a| a.drain_events(ctx));
+        }
+        self.sync_session_labels();
+
+        if self.sessions.iter().any(|session| {
+            matches!(session.state.conn, ConnState::Connecting | ConnState::Connected)
+        }) {
+            ctx.request_repaint_after(Duration::from_millis(16));
+        }
+    }
+
+    pub(super) fn show_detached_sessions(&mut self, ctx: &egui::Context) {
+        // Detached sessions: one window each. The manager is taken out of
+        // `self` meanwhile so the draw closure can borrow the whole app.
+        let mut mgr = std::mem::take(&mut self.sessions);
+        let outcome = session_windows::show_detached(ctx, VNC_WINDOW_NS, &mut mgr, [1100.0, 760.0], |ui, id, st| {
+            std::mem::swap(&mut self.s, st);
+            let prev = self.cur_id.replace(id);
+            self.session_ui(ui);
+            self.cur_id = prev;
+            std::mem::swap(&mut self.s, st);
+        });
+        self.sessions = mgr;
+        // Closing a window re-docks its session; nothing is lost.
+        for id in outcome.close_requested {
+            self.sessions.dock(id);
+        }
+
+    }
+
+    /// Renders the VNC workspace inside an existing panel.
+    pub fn ui(&mut self, ui: &mut egui::Ui) {
+        let ctx = ui.ctx().clone();
+        self.poll_session_events(&ctx);
+        self.session_strip(ui);
+        self.show_detached_sessions(&ctx);
+
+        // Docked: the active tab fills the panel.
+        match self.sessions.active_docked() {
+            Some(id) => {
+                self.with_session(id, |a| a.session_ui(ui));
+            }
+            None => {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    ui.centered_and_justified(|ui| {
+                        ui.weak("All sessions are in their own windows. Use ↩ to dock one.");
+                    });
+                });
+            }
+        }
+
+    }
+}
+
+impl eframe::App for OptiVncApp {
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        // Inherent `OptiVncApp::ui` is the embeddable UI; call it explicitly so
+        // it is not confused with this trait method.
+        egui::CentralPanel::default()
+            .frame(egui::Frame::NONE)
+            .show(ui, |ui| OptiVncApp::ui(self, ui));
+    }
+
+    fn save(&mut self, storage: &mut dyn eframe::Storage) {
+        if let Some(st) = self.focused_state() {
+            eframe::set_value(storage, "host", &st.host);
+            eframe::set_value(storage, "port", &st.port_str);
+        }
+        eframe::set_value(storage, "auto_connect", &self.auto_connect);
+        eframe::set_value(storage, "tls_policy", &self.tls_policy);
+        eframe::set_value(storage, "saved_connections", &self.connections);
+        // Password is stored in the OS credential store, not here
+    }
+}
+
+// ── Helpers ───────────────────────────────────────────────────────────────────
+
+/// Returns true for keys that must always be forwarded to VNC (not printable chars).
+fn is_special_key(key: egui::Key) -> bool {
+    matches!(
+        key,
+        egui::Key::Enter
+            | egui::Key::Escape
+            | egui::Key::Tab
+            | egui::Key::Backspace
+            | egui::Key::Delete
+            | egui::Key::Insert
+            | egui::Key::Home
+            | egui::Key::End
+            | egui::Key::PageUp
+            | egui::Key::PageDown
+            | egui::Key::ArrowLeft
+            | egui::Key::ArrowRight
+            | egui::Key::ArrowUp
+            | egui::Key::ArrowDown
+            | egui::Key::F1
+            | egui::Key::F2
+            | egui::Key::F3
+            | egui::Key::F4
+            | egui::Key::F5
+            | egui::Key::F6
+            | egui::Key::F7
+            | egui::Key::F8
+            | egui::Key::F9
+            | egui::Key::F10
+            | egui::Key::F11
+            | egui::Key::F12
+    )
+}
+
+/// Map an egui key to an X11 keysym value.
+/// Returns None for keys we don't care about (they are handled via Event::Text).
+fn egui_key_to_keysym(key: egui::Key) -> Option<u32> {
+    use crate::input::keysym as ks;
+    Some(match key {
+        egui::Key::Enter => ks::RETURN,
+        egui::Key::Escape => ks::ESCAPE,
+        egui::Key::Tab => ks::TAB,
+        egui::Key::Backspace => ks::BACKSPACE,
+        egui::Key::Delete => ks::DELETE,
+        egui::Key::Insert => ks::INSERT,
+        egui::Key::Home => ks::HOME,
+        egui::Key::End => ks::END,
+        egui::Key::PageUp => ks::PAGE_UP,
+        egui::Key::PageDown => ks::PAGE_DOWN,
+        egui::Key::ArrowLeft => ks::LEFT,
+        egui::Key::ArrowRight => ks::RIGHT,
+        egui::Key::ArrowUp => ks::UP,
+        egui::Key::ArrowDown => ks::DOWN,
+        egui::Key::F1 => ks::F1,
+        egui::Key::F2 => ks::F2,
+        egui::Key::F3 => ks::F3,
+        egui::Key::F4 => ks::F4,
+        egui::Key::F5 => ks::F5,
+        egui::Key::F6 => ks::F6,
+        egui::Key::F7 => ks::F7,
+        egui::Key::F8 => ks::F8,
+        egui::Key::F9 => ks::F9,
+        egui::Key::F10 => ks::F10,
+        egui::Key::F11 => ks::F11,
+        egui::Key::F12 => ks::F12,
+        // Printable ASCII keys used in modifier combos (Ctrl+C, Ctrl+V, etc.)
+        egui::Key::A => 0x61,
+        egui::Key::B => 0x62,
+        egui::Key::C => 0x63,
+        egui::Key::D => 0x64,
+        egui::Key::E => 0x65,
+        egui::Key::F => 0x66,
+        egui::Key::G => 0x67,
+        egui::Key::H => 0x68,
+        egui::Key::I => 0x69,
+        egui::Key::J => 0x6A,
+        egui::Key::K => 0x6B,
+        egui::Key::L => 0x6C,
+        egui::Key::M => 0x6D,
+        egui::Key::N => 0x6E,
+        egui::Key::O => 0x6F,
+        egui::Key::P => 0x70,
+        egui::Key::Q => 0x71,
+        egui::Key::R => 0x72,
+        egui::Key::S => 0x73,
+        egui::Key::T => 0x74,
+        egui::Key::U => 0x75,
+        egui::Key::V => 0x76,
+        egui::Key::W => 0x77,
+        egui::Key::X => 0x78,
+        egui::Key::Y => 0x79,
+        egui::Key::Z => 0x7A,
+        egui::Key::Num0 => 0x30,
+        egui::Key::Num1 => 0x31,
+        egui::Key::Num2 => 0x32,
+        egui::Key::Num3 => 0x33,
+        egui::Key::Num4 => 0x34,
+        egui::Key::Num5 => 0x35,
+        egui::Key::Num6 => 0x36,
+        egui::Key::Num7 => 0x37,
+        egui::Key::Num8 => 0x38,
+        egui::Key::Num9 => 0x39,
+        _ => return None,
+    })
+}
+
+#[cfg(test)]
+mod session_tests {
+    use super::*;
+
+    fn app() -> OptiVncApp {
+        let mut first = VncSession::placeholder();
+        first.host = "a.example".into();
+        first.port_str = "5900".into();
+        OptiVncApp::assemble(first, Vec::new(), TlsPolicy::default(), false, false)
+    }
+
+    #[test]
+    fn host_api_acts_on_focused_session() {
+        let mut app = app();
+        assert_eq!(app.current_host(), "a.example");
+        let b = app.open_blank_session();
+        assert_eq!(app.sessions.focused(), Some(b));
+        assert_eq!(app.current_host(), "localhost");
+        // Focusing the first tab again switches the API target.
+        let first = app.sessions.docked_ids()[0];
+        app.sessions.focus(first);
+        assert_eq!(app.current_host(), "a.example");
+        assert!(!app.is_connected());
+    }
+
+    #[test]
+    fn with_session_swaps_and_restores() {
+        let mut app = app();
+        let b = app.open_blank_session();
+        let seen = app.with_session(b, |a| {
+            a.s.status = "marker".into();
+            (a.s.host.clone(), a.cur_id)
+        });
+        assert_eq!(seen, Some(("localhost".to_string(), Some(b))));
+        // Back to a placeholder slot, and the change landed in session b.
+        assert!(app.s.bridge.is_none() && app.s.host.is_empty());
+        assert_eq!(app.cur_id, None);
+        assert_eq!(app.sessions.get(b).unwrap().state.status, "marker");
+    }
+
+    #[test]
+    fn open_session_dedupes_and_last_cannot_close() {
+        let mut app = app();
+        let first = app.sessions.docked_ids()[0];
+        // Same host:port focuses the existing session.
+        let again = app.open_session("a.example", 5900);
+        assert_eq!(again, first);
+        assert_eq!(app.sessions.len(), 1);
+        app.close_session(first);
+        assert_eq!(app.sessions.len(), 1, "last session cannot be closed");
+        let b = app.open_blank_session();
+        app.close_session(b);
+        assert_eq!(app.sessions.len(), 1);
+        assert_eq!(app.current_host(), "a.example");
+    }
+
+    fn connected_app(
+        host: &str,
+        port: u16,
+    ) -> (OptiVncApp, std::sync::mpsc::Receiver<VncCommand>) {
+        let (cmd_tx, cmd_rx) = std::sync::mpsc::sync_channel(8);
+        let (_event_tx, event_rx) = std::sync::mpsc::channel();
+        let mut first = VncSession::placeholder();
+        first.host = host.into();
+        first.port_str = port.to_string();
+        first.connect_target = Some((host.into(), port));
+        first.confirmed_target = Some((host.into(), port));
+        first.conn = ConnState::Connected;
+        first.bridge = Some(Bridge { cmd_tx, event_rx });
+        let app = OptiVncApp::assemble(first, Vec::new(), TlsPolicy::default(), false, false);
+        (app, cmd_rx)
+    }
+
+    #[test]
+    fn type_text_to_checks_actual_endpoint() {
+        let (mut app, rx) = connected_app("relay.example", 5901);
+        assert!(app.is_connected_to("RELAY.example", 5901));
+        // Same relay host, different port: not the same device.
+        assert!(!app.is_connected_to("relay.example", 5902));
+        assert!(!app.type_text_to("relay.example", 5902, "secret"));
+        assert!(!app.type_text_to("other.example", 5901, "secret"));
+        assert!(rx.try_recv().is_err(), "nothing may be sent to a mismatch");
+        assert!(app.type_text_to("relay.example", 5901, "pw"));
+        assert!(matches!(rx.try_recv(), Ok(VncCommand::TypeText { text }) if text == "pw"));
+        // Editing the form afterwards does not change the live endpoint.
+        let id = app.sessions.focused().unwrap();
+        app.sessions.get_mut(id).unwrap().state.port_str = "5902".into();
+        assert!(!app.is_connected_to("relay.example", 5902));
+        assert!(app.is_connected_to("relay.example", 5901));
+        // Not connected: unverifiable.
+        app.sessions.get_mut(id).unwrap().state.conn = ConnState::Disconnected;
+        assert_eq!(app.connected_endpoint(), None);
+        assert!(!app.type_text_to("relay.example", 5901, "pw"));
+    }
+
+    #[test]
+    fn type_text_to_reports_queue_failure() {
+        let (app, rx) = connected_app("relay.example", 5901);
+        drop(rx); // the bridge is gone: nothing can be queued
+        assert!(!app.type_text_to("relay.example", 5901, "pw"));
+    }
+
+    #[test]
+    fn only_the_latest_attempt_confirms_the_endpoint() {
+        let mut s = VncSession::placeholder();
+        s.host = "a.example".into();
+        let a = s.begin_attempt(5900);
+        s.host = "b.example".into();
+        let b = s.begin_attempt(5901);
+        assert_ne!(a, b);
+        assert_eq!(s.confirmed_target, None);
+        // A's late Connected must not confirm B.
+        assert!(!s.confirm_attempt(a));
+        assert_eq!(s.confirmed_target, None);
+        assert!(s.confirm_attempt(b));
+        assert_eq!(s.confirmed_target, Some(("b.example".into(), 5901)));
+        // A fresh attempt drops the old confirmation until it connects.
+        let c = s.begin_attempt(5902);
+        assert_eq!(s.confirmed_target, None);
+        assert!(!s.confirm_attempt(0));
+        assert!(s.confirm_attempt(c));
+    }
+
+    #[test]
+    fn relay_endpoint_launch_is_the_connected_endpoint() {
+        // A cloud launch connects to the resolved relay address; paste checks
+        // must see exactly that, not the saved profile's LAN address.
+        let (app, _rx) = connected_app("cloud.example", 54001);
+        assert_eq!(app.connected_endpoint(), Some(("cloud.example", 54001)));
+        assert!(app.is_connected_to("cloud.example", 54001));
+        assert!(!app.is_connected_to("192.168.1.20", 5900));
+    }
+
+    #[test]
+    fn placeholder_has_no_bridge() {
+        let p = VncSession::placeholder();
+        assert!(p.send_cmd(VncCommand::Disconnect).is_err());
+        assert!(p.try_event().is_none());
+    }
+}

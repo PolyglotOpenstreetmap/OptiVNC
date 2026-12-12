@@ -1,0 +1,18 @@
+pub mod automation;
+pub mod bridge;
+pub mod connections;
+pub mod gui;
+pub mod keyring_pins;
+#[cfg(feature = "macros")]
+pub mod macro_engine;
+#[cfg(feature = "macros")]
+pub mod ocr;
+pub mod session_manager;
+pub mod vnc_file;
+
+// The headless core lives in `optivnc_core`; re-exported so existing
+// `crate::vnc::…`, `crate::error::…` paths keep working.
+pub use optivnc_core::{error, framebuffer, input, session, vnc};
+pub use optivnc_ssh as ssh;
+
+pub use gui::OptiVncApp;

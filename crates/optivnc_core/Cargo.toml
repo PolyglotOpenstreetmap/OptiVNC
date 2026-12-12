@@ -1,0 +1,30 @@
+[package]
+name = "optivnc_core"
+version = "0.1.0"
+edition = "2024"
+license = "MPL-2.0"
+
+[lib]
+name = "optivnc_core"
+path = "src/lib.rs"
+
+[dependencies]
+tokio = { version = "1", features = ["rt", "rt-multi-thread", "net", "sync", "time", "io-util", "macros"] }
+bytes = "1"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+anyhow = "1"
+thiserror = "2"
+tracing = "0.1"
+serde = { version = "1", features = ["derive"] }
+des = "0.8"
+flate2 = "1"
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+sha2 = "0.10"
+
+[dev-dependencies]
+# Independent encoder used only to build fixtures for decoder round-trip tests.
+rfb-encodings = "0.1"
+
+[features]
+# Exposes `Session::from_stream_for_test` to other crates' tests.
+test-util = []

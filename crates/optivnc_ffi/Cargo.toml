@@ -1,0 +1,24 @@
+[package]
+name = "optivnc_ffi"
+version = "0.1.0"
+edition = "2024"
+license = "MPL-2.0"
+description = "Flutter Rust Bridge bindings for VNC and SFTP"
+
+[lib]
+name = "optivnc_ffi"
+crate-type = ["cdylib", "staticlib", "lib"]
+
+[dependencies]
+optivnc_core = { path = "../optivnc_core" }
+optivnc_ssh = { path = "../optivnc_ssh" }
+flutter_rust_bridge = "=2.13.0"
+tokio = { version = "1", features = ["rt", "rt-multi-thread", "sync", "time", "macros"] }
+anyhow = "1"
+
+[dev-dependencies]
+optivnc_core = { path = "../optivnc_core", features = ["test-util"] }
+tokio = { version = "1", features = ["rt", "rt-multi-thread", "sync", "time", "macros", "io-util", "test-util"] }
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(frb_expand)'] }

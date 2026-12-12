@@ -1,0 +1,11 @@
+/target
+
+# OCR model weights — large binaries, copy from ~/.cache/ocrs/ manually
+assets/models/*.rten
+
+# Binary sequence files (device exports / fixtures), kept locally only
+*.seq
+
+# local tool state
+.serena/
+.compliance/
