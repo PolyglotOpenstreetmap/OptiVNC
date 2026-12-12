@@ -97,7 +97,9 @@ jobs:
       - name: Fail if the generated bindings changed
         run: |
           git status --porcelain
-          git diff --exit-code
+          # The codegen lists the trait functions it skips in an unstable
+          # order; that comment is not part of the bindings.
+          git diff --exit-code -I '^// These function are ignored because'
 
   android:
     name: Android APK
