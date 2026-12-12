@@ -18,7 +18,7 @@
 ## VNC (implemented)
 Each connection has its own VncSession with a bridge, framebuffer, input,
 macro recording and playback (with the `macros` feature), overlays, and connection dialogs. OptiVncApp
-owns the session manager, saved connections, and shared preferences.
+owns the session manager, the host list shared with SFTP, and shared preferences.
 
 Use + to create a new tab and the window button to detach the active tab.
 Select a detached session from the strip to raise it. Close its window or

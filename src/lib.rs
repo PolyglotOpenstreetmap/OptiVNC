@@ -2,11 +2,13 @@ pub mod automation;
 pub mod bridge;
 pub mod connections;
 pub mod gui;
+pub mod hosts;
 pub mod keyring_pins;
 #[cfg(feature = "macros")]
 pub mod macro_engine;
 #[cfg(feature = "macros")]
 pub mod ocr;
+pub mod rules;
 pub mod session_manager;
 pub mod vnc_file;
 

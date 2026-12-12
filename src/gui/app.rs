@@ -9,6 +9,8 @@ use tracing::{debug, warn};
 
 use crate::bridge::{Bridge, BridgeEvent, TlsPolicy, VncCommand};
 use crate::connections::SavedConnection;
+use crate::hosts::HostList;
+use crate::rules::Rules;
 use crate::gui::overlay::screen_to_vnc;
 use crate::input::{button, keysym};
 use crate::gui::session_windows;
@@ -88,6 +90,8 @@ pub struct VncSession {
     new_nickname: String,
     pending_save_connection: Option<SaveConnectionPrompt>,
     pending_overwrite: Option<PendingOverwrite>,
+    /// Nickname of a saved host awaiting delete confirmation.
+    pending_delete: Option<String>,
 
     // ── Runtime state ─────────────────────────────────────────────────────────
     conn: ConnState,
@@ -170,6 +174,7 @@ impl VncSession {
             new_nickname: String::new(),
             pending_save_connection: None,
             pending_overwrite: None,
+            pending_delete: None,
             conn: ConnState::Disconnected,
             vnc_w: 0,
             vnc_h: 0,
@@ -200,12 +205,16 @@ pub const VNC_WINDOW_NS: &str = "vnc";
 
 pub struct OptiVncApp {
 
-    // ── Saved connections ─────────────────────────────────────────────────────
-    connections: Vec<SavedConnection>,
-    /// Set whenever `connections` is pushed/overwritten/removed; consumed by
-    /// [`OptiVncApp::take_connections_dirty`] so an embedding host can re-import
-    /// on the frame something actually changed, instead of polling.
-    connections_dirty: bool,
+    // ── Saved hosts ───────────────────────────────────────────────────────────
+    /// The host list shared with the SFTP workspace. Its change flag, consumed
+    /// by [`OptiVncApp::take_connections_dirty`], lets an embedding host
+    /// re-import on the frame something actually changed, instead of polling.
+    hosts: HostList,
+    /// Show "Open SFTP to this host"; only the standalone desktop app, which
+    /// has an SFTP workspace to answer it, turns this on.
+    sftp_switch: bool,
+    /// Endpoint of a connected session whose SFTP button was clicked.
+    sftp_request: Option<(String, u16)>,
     /// Whether to use TLS (VeNCrypt) when the server offers it.
     tls_policy: TlsPolicy,
 
@@ -264,6 +273,16 @@ impl OptiVncApp {
         cc: &eframe::CreationContext<'_>,
         initial: Option<crate::gui::InitialSettings>,
     ) -> Self {
+        Self::with_rules(cc, initial, &Rules::default())
+    }
+
+    /// [`Self::new`], with the user's rules available to the one-time
+    /// migration of the older VNC and SFTP lists into the host list.
+    pub(crate) fn with_rules(
+        cc: &eframe::CreationContext<'_>,
+        initial: Option<crate::gui::InitialSettings>,
+        rules: &Rules,
+    ) -> Self {
         crate::keyring_pins::install();
         // Restore connection details saved by the previous session
         let stored_host = cc
@@ -307,10 +326,7 @@ impl OptiVncApp {
 
         let auto_connect = stored_auto_connect || cli_auto_connect;
 
-        let connections = cc
-            .storage
-            .and_then(|s| eframe::get_value::<Vec<SavedConnection>>(s, "saved_connections"))
-            .unwrap_or_default();
+        let hosts = HostList::load(cc.storage, rules);
 
         // Only fire the stored auto-connect when keyring has a usable credential.
         // For CLI / file-association opens the user explicitly asked, so always fire.
@@ -332,6 +348,7 @@ impl OptiVncApp {
             new_nickname: String::new(),
             pending_save_connection: None,
             pending_overwrite: None,
+            pending_delete: None,
             conn: ConnState::Disconnected,
             vnc_w: 0,
             vnc_h: 0,
@@ -348,13 +365,13 @@ impl OptiVncApp {
             .storage
             .and_then(|s| eframe::get_value::<TlsPolicy>(s, "tls_policy"))
             .unwrap_or_default();
-        Self::assemble(s, connections, tls_policy, auto_connect, connect_on_first_frame)
+        Self::assemble(s, hosts, tls_policy, auto_connect, connect_on_first_frame)
     }
 
     /// Build the app around its first session.
     fn assemble(
         first: VncSession,
-        connections: Vec<SavedConnection>,
+        hosts: HostList,
         tls_policy: TlsPolicy,
         auto_connect: bool,
         connect_on_first_frame: bool,
@@ -365,8 +382,9 @@ impl OptiVncApp {
         Self {
             auto_connect,
             connect_on_first_frame,
-            connections,
-            connections_dirty: false,
+            hosts,
+            sftp_switch: false,
+            sftp_request: None,
             tls_policy,
             #[cfg(feature = "macros")]
             ocr_engine: None,
@@ -491,10 +509,7 @@ impl OptiVncApp {
                     // password the keyring didn't already have (e.g. it was
                     // missing/stale and the user just typed the working one).
                     let port_num: u16 = self.s.port_str.parse().unwrap_or(0);
-                    let existing = self
-                        .connections
-                        .iter()
-                        .find(|c| c.host == self.s.host && c.port == port_num);
+                    let existing = self.hosts.find_vnc(&self.s.host, port_num);
                     self.s.pending_save_connection = match existing {
                         Some(c) if self.s.connecting_with_new_credential => {
                             Some(SaveConnectionPrompt::UpdatedCredential {
@@ -621,6 +636,18 @@ impl OptiVncApp {
                          traffic is plaintext",
                     );
                 }
+                if self.sftp_switch
+                    && ui
+                        .button("Open SFTP to this host")
+                        .on_hover_text(
+                            "Open this host in the SFTP workspace, using the saved SFTP \
+                             port and account (or your rules)",
+                        )
+                        .clicked()
+                {
+                    self.sftp_request = self.s.confirmed_target.clone();
+                    ui.ctx().request_repaint();
+                }
             }
             #[cfg(feature = "macros")]
             self.macro_toolbar(ui, connected);
@@ -717,14 +744,12 @@ impl OptiVncApp {
                             self.s
                                 .selected_connection
                                 .as_deref()
-                                .filter(|nickname| {
-                                    self.connections.iter().any(|c| c.nickname == *nickname)
-                                })
+                                .filter(|nickname| self.hosts.get(nickname).is_some())
                                 .unwrap_or("— select —"),
                         )
                         .show_ui(ui, |ui| {
-                            for i in 0..self.connections.len() {
-                                let nickname = self.connections[i].nickname.clone();
+                            for i in 0..self.hosts.hosts().len() {
+                                let nickname = self.hosts.hosts()[i].nickname.clone();
                                 let picked = ui
                                     .selectable_value(
                                         &mut self.s.selected_connection,
@@ -733,9 +758,9 @@ impl OptiVncApp {
                                     )
                                     .clicked();
                                 if picked {
-                                    let c = &self.connections[i];
+                                    let c = &self.hosts.hosts()[i];
                                     self.s.host = c.host.clone();
-                                    self.s.port_str = c.port.to_string();
+                                    self.s.port_str = c.vnc_port.to_string();
                                     let (pw, _ready) =
                                         Self::keyring_lookup(&self.s.host, &self.s.port_str);
                                     self.s.password = pw;
@@ -759,16 +784,17 @@ impl OptiVncApp {
                             let port = self.s.port_str.parse().unwrap_or(5900);
                             self.request_save_connection(nickname, host, port);
                         }
-                        if let Some(i) =
-                            self.s.selected_connection.as_ref().and_then(|nickname| {
-                                self.connections.iter().position(|c| &c.nickname == nickname)
-                            })
+                        if let Some(nickname) = self
+                            .s
+                            .selected_connection
+                            .clone()
+                            .filter(|nickname| self.hosts.get(nickname).is_some())
+                            && ui
+                                .button("🗑")
+                                .on_hover_text("Delete this host from the VNC and SFTP lists")
+                                .clicked()
                         {
-                            if ui.button("🗑").clicked() {
-                                self.connections.remove(i);
-                                self.s.selected_connection = None;
-                                self.connections_dirty = true;
-                            }
+                            self.s.pending_delete = Some(nickname);
                         }
                     });
 
@@ -1077,12 +1103,8 @@ impl OptiVncApp {
                 entry.set_password(&self.s.password).ok();
             }
         }
-        if self.connections.iter().any(|c| c.nickname == nickname) {
-            let replaces = self
-                .connections
-                .iter()
-                .find(|c| c.nickname == nickname)
-                .map(|c| (c.host.clone(), c.port));
+        if let Some(existing) = self.hosts.get(&nickname) {
+            let replaces = Some((existing.host.clone(), existing.vnc_port));
             self.s.pending_overwrite = Some(PendingOverwrite {
                 nickname,
                 host,
@@ -1090,13 +1112,8 @@ impl OptiVncApp {
                 replaces,
             });
         } else {
-            self.s.selected_connection = Some(nickname.clone());
-            self.connections.push(SavedConnection {
-                nickname,
-                host,
-                port,
-            });
-            self.connections_dirty = true;
+            self.hosts.save_vnc(&nickname, &host, port);
+            self.s.selected_connection = Some(nickname);
         }
     }
 
@@ -1114,7 +1131,8 @@ impl OptiVncApp {
             .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
             .show(ctx, |ui| {
                 ui.label(format!(
-                    "A connection named \"{nickname}\" already exists. Overwrite it?"
+                    "A connection named \"{nickname}\" already exists. Overwrite its VNC \
+                     address? Its SFTP accounts are kept."
                 ));
                 ui.add_space(6.0);
                 ui.horizontal(|ui| {
@@ -1130,26 +1148,73 @@ impl OptiVncApp {
         match confirmed {
             Some(true) => {
                 let pending = self.s.pending_overwrite.take().unwrap();
-                if let Some(idx) = self
-                    .connections
-                    .iter()
-                    .position(|c| c.nickname == pending.nickname)
-                {
-                    let current = &self.connections[idx];
-                    if pending.replaces != Some((current.host.clone(), current.port)) {
+                if let Some(current) = self.hosts.get(&pending.nickname) {
+                    if pending.replaces != Some((current.host.clone(), current.vnc_port)) {
                         self.s.status = format!(
                             "\"{}\" changed in the meantime and was not overwritten",
                             pending.nickname
                         );
                         return;
                     }
-                    self.connections[idx].host = pending.host;
-                    self.connections[idx].port = pending.port;
+                    // Only the VNC endpoint changes; the host keeps its SFTP
+                    // port and accounts.
+                    self.hosts
+                        .save_vnc(&pending.nickname, &pending.host, pending.port);
                     self.s.selected_connection = Some(pending.nickname);
-                    self.connections_dirty = true;
                 }
             }
             Some(false) => self.s.pending_overwrite = None,
+            None => {}
+        }
+    }
+
+    /// Confirm deleting a saved host. It disappears from the VNC and SFTP
+    /// lists alike; keyring entries are deliberately kept, since the same
+    /// `host:port` (or SFTP login) can still be used without a saved host and
+    /// a silent credential loss would be worse than a stale entry.
+    fn delete_host_dialog(&mut self, ctx: &egui::Context) {
+        let Some(nickname) = self.s.pending_delete.clone() else {
+            return;
+        };
+        let mut confirmed: Option<bool> = None;
+        egui::Window::new("Delete host?")
+            .id(egui::Id::unique(("delete_host_dlg", self.cur_id)))
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .show(ctx, |ui| {
+                ui.label(format!(
+                    "Delete \"{nickname}\" from the saved hosts? It is removed from both the \
+                     VNC and the SFTP lists, including its SFTP accounts."
+                ));
+                ui.label(
+                    RichText::new(
+                        "Saved passwords stay in the system keyring and trusted host keys \
+                         are kept.",
+                    )
+                    .weak(),
+                );
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    if ui.button("Delete").clicked() {
+                        confirmed = Some(true);
+                    }
+                    if ui.button("Cancel").clicked() {
+                        confirmed = Some(false);
+                    }
+                });
+            });
+        match confirmed {
+            Some(true) => {
+                self.s.pending_delete = None;
+                if self.hosts.remove(&nickname).is_some() {
+                    self.s.status = format!("Deleted \"{nickname}\"");
+                }
+                if self.s.selected_connection.as_deref() == Some(nickname.as_str()) {
+                    self.s.selected_connection = None;
+                }
+            }
+            Some(false) => self.s.pending_delete = None,
             None => {}
         }
     }
@@ -1475,7 +1540,7 @@ impl OptiVncApp {
     /// back out on save/exit). Lets an embedding host (e.g. CommCenterII)
     /// re-import newly saved connections without waiting for a restart.
     pub fn saved_connections(&self) -> &[SavedConnection] {
-        &self.connections
+        self.hosts.saved_connections()
     }
 
     /// True the first time this is called after `connections` changed
@@ -1483,7 +1548,7 @@ impl OptiVncApp {
     /// re-import only on the frame something actually changed, rather than
     /// re-scanning every frame.
     pub fn take_connections_dirty(&mut self) -> bool {
-        std::mem::take(&mut self.connections_dirty)
+        self.hosts.take_dirty()
     }
 
     /// Programmatically set the host/port shown in the focused session's
@@ -1571,6 +1636,57 @@ impl OptiVncApp {
                 a.do_connect();
             }
         });
+    }
+
+    // ── Desktop shell API (shared host list, VNC ↔ SFTP switching) ───────────
+
+    pub(crate) fn hosts(&self) -> &HostList {
+        &self.hosts
+    }
+
+    pub(crate) fn hosts_mut(&mut self) -> &mut HostList {
+        &mut self.hosts
+    }
+
+    /// Offer "Open SFTP to this host" on connected sessions.
+    pub(crate) fn enable_sftp_switch(&mut self) {
+        self.sftp_switch = true;
+    }
+
+    /// The confirmed endpoint of a session whose SFTP button was clicked.
+    pub(crate) fn take_sftp_request(&mut self) -> Option<(String, u16)> {
+        self.sftp_request.take()
+    }
+
+    /// Bring `host:port` up in the VNC workspace without disturbing other
+    /// work: a session already connected to it, or already showing it, is
+    /// focused; otherwise the focused form is reused when idle, or a new
+    /// session is opened when the focused one is busy. Connects only when a
+    /// password is known (see [`Self::connect_if_ready`]).
+    pub(crate) fn show_endpoint(&mut self, host: &str, port: u16) {
+        let connected = self.sessions.ids().into_iter().find(|id| {
+            self.sessions.get(*id).is_some_and(|session| {
+                matches!(session.state.conn, ConnState::Connected)
+                    && session.state.confirmed_target.as_ref().is_some_and(|(h, p)| {
+                        *p == port && crate::hosts::same_host(h, host)
+                    })
+            })
+        });
+        if let Some(id) = connected {
+            self.sessions.focus(id);
+            return;
+        }
+        let key = format!("{host}:{port}");
+        if let Some(id) = self.sessions.find_by_key(&key) {
+            self.sessions.focus(id);
+        } else if self.focused_state().is_some_and(|s| {
+            matches!(s.conn, ConnState::Connected | ConnState::Connecting)
+        }) {
+            self.open_session(host, port);
+        } else {
+            self.set_host_port(host, port);
+        }
+        self.connect_if_ready();
     }
 
     // ── Session strip ─────────────────────────────────────────────────────────
@@ -1700,6 +1816,7 @@ impl OptiVncApp {
 
         self.save_connection_dialog(&ctx);
         self.overwrite_connection_dialog(&ctx);
+        self.delete_host_dialog(&ctx);
     }
 
     pub(super) fn poll_session_events(&mut self, ctx: &egui::Context) {
@@ -1781,7 +1898,8 @@ impl eframe::App for OptiVncApp {
         }
         eframe::set_value(storage, "auto_connect", &self.auto_connect);
         eframe::set_value(storage, "tls_policy", &self.tls_policy);
-        eframe::set_value(storage, "saved_connections", &self.connections);
+        // The shared host list, plus `saved_connections` derived from it.
+        self.hosts.store(storage);
         // Password is stored in the OS credential store, not here
     }
 }
@@ -1901,7 +2019,7 @@ mod session_tests {
         let mut first = VncSession::placeholder();
         first.host = "a.example".into();
         first.port_str = "5900".into();
-        OptiVncApp::assemble(first, Vec::new(), TlsPolicy::default(), false, false)
+        OptiVncApp::assemble(first, HostList::default(), TlsPolicy::default(), false, false)
     }
 
     #[test]
@@ -1962,7 +2080,7 @@ mod session_tests {
         first.confirmed_target = Some((host.into(), port));
         first.conn = ConnState::Connected;
         first.bridge = Some(Bridge { cmd_tx, event_rx });
-        let app = OptiVncApp::assemble(first, Vec::new(), TlsPolicy::default(), false, false);
+        let app = OptiVncApp::assemble(first, HostList::default(), TlsPolicy::default(), false, false);
         (app, cmd_rx)
     }
 
@@ -2037,6 +2155,31 @@ mod session_tests {
         assert_eq!(app.connected_endpoint(), Some(("cloud.example", 54001)));
         assert!(app.is_connected_to("cloud.example", 54001));
         assert!(!app.is_connected_to("192.168.1.20", 5900));
+    }
+
+    #[test]
+    fn show_endpoint_leaves_a_matching_connection_alone() {
+        let (mut app, rx) = connected_app("relay.example", 5901);
+        let first = app.sessions.focused().unwrap();
+        let other = app.open_blank_session();
+        app.show_endpoint("RELAY.example", 5901);
+        assert_eq!(app.sessions.focused(), Some(first));
+        assert_eq!(app.sessions.len(), 2);
+        assert!(rx.try_recv().is_err(), "the live session is not touched");
+        app.sessions.focus(other);
+        assert_eq!(app.connected_endpoint(), None);
+    }
+
+    #[test]
+    fn show_endpoint_focuses_a_session_already_showing_it() {
+        let mut app = app();
+        let first = app.sessions.focused().unwrap();
+        app.open_blank_session();
+        // No password is known, so nothing connects.
+        app.show_endpoint("a.example", 5900);
+        assert_eq!(app.sessions.focused(), Some(first));
+        assert_eq!(app.sessions.len(), 2);
+        assert!(!app.is_connected());
     }
 
     #[test]

@@ -13,6 +13,13 @@ Macro recording, playback and editing are an optional module:
 
 The Rust crates are `optivnc`, `optivnc_core`, `optivnc_ssh` and `optivnc_ffi`.
 
+## Documentation
+
+- [docs/SFTP.md](docs/SFTP.md): SFTP, the saved host list shared with VNC and
+  switching between VNC and SFTP
+- [docs/RULES.md](docs/RULES.md): rules for ports and default accounts
+- [docs/MULTI_HOST.md](docs/MULTI_HOST.md): several VNC sessions at once
+
 ## License
 
 MPL-2.0, see [LICENSE](LICENSE). Third-party dependencies and the fonts
