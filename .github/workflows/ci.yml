@@ -43,7 +43,9 @@ jobs:
       matrix:
         include:
           - name: Linux x86_64
-            os: ubuntu-latest
+            # The binary needs a glibc at least as new as the build's: an
+            # older image keeps it running on Ubuntu 24.04-based systems.
+            os: ubuntu-24.04
             target: x86_64-unknown-linux-gnu
             bin: optivnc
           - name: Windows x86_64
