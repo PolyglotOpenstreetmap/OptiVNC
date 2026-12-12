@@ -60,6 +60,8 @@ pub struct VncSession {
     port_str: String,
     password: String,
     show_password: bool,
+    /// Give the password field keyboard focus on the next frame.
+    focus_password: bool,
     /// The `host:port` the most recent Connect was actually sent to. The form
     /// fields can be edited while connected, so this (not the form) says
     /// which endpoint the live connection talks to.
@@ -163,6 +165,7 @@ impl VncSession {
             port_str: String::new(),
             password: String::new(),
             show_password: false,
+            focus_password: false,
             connect_target: None,
             confirmed_target: None,
             attempt_seq: 0,
@@ -337,6 +340,7 @@ impl OptiVncApp {
             port_str,
             password,
             show_password: false,
+            focus_password: false,
             connect_target: None,
             confirmed_target: None,
             attempt_seq: 0,
@@ -711,12 +715,14 @@ impl OptiVncApp {
 
                             ui.label("Password:");
                             ui.horizontal(|ui| {
-                                pw_resp = Some(
-                                    ui.add(
-                                        egui::TextEdit::singleline(&mut self.s.password)
-                                            .password(!self.s.show_password),
-                                    ),
+                                let response = ui.add(
+                                    egui::TextEdit::singleline(&mut self.s.password)
+                                        .password(!self.s.show_password),
                                 );
+                                if std::mem::take(&mut self.s.focus_password) {
+                                    response.request_focus();
+                                }
+                                pw_resp = Some(response);
                                 ui.checkbox(&mut self.s.show_password, "Show");
                             });
                             ui.end_row();
@@ -1112,7 +1118,8 @@ impl OptiVncApp {
                 replaces,
             });
         } else {
-            self.hosts.save_vnc(&nickname, &host, port);
+            // A new nickname: nothing is split off.
+            let _ = self.hosts.save_vnc(&nickname, &host, port);
             self.s.selected_connection = Some(nickname);
         }
     }
@@ -1132,7 +1139,8 @@ impl OptiVncApp {
             .show(ctx, |ui| {
                 ui.label(format!(
                     "A connection named \"{nickname}\" already exists. Overwrite its VNC \
-                     address? Its SFTP accounts are kept."
+                     address? Its SFTP accounts are kept; if the host name changes, they \
+                     stay with the old host name as a separate entry."
                 ));
                 ui.add_space(6.0);
                 ui.horizontal(|ui| {
@@ -1156,10 +1164,16 @@ impl OptiVncApp {
                         );
                         return;
                     }
-                    // Only the VNC endpoint changes; the host keeps its SFTP
-                    // port and accounts.
-                    self.hosts
-                        .save_vnc(&pending.nickname, &pending.host, pending.port);
+                    // Only the VNC endpoint changes. SFTP accounts stay with
+                    // their host name, on a separate entry if it changed.
+                    if let Some(kept) =
+                        self.hosts
+                            .save_vnc(&pending.nickname, &pending.host, pending.port)
+                    {
+                        self.s.status = format!(
+                            "Saved. The SFTP accounts for the old host name are now under \"{kept}\"."
+                        );
+                    }
                     self.s.selected_connection = Some(pending.nickname);
                 }
             }
@@ -1659,34 +1673,75 @@ impl OptiVncApp {
     }
 
     /// Bring `host:port` up in the VNC workspace without disturbing other
-    /// work: a session already connected to it, or already showing it, is
-    /// focused; otherwise the focused form is reused when idle, or a new
-    /// session is opened when the focused one is busy. Connects only when a
-    /// password is known (see [`Self::connect_if_ready`]).
+    /// work. A session already on that endpoint is focused: a connected one
+    /// by the endpoint it confirmed, a connecting one by the endpoint it is
+    /// trying, an idle one by its form. Otherwise the focused form is reused
+    /// when idle, or a new session is opened when the focused one is busy.
+    /// It connects only when the keyring has a password for `host:port`;
+    /// else the password field is focused and any typed draft is left as is.
     pub(crate) fn show_endpoint(&mut self, host: &str, port: u16) {
-        let connected = self.sessions.ids().into_iter().find(|id| {
-            self.sessions.get(*id).is_some_and(|session| {
-                matches!(session.state.conn, ConnState::Connected)
-                    && session.state.confirmed_target.as_ref().is_some_and(|(h, p)| {
-                        *p == port && crate::hosts::same_host(h, host)
-                    })
+        let on = |target: &Option<(String, u16)>| {
+            target
+                .as_ref()
+                .is_some_and(|(h, p)| *p == port && crate::hosts::same_host(h, host))
+        };
+        let find = |want: fn(&VncSession) -> bool, matches: &dyn Fn(&VncSession) -> bool| {
+            self.sessions.ids().into_iter().find(|id| {
+                self.sessions
+                    .get(*id)
+                    .is_some_and(|session| want(&session.state) && matches(&session.state))
             })
+        };
+        let connected = find(
+            |s| matches!(s.conn, ConnState::Connected),
+            &|s| on(&s.confirmed_target),
+        )
+        .or_else(|| {
+            find(
+                |s| matches!(s.conn, ConnState::Connecting),
+                &|s| on(&s.connect_target),
+            )
         });
         if let Some(id) = connected {
             self.sessions.focus(id);
             return;
         }
-        let key = format!("{host}:{port}");
-        if let Some(id) = self.sessions.find_by_key(&key) {
+        let idle = find(
+            |s| !matches!(s.conn, ConnState::Connected | ConnState::Connecting),
+            &|s| {
+                s.port_str.trim().parse::<u16>().ok() == Some(port)
+                    && crate::hosts::same_host(&s.host, host)
+            },
+        );
+        if let Some(id) = idle {
             self.sessions.focus(id);
         } else if self.focused_state().is_some_and(|s| {
             matches!(s.conn, ConnState::Connected | ConnState::Connecting)
         }) {
-            self.open_session(host, port);
+            // Always a new session: `open_session` would reuse any session
+            // whose form merely shows this endpoint, busy or not.
+            let port_str = port.to_string();
+            let key = format!("{host}:{port_str}");
+            let (password, _ready) = Self::keyring_lookup(host, &port_str);
+            self.sessions.open(
+                key.clone(),
+                key,
+                VncSession::fresh(host.to_string(), port_str, password),
+            );
         } else {
             self.set_host_port(host, port);
         }
-        self.connect_if_ready();
+        let (password, ready) = Self::keyring_lookup(host, &port.to_string());
+        self.with_focused(|a| {
+            if ready && !password.is_empty() {
+                a.s.password = password;
+            } else {
+                a.s.focus_password = true;
+            }
+        });
+        if ready {
+            self.connect_if_ready();
+        }
     }
 
     // ── Session strip ─────────────────────────────────────────────────────────
@@ -2180,6 +2235,54 @@ mod session_tests {
         assert_eq!(app.sessions.focused(), Some(first));
         assert_eq!(app.sessions.len(), 2);
         assert!(!app.is_connected());
+    }
+
+    #[test]
+    fn show_endpoint_keeps_a_typed_password_without_a_saved_one() {
+        let mut app = app();
+        let first = app.sessions.focused().unwrap();
+        app.sessions.get_mut(first).unwrap().state.password = "typed".into();
+        app.open_blank_session();
+        // No keyring entry for this example endpoint: the draft is not sent.
+        app.show_endpoint("A.example", 5900);
+        assert_eq!(app.sessions.focused(), Some(first));
+        let state = &app.sessions.get(first).unwrap().state;
+        assert!(matches!(state.conn, ConnState::Disconnected));
+        assert_eq!(state.password, "typed");
+        assert!(state.focus_password);
+    }
+
+    #[test]
+    fn show_endpoint_matches_busy_sessions_by_their_live_target() {
+        let (mut app, rx) = connected_app("a.example", 5900);
+        let first = app.sessions.focused().unwrap();
+        // Connected to a.example:5900 while its form was edited to b.example.
+        {
+            let state = &mut app.sessions.get_mut(first).unwrap().state;
+            state.host = "b.example".into();
+            state.port_str = "5901".into();
+        }
+        app.sync_session_labels();
+        // Trying c.example:5902 while its form shows b.example as well.
+        let mut connecting = VncSession::placeholder();
+        connecting.host = "b.example".into();
+        connecting.port_str = "5901".into();
+        connecting.connect_target = Some(("c.example".into(), 5902));
+        connecting.conn = ConnState::Connecting;
+        let second = app.sessions.open("b.example:5901", "b.example:5901", connecting);
+
+        app.show_endpoint("C.example", 5902);
+        assert_eq!(app.sessions.focused(), Some(second));
+        app.show_endpoint("a.example", 5900);
+        assert_eq!(app.sessions.focused(), Some(first));
+        // No session is really on b.example:5901 and the focused one is
+        // busy: a new session, not one whose form merely shows it.
+        app.show_endpoint("b.example", 5901);
+        let third = app.sessions.focused().unwrap();
+        assert!(third != first && third != second);
+        assert_eq!(app.sessions.len(), 3);
+        assert_eq!(app.current_host(), "b.example");
+        assert!(rx.try_recv().is_err(), "the live session is not touched");
     }
 
     #[test]

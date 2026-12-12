@@ -306,15 +306,21 @@ impl Rules {
             std::fs::create_dir_all(folder)
                 .map_err(|error| format!("Cannot create {}: {error}", folder.display()))?;
         }
-        // Write a sibling first so a failed write never leaves a truncated
-        // rules file behind.
-        let partial = destination.with_extension("toml.partial");
-        std::fs::write(&partial, &text)
-            .and_then(|()| std::fs::rename(&partial, destination))
-            .map_err(|error| {
-                let _ = std::fs::remove_file(&partial);
-                format!("Cannot write {}: {error}", destination.display())
-            })?;
+        // Write a file of this call's own next to the destination, then
+        // rename it into place, so a failed write never leaves a truncated
+        // rules file and two imports never share or delete each other's file.
+        let (partial, mut file) = staging_file(destination)
+            .map_err(|error| format!("Cannot write {}: {error}", destination.display()))?;
+        let written = std::io::Write::write_all(&mut file, text.as_bytes())
+            .and_then(|()| file.sync_all())
+            .and_then(|()| {
+                drop(file);
+                std::fs::rename(&partial, destination)
+            });
+        if let Err(error) = written {
+            let _ = std::fs::remove_file(&partial);
+            return Err(format!("Cannot write {}: {error}", destination.display()));
+        }
         Ok(rules)
     }
 
@@ -352,6 +358,35 @@ impl Rules {
         self.rules
             .iter()
             .find(|rule| !rule.accounts.is_empty() && rule.matches_host(host) && rule.accepts(port))
+    }
+}
+
+/// Create a new, uniquely named file next to `destination`. It is created
+/// exclusively, so it is never a file that already existed.
+fn staging_file(destination: &Path) -> std::io::Result<(std::path::PathBuf, std::fs::File)> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let name = destination
+        .file_name()
+        .map_or_else(|| RULES_FILE.into(), |name| name.to_string_lossy());
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.subsec_nanos());
+    loop {
+        let partial = destination.with_file_name(format!(
+            ".{name}.{}-{}-{nanos}.partial",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&partial)
+        {
+            Ok(file) => return Ok((partial, file)),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error),
+        }
     }
 }
 
@@ -754,6 +789,51 @@ sftp_port = "4###"
         assert_eq!(Rules::load(&missing), Ok(example()));
         std::fs::write(&missing, "nonsense = 1").unwrap();
         assert!(Rules::load(&missing).unwrap_err().contains(RULES_FILE));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn import_stages_in_a_file_of_its_own() {
+        let dir = std::env::temp_dir().join(format!("optivnc-rules-stage-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let destination = dir.join(RULES_FILE);
+        // A file another import (or anything else) left with the old name.
+        let foreign = dir.join("rules.toml.partial");
+        std::fs::write(&foreign, "not ours").unwrap();
+        let (a, _) = staging_file(&destination).unwrap();
+        let (b, _) = staging_file(&destination).unwrap();
+        assert_ne!(a, b);
+        assert_eq!(a.parent(), Some(dir.as_path()));
+        std::fs::remove_file(&a).unwrap();
+        std::fs::remove_file(&b).unwrap();
+
+        let source = dir.join("mine.toml");
+        std::fs::write(&source, EXAMPLE).unwrap();
+        Rules::import(&source, &destination).unwrap();
+        assert_eq!(Rules::load(&destination), Ok(example()));
+        // Only the destination was added; the foreign file is untouched.
+        let mut names: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        assert_eq!(names, ["mine.toml", "rules.toml", "rules.toml.partial"]);
+        assert_eq!(std::fs::read_to_string(&foreign).unwrap(), "not ours");
+
+        // A failed rename removes this call's file only.
+        let blocked = dir.join("blocked");
+        std::fs::create_dir_all(blocked.join("inner")).unwrap();
+        assert!(Rules::import(&source, &blocked).is_err());
+        let mut names: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        assert_eq!(
+            names,
+            ["blocked", "mine.toml", "rules.toml", "rules.toml.partial"]
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

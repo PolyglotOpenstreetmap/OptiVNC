@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use egui::RichText;
 
 use super::{APP_ID, InitialSettings, OptiVncApp, sftp_ui};
-use crate::hosts::{DEFAULT_SFTP_PORT, DEFAULT_VNC_PORT, HostList, rule_accounts};
+use crate::hosts::{DEFAULT_SFTP_PORT, DEFAULT_VNC_PORT, HostList, rule_accounts, same_host};
 use crate::rules::{Port, RULES_FILE, Rules};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -62,25 +62,34 @@ fn sftp_target(hosts: &HostList, rules: &Rules, host: &str, port: u16) -> sftp_u
             .sftp_port_for_vnc(host, port)
             .map_or(DEFAULT_SFTP_PORT, |(port, _)| port),
     };
+    // Looked up for the VNC endpoint, like the account filled in; the SFTP
+    // form keeps offering them while it stays on this endpoint.
+    let suggested = rule_accounts(rules, host, Port::Vnc(port));
     let account = profile
         .and_then(|profile| profile.accounts.first().cloned())
-        .or_else(|| {
-            rule_accounts(rules, host, Port::Vnc(port))
-                .into_iter()
-                .next()
-        });
+        .or_else(|| suggested.first().cloned());
     sftp_ui::Target {
         host: host.to_string(),
         port: sftp_port,
         account,
         nickname: profile.map(|profile| profile.nickname.clone()),
+        suggested,
     }
 }
 
-/// Where SFTP → VNC goes: the saved host's VNC endpoint, else the rules'
-/// reverse mapping, else port 5900.
+/// Where SFTP → VNC goes: the VNC endpoint of the saved host the tab is
+/// associated with, while that host still reaches this SFTP endpoint; else
+/// of the first saved host that does; else the rules' reverse mapping, else
+/// port 5900.
 fn vnc_endpoint(hosts: &HostList, rules: &Rules, sftp: &sftp_ui::Endpoint) -> (String, u16) {
-    if let Some(profile) = hosts.find_sftp(&sftp.host, sftp.port, rules) {
+    let associated = sftp
+        .nickname
+        .as_deref()
+        .and_then(|nickname| hosts.get(nickname))
+        .filter(|profile| {
+            same_host(&profile.host, &sftp.host) && profile.effective_sftp_port(rules) == sftp.port
+        });
+    if let Some(profile) = associated.or_else(|| hosts.find_sftp(&sftp.host, sftp.port, rules)) {
         return (profile.host.clone(), profile.vnc_port);
     }
     let port = rules
@@ -360,6 +369,7 @@ remote_dir = "/"
             host: host.into(),
             port,
             username: "u".into(),
+            nickname: None,
         };
         let rules = rules();
         assert_eq!(
@@ -377,6 +387,78 @@ remote_dir = "/"
         assert_eq!(
             vnc_endpoint(&hosts, &rules, &endpoint("other.example.com", 22)),
             ("other.example.com".into(), DEFAULT_VNC_PORT)
+        );
+    }
+
+    #[test]
+    fn sftp_to_vnc_prefers_the_associated_host() {
+        // Two devices on one name, both reaching SFTP port 22.
+        let hosts = HostList::from_hosts(vec![
+            HostProfile::new("First", "box.example.com", 5900),
+            HostProfile::new("Second", "box.example.com", 5901),
+        ]);
+        let rules = Rules::default();
+        let endpoint = |nickname: Option<&str>, port| sftp_ui::Endpoint {
+            host: "box.example.com".into(),
+            port,
+            username: "u".into(),
+            nickname: nickname.map(Into::into),
+        };
+        assert_eq!(
+            vnc_endpoint(&hosts, &rules, &endpoint(Some("Second"), 22)).1,
+            5901
+        );
+        // Without, or with a stale association: the endpoint lookup.
+        assert_eq!(vnc_endpoint(&hosts, &rules, &endpoint(None, 22)).1, 5900);
+        assert_eq!(
+            vnc_endpoint(&hosts, &rules, &endpoint(Some("Gone"), 22)).1,
+            5900
+        );
+        // An associated host that does not reach this port is not used.
+        assert_eq!(
+            vnc_endpoint(&hosts, &rules, &endpoint(Some("Second"), 2222)).1,
+            DEFAULT_VNC_PORT
+        );
+    }
+
+    #[test]
+    fn vnc_to_sftp_carries_all_rule_accounts_of_the_vnc_endpoint() {
+        // The first rule offers accounts for any VNC port but no SFTP port
+        // mapping; the second maps the port. An SFTP-port lookup would
+        // skip the first rule's accounts.
+        let rules = Rules::parse(
+            r#"
+[[rule]]
+name = "Accounts"
+hosts = ["relay.example.com"]
+sftp_port = "4####"
+[[rule.account]]
+username = "tech"
+[[rule.account]]
+username = "admin"
+
+[[rule]]
+name = "Ports"
+hosts = ["relay.example.com"]
+vnc_port = "5####"
+sftp_port = 2222
+[[rule.account]]
+username = "other"
+"#,
+        )
+        .unwrap();
+        let target = sftp_target(&HostList::default(), &rules, "relay.example.com", 51234);
+        assert_eq!(target.port, 2222);
+        assert_eq!(target.account.unwrap().username, "tech");
+        let names: Vec<_> = target
+            .suggested
+            .iter()
+            .map(|a| a.username.as_str())
+            .collect();
+        assert_eq!(names, ["tech", "admin"]);
+        assert_eq!(
+            rule_accounts(&rules, "relay.example.com", Port::Sftp(2222))[0].username,
+            "other"
         );
     }
 

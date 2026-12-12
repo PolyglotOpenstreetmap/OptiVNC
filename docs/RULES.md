@@ -84,9 +84,15 @@ and which produces a port wins. Later rules can provide broader fallbacks.
 
 When a saved host has no SFTP accounts, or when you switch to SFTP for a
 host that is not saved, OptiVNC uses the accounts of the first rule that
-matches the host (and the port, when that rule has a pattern for it).
+matches the host and the VNC port (when that rule has a VNC pattern).
 The first account is filled in; the others appear in the account list,
-marked "from rules". Saving such an account stores it on the host.
+marked "from rules", for as long as the form stays on that server and SFTP
+port. Saving such an account stores it on the host.
+
+If you type an unsaved server and port in the SFTP form yourself, the
+account list offers the accounts of the first rule that matches the host
+and the SFTP port (when that rule has an SFTP pattern). That can be a
+different rule than the VNC switch would use.
 
 ## Precedence
 
