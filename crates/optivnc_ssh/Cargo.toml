@@ -12,3 +12,6 @@ russh = "0.60.3"
 russh-sftp = "2"
 tempfile = "3"
 tokio = { version = "1", features = ["fs", "io-util", "macros", "net", "rt"] }
+
+[target.'cfg(unix)'.dependencies]
+xattr = "1"

@@ -233,6 +233,8 @@ class _SftpWorkspaceState extends State<SftpWorkspace> {
     setState(() => _session = null);
     try {
       await session.disconnect();
+    } on SftpFfiError_SessionClosed {
+      // Already closed: nothing left to do.
     } finally {
       session.dispose();
       _update(() {
@@ -294,7 +296,9 @@ class _SftpWorkspaceState extends State<SftpWorkspace> {
   }
 
   Future<void> _readRemote(String path) async {
-    final entries = await _session!.listDir(remotePath: path);
+    final session = _session;
+    if (session == null) return; // disconnected meanwhile
+    final entries = await session.listDir(remotePath: path);
     _update(() {
       _remoteDirectory = path;
       _remoteFiles = [
@@ -390,12 +394,33 @@ class _SftpWorkspaceState extends State<SftpWorkspace> {
 
   Future<void> _download(_FileRow row) async {
     final dir = _localDirectory!;
-    final bytes = await _session!.downloadFile(
+    Future<bool> taken(String name) async =>
+        await FileSystemEntity.type(p.join(dir.path, name)) !=
+        FileSystemEntityType.notFound;
+
+    var name = row.name;
+    while (await taken(name)) {
+      var copy = 1;
+      late String suggestion;
+      do {
+        suggestion =
+            '${p.basenameWithoutExtension(name)} (${copy++})${p.extension(name)}';
+      } while (await taken(suggestion));
+      final chosen = await _prompt('Name taken, save as', suggestion);
+      if (chosen == null) return;
+      if (!safeFileName(chosen)) {
+        throw const FormatException('Enter a single file name.');
+      }
+      name = chosen;
+    }
+    final session = _session;
+    if (session == null) return;
+    final bytes = await session.downloadFile(
       remotePath: row.path,
-      localPath: p.join(dir.path, row.name),
+      localPath: p.join(dir.path, name),
     );
     await _readLocal(dir);
-    _update(() => _message = 'Downloaded ${row.name} · ${_size(bytes)}');
+    _update(() => _message = 'Downloaded $name · ${_size(bytes)}');
   }
 
   Future<void> _share(_FileRow row) async {
@@ -498,9 +523,11 @@ class _SftpWorkspaceState extends State<SftpWorkspace> {
           if (_session != null)
             IconButton(
               tooltip: 'Disconnect',
-              onPressed: _busy
-                  ? null
-                  : () => _run('Disconnecting', _disconnect),
+              // Stays enabled during a transfer: disconnecting abandons it.
+              onPressed: () => _busy
+                  // The abandoned operation reports the closed session.
+                  ? unawaited(_disconnect().catchError((Object _) {}))
+                  : _run('Disconnecting', _disconnect),
               icon: const Icon(Icons.logout),
             ),
         ],

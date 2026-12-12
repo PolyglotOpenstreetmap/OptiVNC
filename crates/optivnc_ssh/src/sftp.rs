@@ -3,6 +3,7 @@ use std::path::{Path, PathBuf};
 
 use cap_std::{ambient_authority, fs::Dir};
 use russh_sftp::client::SftpSession;
+use russh_sftp::protocol::OpenFlags;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 
 use super::{SshConnectOptions, SshSession};
@@ -70,7 +71,8 @@ impl SftpConnection {
         session_result.map_err(|error| format!("SSH disconnect failed: {error}"))
     }
 
-    /// Download files and directory trees into an existing local directory.
+    /// Download files and directory trees into a local directory, creating it
+    /// if it is missing.
     /// Each target is a pair of its remote path and whether it is a directory.
     /// Stops at the first failure. Downloads already written remain on disk.
     pub async fn download_many(
@@ -78,6 +80,8 @@ impl SftpConnection {
         targets: &[(String, bool)],
         local_dir: &Path,
     ) -> Result<DownloadSummary, String> {
+        std::fs::create_dir_all(local_dir)
+            .map_err(|e| format!("Cannot create {}: {e}", local_dir.display()))?;
         let destination = Dir::open_ambient_dir(local_dir, ambient_authority())
             .map_err(|e| format!("Cannot open {}: {e}", local_dir.display()))?;
         let mut summary = DownloadSummary::default();
@@ -187,15 +191,52 @@ fn unsafe_remote_name(name: &str) -> bool {
     name.is_empty() || name == "." || name == ".." || name.contains(['/', '\\', ':'])
 }
 
-/// Permission bits to carry over to a replacement file (no setuid/setgid).
-fn kept_permissions(permissions: cap_std::fs::Permissions) -> cap_std::fs::Permissions {
-    #[cfg(unix)]
+/// Give the still-empty replacement the existing file's group, owner (when
+/// allowed), mode (no setuid/setgid) and POSIX ACL. Whatever can't be carried
+/// over narrows the group's access rather than widening it.
+#[cfg(unix)]
+fn keep_access(
+    existing: &cap_std::fs::Metadata,
+    destination: &Dir,
+    name: &OsStr,
+    replacement: &std::fs::File,
+) -> std::io::Result<()> {
+    use cap_std::fs::MetadataExt;
+    use std::os::unix::fs::{PermissionsExt, fchown};
+    use xattr::FileExt;
+    const ACL: &str = "system.posix_acl_access";
+
+    let mut mode = existing.mode() & 0o777;
+    if fchown(replacement, Some(existing.uid()), Some(existing.gid())).is_err()
+        && fchown(replacement, None, Some(existing.gid())).is_err()
     {
-        use cap_std::fs::PermissionsExt;
-        cap_std::fs::Permissions::from_mode(permissions.mode() & 0o777)
+        mode &= !0o070;
     }
-    #[cfg(not(unix))]
-    permissions
+    // Drop anything inherited from the directory's default ACL.
+    let _ = replacement.remove_xattr(ACL);
+    let acl = match destination.open(name) {
+        Ok(file) => match file.into_std().get_xattr(ACL) {
+            Ok(acl) => acl,
+            Err(error) if error.kind() == std::io::ErrorKind::Unsupported => None,
+            Err(_) => {
+                mode &= !0o070;
+                None
+            }
+        },
+        // Unreadable, so an ACL can't be ruled out: its mask shows up as
+        // the group bits.
+        Err(_) => {
+            mode &= !0o070;
+            None
+        }
+    };
+    replacement.set_permissions(std::fs::Permissions::from_mode(mode))?;
+    if let Some(acl) = acl
+        && replacement.set_xattr(ACL, &acl).is_err()
+    {
+        replacement.set_permissions(std::fs::Permissions::from_mode(mode & !0o070))?;
+    }
+    Ok(())
 }
 
 fn download_parent(path: &Path) -> &Path {
@@ -244,18 +285,43 @@ impl Sftp {
         Ok(())
     }
 
+    /// Upload a local file only if `remote` does not exist yet: the server
+    /// refuses the open otherwise, so nothing is overwritten.
+    pub async fn upload_new_file(&self, local: &Path, remote: &str) -> Result<u64, String> {
+        let source = tokio::fs::File::open(local)
+            .await
+            .map_err(|e| format!("Cannot read local file: {e}"))?;
+        let (mtime, atime) = local_file_times(local);
+        let flags = OpenFlags::CREATE | OpenFlags::EXCLUDE | OpenFlags::WRITE;
+        let file = self
+            .inner
+            .open_with_flags(remote, flags)
+            .await
+            .map_err(|e| format!("Cannot create {remote} (does it already exist?): {e}"))?;
+        Self::write_remote(file, source, mtime, atime).await
+    }
+
     async fn upload_from(
         &self,
         remote: &str,
-        mut source: impl AsyncRead + Unpin,
+        source: impl AsyncRead + Unpin,
         mtime: Option<u32>,
         atime: Option<u32>,
     ) -> Result<u64, String> {
-        let mut file = self
+        let file = self
             .inner
             .create(remote)
             .await
             .map_err(|e| format!("Cannot create remote file: {}", e))?;
+        Self::write_remote(file, source, mtime, atime).await
+    }
+
+    async fn write_remote(
+        mut file: russh_sftp::client::fs::File,
+        mut source: impl AsyncRead + Unpin,
+        mtime: Option<u32>,
+        atime: Option<u32>,
+    ) -> Result<u64, String> {
         let bytes = tokio::io::copy(&mut source, &mut file)
             .await
             .map_err(|e| format!("Write error: {}", e))?;
@@ -330,7 +396,7 @@ impl Sftp {
             Ok(metadata) if metadata.permissions().readonly() => {
                 return Err(format!("Download destination is read-only: {}", name.to_string_lossy()));
             }
-            Ok(metadata) => Some(kept_permissions(metadata.permissions())),
+            Ok(metadata) => Some(metadata),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
             Err(error) => {
                 return Err(format!("Cannot inspect {}: {error}", name.to_string_lossy()));
@@ -352,14 +418,16 @@ impl Sftp {
         let temp = cap_tempfile::TempFile::new(destination)
             .map_err(|e| format!("Cannot create temporary download: {e}"))?;
         // Before any data is written, so a private file is never exposed.
-        if let Some(permissions) = existing {
-            temp.as_file()
-                .set_permissions(permissions)
-                .map_err(|e| format!("Cannot keep file permissions: {e}"))?;
-        }
         let file = temp.as_file().try_clone()
             .map_err(|e| format!("Cannot open temporary download: {e}"))?
             .into_std();
+        #[cfg(unix)]
+        if let Some(existing) = &existing {
+            keep_access(existing, destination, name, &file)
+                .map_err(|e| format!("Cannot keep file permissions: {e}"))?;
+        }
+        #[cfg(not(unix))]
+        drop(existing);
         let mut file = tokio::fs::File::from_std(file);
         tokio::io::copy(&mut source, &mut file)
             .await
@@ -552,6 +620,23 @@ mod tests {
             assert!(unsafe_remote_name(bad), "{bad}");
         }
         assert!(!unsafe_remote_name("printout.txt"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn replacement_keeps_mode_and_group() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("kept");
+        std::fs::write(&path, b"old").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o4640)).unwrap();
+        let destination = Dir::open_ambient_dir(dir.path(), ambient_authority()).unwrap();
+        let existing = destination.symlink_metadata("kept").unwrap();
+        let replacement = tempfile::tempfile_in(dir.path()).unwrap();
+        keep_access(&existing, &destination, OsStr::new("kept"), &replacement).unwrap();
+        let kept = replacement.metadata().unwrap();
+        assert_eq!(kept.permissions().mode() & 0o7777, 0o640);
+        assert_eq!(kept.gid(), std::fs::metadata(&path).unwrap().gid());
     }
 
     #[test]

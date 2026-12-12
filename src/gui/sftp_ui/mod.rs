@@ -271,6 +271,8 @@ struct Tab {
     remember: bool,
     profile: Option<Profile>,
     trust_request: Option<String>,
+    /// Saved and presented fingerprints of a server whose key changed.
+    key_change: Option<(String, String)>,
     worker: Option<Worker>,
     connected: bool,
     activity: Option<Activity>,
@@ -297,6 +299,7 @@ impl Tab {
             remember: false,
             profile: None,
             trust_request: None,
+            key_change: None,
             worker: None,
             connected: false,
             activity: None,
@@ -383,14 +386,15 @@ impl Tab {
                 }
             }
         }
-        let options = crate::ssh::SshConnectOptions::new(
-            &profile.host,
+        match Worker::start(
+            ctx.clone(),
+            profile.host.clone(),
             profile.port,
-            &profile.username,
-            vec![self.password.clone()],
+            profile.username.clone(),
+            self.password.clone(),
             CLIENT_ID,
-        );
-        match Worker::start(ctx.clone(), options, expected) {
+            expected,
+        ) {
             Ok(worker) => {
                 self.profile = Some(profile);
                 self.worker = Some(worker);
@@ -422,6 +426,7 @@ impl Tab {
         self.connected = false;
         self.activity = None;
         self.trust_request = None;
+        self.key_change = None;
         self.remote_ready = false;
         self.remote_rows.clear();
         self.remote_selection = Selection::default();
@@ -507,6 +512,13 @@ impl Tab {
                     self.worker = None;
                     self.trust_request = Some(fingerprint);
                 }
+                Event::KeyChanged { expected, presented } => {
+                    self.password.clear();
+                    self.activity = None;
+                    self.worker = None;
+                    self.set_notice("The server's host key changed. Connection refused.", true);
+                    self.key_change = Some((expected, presented));
+                }
                 Event::Progress { done, total } => {
                     if let Some(activity) = &mut self.activity {
                         activity.progress = Some((done, total));
@@ -550,7 +562,9 @@ impl Tab {
     }
 
     fn profile_controls(&mut self, ui: &mut Ui, prefs: &mut Preferences) {
-        let locked = self.worker.is_some() || self.trust_request.is_some();
+        let locked = self.worker.is_some()
+            || self.trust_request.is_some()
+            || self.key_change.is_some();
         let mut selected = None;
         ui.horizontal_wrapped(|ui| {
             ui.add_enabled_ui(!locked, |ui| {
@@ -641,7 +655,7 @@ impl Tab {
     }
 
     fn list_remote(&mut self, path: String) {
-        let path = path.trim();
+        // Not trimmed: a listed folder name may really end in a space.
         if !path.starts_with('/') {
             self.set_notice("Enter an absolute remote path starting with /.", true);
             return;
@@ -732,7 +746,7 @@ impl Tab {
                         "/",
                     );
                     if ui.button("Go").clicked() || submitted(ui, &response) {
-                        self.list_remote(self.remote_input.clone());
+                        self.list_remote(self.remote_input.trim_start().to_string());
                     }
                 });
             });
@@ -837,11 +851,19 @@ impl Tab {
                 return;
             }
         };
-        let conflicts = files.iter().any(|(_, remote)| {
-            self.remote_rows
-                .iter()
-                .any(|entry| remote_child(&self.remote_path, &entry.name) == *remote)
-        });
+        // Only the names the listing shows as taken may be replaced, and only
+        // after confirmation; the server refuses to overwrite any other.
+        let files: Vec<_> = files
+            .into_iter()
+            .map(|(local, remote)| {
+                let exists = self
+                    .remote_rows
+                    .iter()
+                    .any(|entry| remote_child(&self.remote_path, &entry.name) == remote);
+                (local, remote, exists)
+            })
+            .collect();
+        let conflicts = files.iter().any(|(_, _, exists)| *exists);
         let job = Job::Upload { files };
         if conflicts {
             self.confirmation = Some(Confirmation {
@@ -922,6 +944,34 @@ impl Tab {
                 }
             } else if response.should_close() {
                 self.disconnect();
+            }
+        }
+        if let Some((expected, presented)) = &self.key_change {
+            let mut forget = false;
+            let endpoint = self.profile.as_ref().map(Profile::endpoint);
+            let response = egui::Modal::new(Id::unique(("sftp_key_change", id))).show(ctx, |ui| {
+                ui.heading("SSH host key changed");
+                ui.label("Verify the change with the server administrator before forgetting the saved key.");
+                ui.label("Saved");
+                ui.label(RichText::new(expected).monospace());
+                ui.label("Received");
+                ui.label(RichText::new(presented).monospace());
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    forget = ui.button("Forget saved key").clicked();
+                    if ui.button("Close").clicked() {
+                        ui.close();
+                    }
+                });
+            });
+            if forget {
+                if let Some(endpoint) = endpoint {
+                    prefs.host_keys.remove(&endpoint);
+                }
+                self.key_change = None;
+                self.set_notice("Saved key forgotten. Connect again to verify the new one.", false);
+            } else if response.should_close() {
+                self.key_change = None;
             }
         }
         if let Some(confirm) = &self.confirmation {

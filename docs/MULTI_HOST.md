@@ -7,7 +7,8 @@
   request), `detach`/`dock`, `remove`/`close`. Payload `T` is owned; closing or dropping the
   manager drops every payload, so tunnels/workers stop in their own `Drop`
   (`ssh::PortForward` aborts its tasks on drop).
-* `src/gui/session_windows.rs` - `show_detached(ctx, &mut mgr, size, |ui, id, &mut T|)`: one
+* `src/gui/session_windows.rs` - `show_detached(ctx, namespace, &mut mgr, size, |ui, id, &mut T|)`:
+  `namespace` is a constant unique to each manager, so two managers never share a window. One
   immediate viewport (`Context::show_viewport_immediate`, egui 0.37) per detached session;
   reports `close_requested` (the app re-docks or closes). Backends without multi-viewport
   support embed the window automatically.
