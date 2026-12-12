@@ -46,7 +46,9 @@ connecting and an optional local folder for the local pane.
 - A host without an SFTP port uses the port from the rules, else 22.
 
 Deleting a host (🗑 in VNC, **Delete host** in SFTP) asks for confirmation
-and removes it from both workspaces. Saved passwords stay in the system
+and removes it from both workspaces. Only the host the prompt showed is
+deleted: if it was removed, or replaced by another host under the same
+nickname, before you confirm, nothing is deleted and a message says so. Saved passwords stay in the system
 keyring and trusted host keys are kept, so connecting to the same address
 again still works without retyping them.
 
@@ -62,9 +64,22 @@ name if it has no SFTP port or accounts yet. Otherwise it becomes a host of
 its own with VNC port 5900 (or the port your rules derive). In each case
 the profile's SFTP port is stored on the host, so later changes to the
 rules do not move migrated accounts. Nothing is dropped, and the merge
-happens only once. The old `saved_connections` setting is still
-written after every change, derived from the host list, for applications
-that embed OptiVNC.
+happens only once.
+
+Each host has a stable internal id. It stays the same when the host is
+renamed, and when a host name change splits the host it stays with the
+entry that keeps the SFTP accounts. Open SFTP tabs and delete prompts refer
+to hosts by this id. Hosts stored without an id get one when loaded.
+
+The old `saved_connections` setting is still written after every change,
+for applications that embed OptiVNC. It lists only hosts with a saved VNC
+connection: hosts migrated from `saved_connections` and hosts saved from
+the VNC workspace. Hosts created from SFTP (migrated SFTP profiles with no
+matching VNC host, or **Save** in SFTP for a new server) appear in the
+shared host list but are not exported, because their VNC port is only a
+guess; saving a VNC connection under such a host's nickname makes it a
+VNC host. Hosts stored by a build without this distinction count as VNC
+hosts, as that build exported all of them.
 
 ## Switching between VNC and SFTP
 
@@ -82,13 +97,15 @@ A connected SFTP tab offers **Open VNC to this host**, and selecting **VNC**
 in the top bar does the same. OptiVNC uses the VNC port of the saved host
 the tab was opened with (from **Saved hosts**, **Save** or the VNC switch)
 while that host still uses this server and SFTP port, else the first saved
-host that does, else the rules' reverse mapping, else 5900. A VNC session
+host that does. If that host was created from SFTP, or there is none, it
+uses the rules' reverse mapping, else 5900. A VNC session
 already connected to, or connecting to, that address is only brought to the
 front. Otherwise an idle VNC tab showing that address is focused, the
 current form is filled in if it is idle, or a new VNC tab opens when the
 current one is busy. It connects only if the keyring has a password for that
-address; otherwise the password field is focused and a typed password is
-left for you to send.
+address, or has it marked as needing no password while no password is
+typed. Otherwise the password field is focused and a typed password is left
+for you to send.
 
 ## Flutter integration
 

@@ -68,9 +68,9 @@ pub(super) struct Endpoint {
     pub(super) host: String,
     pub(super) port: u16,
     pub(super) username: String,
-    /// The saved host the tab is associated with; the caller checks it
-    /// still fits the endpoint before using it.
-    pub(super) nickname: Option<String>,
+    /// Id of the saved host the tab is associated with; the caller checks
+    /// it still fits the endpoint before using it.
+    pub(super) host_id: Option<u64>,
 }
 
 /// Where the VNC → SFTP switch wants a tab.
@@ -78,8 +78,8 @@ pub(super) struct Target {
     pub(super) host: String,
     pub(super) port: u16,
     pub(super) account: Option<SftpAccount>,
-    /// The saved host it came from, if any.
-    pub(super) nickname: Option<String>,
+    /// Id of the saved host it came from, if any.
+    pub(super) host_id: Option<u64>,
     /// Rule accounts found for the VNC endpoint, offered in the account
     /// list while the form stays on this endpoint.
     pub(super) suggested: Vec<SftpAccount>,
@@ -386,8 +386,9 @@ struct Tab {
     password: String,
     remember: bool,
     profile: Option<Profile>,
-    /// Nickname of the saved host the form was filled from.
-    selected_host: Option<String>,
+    /// Id of the saved host the form is associated with (picked, saved to,
+    /// or passed by the VNC switch).
+    selected_host: Option<u64>,
     /// Rule accounts the VNC switch found for `host:port`.
     suggestions: Option<(String, u16, Vec<SftpAccount>)>,
     /// The account's remote folder, opened after connecting.
@@ -397,8 +398,8 @@ struct Tab {
     focus: Option<FocusField>,
     /// "Open VNC to this host" was clicked; the workspace collects it.
     vnc_request: bool,
-    /// Nickname of a saved host awaiting delete confirmation.
-    pending_delete: Option<String>,
+    /// Id and nickname of the saved host a delete prompt shows.
+    pending_delete: Option<(u64, String)>,
     trust_request: Option<String>,
     /// Saved and presented fingerprints of a server whose key changed.
     key_change: Option<(String, String)>,
@@ -479,14 +480,14 @@ impl Tab {
             host: profile.host.clone(),
             port: profile.port,
             username: profile.username.clone(),
-            nickname: self.selected_host.clone(),
+            host_id: self.selected_host,
         })
     }
 
     /// Take over the switch's host association and rule suggestions.
     fn associate(&mut self, target: &Target) {
-        if target.nickname.is_some() {
-            self.selected_host = target.nickname.clone();
+        if target.host_id.is_some() {
+            self.selected_host = target.host_id;
         }
         self.suggestions = (!target.suggested.is_empty())
             .then(|| (target.host.clone(), target.port, target.suggested.clone()));
@@ -497,8 +498,7 @@ impl Tab {
     fn selected_record<'a>(&self, hosts: &'a HostList, rules: &Rules) -> Option<&'a HostProfile> {
         let port = self.port.trim().parse::<u16>().ok()?;
         self.selected_host
-            .as_deref()
-            .and_then(|nickname| hosts.get(nickname))
+            .and_then(|id| hosts.get_id(id))
             .filter(|host| {
                 same_host(&host.host, &self.host) && host.effective_sftp_port(rules) == port
             })
@@ -527,7 +527,7 @@ impl Tab {
     fn prefill(&mut self, ctx: &Context, target: &Target) {
         self.host = target.host.clone();
         self.port = target.port.to_string();
-        self.selected_host = target.nickname.clone();
+        self.selected_host = target.host_id;
         self.associate(target);
         self.password.clear();
         self.remember = false;
@@ -911,9 +911,9 @@ impl Tab {
             }
             let selected = self
                 .selected_host
-                .clone()
-                .filter(|nickname| env.hosts.get(nickname).is_some());
-            if let Some(nickname) = &selected {
+                .and_then(|id| env.hosts.get_id(id))
+                .map(|host| (host.id, host.nickname.clone()));
+            if let Some((host_id, nickname)) = selected {
                 let has_account = self
                     .selected_record(env.hosts, env.rules)
                     .is_some_and(|host| host.account(self.username.trim()).is_some());
@@ -922,7 +922,7 @@ impl Tab {
                     .on_hover_text("Remove this username from the saved host")
                     .clicked()
                 {
-                    env.hosts.remove_account(nickname, self.username.trim());
+                    env.hosts.remove_account(host_id, self.username.trim());
                     self.set_notice(
                         format!("Removed {} from {nickname}.", self.username.trim()),
                         false,
@@ -933,7 +933,7 @@ impl Tab {
                     .on_hover_text("Delete this host from the VNC and SFTP lists")
                     .clicked()
                 {
-                    self.pending_delete = Some(nickname.clone());
+                    self.pending_delete = Some((host_id, nickname));
                 }
             }
             if self.connected
@@ -988,14 +988,9 @@ impl Tab {
     fn host_combo(&mut self, ui: &mut Ui, ctx: &Context, env: &mut Env) {
         let selected = self
             .selected_host
-            .as_deref()
-            .filter(|nickname| {
-                env.hosts
-                    .get(nickname)
-                    .is_some_and(|host| same_host(&host.host, &self.host))
-            })
-            .unwrap_or("Saved hosts")
-            .to_string();
+            .and_then(|id| env.hosts.get_id(id))
+            .filter(|host| same_host(&host.host, &self.host))
+            .map_or_else(|| "Saved hosts".to_string(), |host| host.nickname.clone());
         let mut picked = None;
         egui::ComboBox::from_id_salt("sftp_hosts")
             .selected_text(selected)
@@ -1005,7 +1000,7 @@ impl Tab {
                     ui.weak("No hosts saved");
                 }
                 for host in env.hosts.hosts() {
-                    let current = self.selected_host.as_deref() == Some(host.nickname.as_str());
+                    let current = self.selected_host == Some(host.id);
                     if ui
                         .selectable_label(current, &host.nickname)
                         .on_hover_text(format!("{}:{}", host.host, host.effective_sftp_port(env.rules)))
@@ -1018,7 +1013,7 @@ impl Tab {
         if let Some(host) = picked {
             self.host = host.host.clone();
             self.port = host.effective_sftp_port(env.rules).to_string();
-            self.selected_host = Some(host.nickname.clone());
+            self.selected_host = Some(host.id);
             self.password.clear();
             self.remember = false;
             match host.accounts_or_defaults(env.rules).first() {
@@ -1038,8 +1033,7 @@ impl Tab {
     fn account_combo(&mut self, ui: &mut Ui, ctx: &Context, env: &mut Env) {
         let host = self
             .selected_host
-            .as_deref()
-            .and_then(|nickname| env.hosts.get(nickname))
+            .and_then(|id| env.hosts.get_id(id))
             .filter(|host| same_host(&host.host, &self.host));
         let saved: Vec<SftpAccount> = host.map(|host| host.accounts.clone()).unwrap_or_default();
         let suggested: Vec<SftpAccount> = self
@@ -1107,6 +1101,25 @@ impl Tab {
         }
     }
 
+    /// Delete exactly the host the prompt showed, or nothing if it was
+    /// replaced, renamed or removed in the meantime.
+    fn confirm_delete(&mut self, hosts: &mut HostList) {
+        let Some((host_id, nickname)) = self.pending_delete.take() else {
+            return;
+        };
+        if hosts.remove_exact(host_id, &nickname).is_some() {
+            self.set_notice(format!("Deleted \"{nickname}\"."), false);
+            if self.selected_host == Some(host_id) {
+                self.selected_host = None;
+            }
+        } else {
+            self.set_notice(
+                format!("\"{nickname}\" changed or was removed in the meantime; nothing was deleted."),
+                true,
+            );
+        }
+    }
+
     fn save_account(&mut self, env: &mut Env) {
         match self.draft() {
             Ok(profile) => {
@@ -1115,18 +1128,22 @@ impl Tab {
                     remote_dir: folder(&self.start_remote).into(),
                     local_dir: folder(&self.start_local).into(),
                 };
-                let nickname = env.hosts.save_sftp(
-                    self.selected_host.as_deref(),
+                let host_id = env.hosts.save_sftp(
+                    self.selected_host,
                     &profile.host,
                     profile.port,
                     account,
                     env.rules,
                 );
+                let nickname = env
+                    .hosts
+                    .get_id(host_id)
+                    .map_or_else(String::new, |host| host.nickname.clone());
                 self.set_notice(
                     format!("Saved {} on host \"{nickname}\".", profile.username),
                     false,
                 );
-                self.selected_host = Some(nickname);
+                self.selected_host = Some(host_id);
             }
             Err(error) => self.set_notice(error, true),
         }
@@ -1474,7 +1491,7 @@ impl Tab {
                 self.confirmation = None;
             }
         }
-        if let Some(nickname) = self.pending_delete.clone() {
+        if let Some((_, nickname)) = self.pending_delete.clone() {
             let mut delete = false;
             let response = egui::Modal::new(Id::unique(("sftp_delete_host", id))).show(ctx, |ui| {
                 ui.heading("Delete host?");
@@ -1491,13 +1508,7 @@ impl Tab {
                 });
             });
             if delete {
-                self.pending_delete = None;
-                if env.hosts.remove(&nickname).is_some() {
-                    self.set_notice(format!("Deleted \"{nickname}\"."), false);
-                }
-                if self.selected_host.as_deref() == Some(nickname.as_str()) {
-                    self.selected_host = None;
-                }
+                self.confirm_delete(env.hosts);
             } else if response.should_close() {
                 self.pending_delete = None;
             }
@@ -1732,7 +1743,7 @@ mod tests {
             host: host.into(),
             port,
             account: None,
-            nickname: None,
+            host_id: None,
             suggested: Vec::new(),
         }
     }
@@ -1861,7 +1872,7 @@ mod tests {
         workspace.open(&ctx, target("box.example.com", 22));
         let id = workspace.sessions.focused().unwrap();
         let mut again = target("box.example.com", 22);
-        again.nickname = Some("Office".into());
+        again.host_id = Some(7);
         again.suggested = vec![SftpAccount {
             username: "tech".into(),
             ..Default::default()
@@ -1869,7 +1880,7 @@ mod tests {
         workspace.open(&ctx, again);
         assert_eq!(workspace.sessions.focused(), Some(id));
         let tab = &mut workspace.sessions.get_mut(id).unwrap().state;
-        assert_eq!(tab.selected_host.as_deref(), Some("Office"));
+        assert_eq!(tab.selected_host, Some(7));
         // The switch's suggestions are offered while the form stays there.
         let names = |tab: &Tab| -> Vec<String> {
             tab.rule_suggestions(None, &Rules::default())
@@ -1890,8 +1901,8 @@ mod tests {
             remote: String::new(),
         });
         assert_eq!(
-            tab.connected_endpoint().unwrap().nickname.as_deref(),
-            Some("Office")
+            tab.connected_endpoint().unwrap().host_id,
+            Some(7)
         );
     }
 
@@ -1902,7 +1913,7 @@ mod tests {
         let hosts = HostList::from_hosts(vec![office]);
         let rules = Rules::default();
         let mut tab = Tab::new();
-        tab.selected_host = Some("Office".into());
+        tab.selected_host = Some(hosts.get("Office").unwrap().id);
         tab.host = "box.example.com".into();
         tab.port = "2222".into();
         assert!(tab.selected_record(&hosts, &rules).is_some());
@@ -1911,6 +1922,28 @@ mod tests {
         tab.port = "2222".into();
         tab.host = "other.example.com".into();
         assert!(tab.selected_record(&hosts, &rules).is_none());
+    }
+
+    #[test]
+    fn delete_prompt_removes_only_the_record_it_showed() {
+        let mut hosts = HostList::from_hosts(vec![HostProfile::new("A", "a.example.com", 5900)]);
+        let shown = hosts.get("A").unwrap().id;
+        let mut tab = Tab::new();
+        tab.selected_host = Some(shown);
+        tab.pending_delete = Some((shown, "A".into()));
+        // Replaced meanwhile by another record under the same nickname.
+        hosts.remove("A");
+        hosts.save_vnc("A", "other.example.com", 5900);
+        tab.confirm_delete(&mut hosts);
+        assert_eq!(hosts.hosts().len(), 1);
+        assert!(tab.error && tab.pending_delete.is_none());
+        // The record shown is deleted.
+        let current = hosts.get("A").unwrap().id;
+        tab.selected_host = Some(current);
+        tab.pending_delete = Some((current, "A".into()));
+        tab.confirm_delete(&mut hosts);
+        assert!(hosts.is_empty());
+        assert_eq!(tab.selected_host, None);
     }
 
     #[test]

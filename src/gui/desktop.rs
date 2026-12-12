@@ -72,24 +72,25 @@ fn sftp_target(hosts: &HostList, rules: &Rules, host: &str, port: u16) -> sftp_u
         host: host.to_string(),
         port: sftp_port,
         account,
-        nickname: profile.map(|profile| profile.nickname.clone()),
+        host_id: profile.map(|profile| profile.id),
         suggested,
     }
 }
 
-/// Where SFTP → VNC goes: the VNC endpoint of the saved host the tab is
-/// associated with, while that host still reaches this SFTP endpoint; else
-/// of the first saved host that does; else the rules' reverse mapping, else
-/// port 5900.
+/// Where SFTP → VNC goes: the saved VNC endpoint of the host the tab is
+/// associated with (by id, so a rename or split cannot redirect it), while
+/// that host still reaches this SFTP endpoint; else of the first saved host
+/// that does. A host created from SFTP has no saved VNC endpoint, so then,
+/// as without any host, the rules' reverse mapping applies, else port 5900.
 fn vnc_endpoint(hosts: &HostList, rules: &Rules, sftp: &sftp_ui::Endpoint) -> (String, u16) {
     let associated = sftp
-        .nickname
-        .as_deref()
-        .and_then(|nickname| hosts.get(nickname))
+        .host_id
+        .and_then(|id| hosts.get_id(id))
         .filter(|profile| {
             same_host(&profile.host, &sftp.host) && profile.effective_sftp_port(rules) == sftp.port
         });
-    if let Some(profile) = associated.or_else(|| hosts.find_sftp(&sftp.host, sftp.port, rules)) {
+    let profile = associated.or_else(|| hosts.find_sftp(&sftp.host, sftp.port, rules));
+    if let Some(profile) = profile.filter(|profile| profile.vnc_saved) {
         return (profile.host.clone(), profile.vnc_port);
     }
     let port = rules
@@ -339,7 +340,7 @@ remote_dir = "/"
         let target = sftp_target(&hosts, &rules(), "BOX.example.com", 5900);
         assert_eq!(target.port, 2222);
         assert_eq!(target.account.unwrap().username, "alice");
-        assert_eq!(target.nickname.as_deref(), Some("Office"));
+        assert_eq!(target.host_id, Some(hosts.get("Office").unwrap().id));
     }
 
     #[test]
@@ -350,7 +351,7 @@ remote_dir = "/"
         assert_eq!(target.account.unwrap().username, "user");
         // Unsaved endpoint: still the rules.
         let target = sftp_target(&HostList::default(), &rules(), "relay.example.com", 55555);
-        assert_eq!((target.port, target.nickname), (45555, None));
+        assert_eq!((target.port, target.host_id), (45555, None));
         // Nothing known at all.
         let target = sftp_target(&HostList::default(), &rules(), "box.example.com", 5900);
         assert_eq!(target.port, DEFAULT_SFTP_PORT);
@@ -369,7 +370,7 @@ remote_dir = "/"
             host: host.into(),
             port,
             username: "u".into(),
-            nickname: None,
+            host_id: None,
         };
         let rules = rules();
         assert_eq!(
@@ -390,6 +391,15 @@ remote_dir = "/"
         );
     }
 
+    fn endpoint(host_id: Option<u64>, port: u16) -> sftp_ui::Endpoint {
+        sftp_ui::Endpoint {
+            host: "box.example.com".into(),
+            port,
+            username: "u".into(),
+            host_id,
+        }
+    }
+
     #[test]
     fn sftp_to_vnc_prefers_the_associated_host() {
         // Two devices on one name, both reaching SFTP port 22.
@@ -397,27 +407,68 @@ remote_dir = "/"
             HostProfile::new("First", "box.example.com", 5900),
             HostProfile::new("Second", "box.example.com", 5901),
         ]);
+        let second = hosts.get("Second").unwrap().id;
         let rules = Rules::default();
-        let endpoint = |nickname: Option<&str>, port| sftp_ui::Endpoint {
-            host: "box.example.com".into(),
-            port,
-            username: "u".into(),
-            nickname: nickname.map(Into::into),
-        };
         assert_eq!(
-            vnc_endpoint(&hosts, &rules, &endpoint(Some("Second"), 22)).1,
+            vnc_endpoint(&hosts, &rules, &endpoint(Some(second), 22)).1,
             5901
         );
         // Without, or with a stale association: the endpoint lookup.
         assert_eq!(vnc_endpoint(&hosts, &rules, &endpoint(None, 22)).1, 5900);
         assert_eq!(
-            vnc_endpoint(&hosts, &rules, &endpoint(Some("Gone"), 22)).1,
+            vnc_endpoint(&hosts, &rules, &endpoint(Some(999), 22)).1,
             5900
         );
         // An associated host that does not reach this port is not used.
         assert_eq!(
-            vnc_endpoint(&hosts, &rules, &endpoint(Some("Second"), 2222)).1,
+            vnc_endpoint(&hosts, &rules, &endpoint(Some(second), 2222)).1,
             DEFAULT_VNC_PORT
+        );
+    }
+
+    #[test]
+    fn sftp_to_vnc_follows_the_association_through_a_host_name_change() {
+        let mut second = HostProfile::new("Second", "box.example.com", 5901);
+        second.accounts.push(account("alice"));
+        let mut hosts = HostList::from_hosts(vec![
+            HostProfile::new("First", "box.example.com", 5900),
+            second,
+        ]);
+        // A tab connected through "Second" holds its id.
+        let tab = endpoint(Some(hosts.get("Second").unwrap().id), 22);
+        // "Second" is overwritten with another box; its SFTP part is kept as
+        // "Second (2)" under the same id.
+        assert_eq!(
+            hosts.save_vnc("Second", "new.example.com", 5902).as_deref(),
+            Some("Second (2)")
+        );
+        assert_eq!(
+            vnc_endpoint(&hosts, &Rules::default(), &tab),
+            ("box.example.com".into(), 5901)
+        );
+    }
+
+    #[test]
+    fn sftp_only_hosts_use_the_rules_for_vnc() {
+        let mut hosts = HostList::default();
+        let id = hosts.save_sftp(None, "relay.example.com", 41234, account("u"), &rules());
+        assert!(!hosts.get_id(id).unwrap().vnc_saved);
+        let tab = sftp_ui::Endpoint {
+            host: "relay.example.com".into(),
+            port: 41234,
+            username: "u".into(),
+            host_id: Some(id),
+        };
+        assert_eq!(
+            vnc_endpoint(&hosts, &rules(), &tab),
+            ("relay.example.com".into(), 51234)
+        );
+        // Without rules: 5900, not the port guessed when it was created.
+        let mut hosts = HostList::default();
+        let id = hosts.save_sftp(None, "box.example.com", 22, account("u"), &Rules::default());
+        assert_eq!(
+            vnc_endpoint(&hosts, &Rules::default(), &endpoint(Some(id), 22)),
+            ("box.example.com".into(), DEFAULT_VNC_PORT)
         );
     }
 

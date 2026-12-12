@@ -92,8 +92,8 @@ pub struct VncSession {
     new_nickname: String,
     pending_save_connection: Option<SaveConnectionPrompt>,
     pending_overwrite: Option<PendingOverwrite>,
-    /// Nickname of a saved host awaiting delete confirmation.
-    pending_delete: Option<String>,
+    /// Id and nickname of the saved host a delete prompt shows.
+    pending_delete: Option<(u64, String)>,
 
     // ── Runtime state ─────────────────────────────────────────────────────────
     conn: ConnState,
@@ -790,17 +790,18 @@ impl OptiVncApp {
                             let port = self.s.port_str.parse().unwrap_or(5900);
                             self.request_save_connection(nickname, host, port);
                         }
-                        if let Some(nickname) = self
+                        if let Some(shown) = self
                             .s
                             .selected_connection
-                            .clone()
-                            .filter(|nickname| self.hosts.get(nickname).is_some())
+                            .as_deref()
+                            .and_then(|nickname| self.hosts.get(nickname))
+                            .map(|host| (host.id, host.nickname.clone()))
                             && ui
                                 .button("🗑")
                                 .on_hover_text("Delete this host from the VNC and SFTP lists")
                                 .clicked()
                         {
-                            self.s.pending_delete = Some(nickname);
+                            self.s.pending_delete = Some(shown);
                         }
                     });
 
@@ -1182,12 +1183,30 @@ impl OptiVncApp {
         }
     }
 
+    /// Delete exactly the host the prompt showed, or nothing (and say so)
+    /// if it was replaced, renamed or removed in the meantime.
+    fn confirm_delete(&mut self) {
+        let Some((id, nickname)) = self.s.pending_delete.take() else {
+            return;
+        };
+        if self.hosts.remove_exact(id, &nickname).is_some() {
+            self.s.status = format!("Deleted \"{nickname}\"");
+            if self.s.selected_connection.as_deref() == Some(nickname.as_str()) {
+                self.s.selected_connection = None;
+            }
+        } else {
+            self.s.status = format!(
+                "\"{nickname}\" changed or was removed in the meantime; nothing was deleted"
+            );
+        }
+    }
+
     /// Confirm deleting a saved host. It disappears from the VNC and SFTP
     /// lists alike; keyring entries are deliberately kept, since the same
     /// `host:port` (or SFTP login) can still be used without a saved host and
     /// a silent credential loss would be worse than a stale entry.
     fn delete_host_dialog(&mut self, ctx: &egui::Context) {
-        let Some(nickname) = self.s.pending_delete.clone() else {
+        let Some((_, nickname)) = self.s.pending_delete.clone() else {
             return;
         };
         let mut confirmed: Option<bool> = None;
@@ -1219,15 +1238,7 @@ impl OptiVncApp {
                 });
             });
         match confirmed {
-            Some(true) => {
-                self.s.pending_delete = None;
-                if self.hosts.remove(&nickname).is_some() {
-                    self.s.status = format!("Deleted \"{nickname}\"");
-                }
-                if self.s.selected_connection.as_deref() == Some(nickname.as_str()) {
-                    self.s.selected_connection = None;
-                }
-            }
+            Some(true) => self.confirm_delete(),
             Some(false) => self.s.pending_delete = None,
             None => {}
         }
@@ -1677,9 +1688,17 @@ impl OptiVncApp {
     /// by the endpoint it confirmed, a connecting one by the endpoint it is
     /// trying, an idle one by its form. Otherwise the focused form is reused
     /// when idle, or a new session is opened when the focused one is busy.
-    /// It connects only when the keyring has a password for `host:port`;
-    /// else the password field is focused and any typed draft is left as is.
+    /// It connects only when the keyring has a password for `host:port`, or
+    /// says that endpoint needs none and no password is typed; else the
+    /// password field is focused and any typed draft is left as is.
     pub(crate) fn show_endpoint(&mut self, host: &str, port: u16) {
+        let credential = Self::keyring_lookup(host, &port.to_string());
+        self.show_endpoint_with(host, port, credential);
+    }
+
+    /// [`Self::show_endpoint`] with the keyring's answer for `host:port`
+    /// (see [`Self::keyring_lookup`]).
+    fn show_endpoint_with(&mut self, host: &str, port: u16, (saved, ready): (String, bool)) {
         let on = |target: &Option<(String, u16)>| {
             target
                 .as_ref()
@@ -1713,35 +1732,51 @@ impl OptiVncApp {
                     && crate::hosts::same_host(&s.host, host)
             },
         );
+        let port_str = port.to_string();
         if let Some(id) = idle {
             self.sessions.focus(id);
+            // The form may differ in spacing or case: use the one endpoint
+            // the password was looked up for, for the connection too. The
+            // typed password stays.
+            self.with_focused(|a| {
+                a.s.host = host.to_string();
+                a.s.port_str = port_str.clone();
+            });
         } else if self.focused_state().is_some_and(|s| {
             matches!(s.conn, ConnState::Connected | ConnState::Connecting)
         }) {
             // Always a new session: `open_session` would reuse any session
             // whose form merely shows this endpoint, busy or not.
-            let port_str = port.to_string();
             let key = format!("{host}:{port_str}");
-            let (password, _ready) = Self::keyring_lookup(host, &port_str);
             self.sessions.open(
                 key.clone(),
                 key,
-                VncSession::fresh(host.to_string(), port_str, password),
+                VncSession::fresh(host.to_string(), port_str, String::new()),
             );
         } else {
-            self.set_host_port(host, port);
+            self.with_focused(|a| {
+                a.do_disconnect();
+                a.s.host = host.to_string();
+                a.s.port_str = port_str;
+                a.s.password.clear();
+                a.s.status.clear();
+            });
         }
-        let (password, ready) = Self::keyring_lookup(host, &port.to_string());
+        self.sync_session_labels();
         self.with_focused(|a| {
-            if ready && !password.is_empty() {
-                a.s.password = password;
-            } else {
+            let idle = matches!(a.s.conn, ConnState::Disconnected | ConnState::Error(_));
+            // A saved password is sent; the no-auth marker (ready, but no
+            // password) only while nothing is typed, so a draft is never sent.
+            let send = idle && ready && (!saved.is_empty() || a.s.password.is_empty());
+            if ready && !saved.is_empty() {
+                a.s.password = saved;
+            }
+            if send {
+                a.do_connect();
+            } else if idle {
                 a.s.focus_password = true;
             }
         });
-        if ready {
-            self.connect_if_ready();
-        }
     }
 
     // ── Session strip ─────────────────────────────────────────────────────────
@@ -2243,13 +2278,91 @@ mod session_tests {
         let first = app.sessions.focused().unwrap();
         app.sessions.get_mut(first).unwrap().state.password = "typed".into();
         app.open_blank_session();
-        // No keyring entry for this example endpoint: the draft is not sent.
-        app.show_endpoint("A.example", 5900);
+        // No keyring entry for this endpoint: the draft is not sent.
+        app.show_endpoint_with("A.example", 5900, (String::new(), false));
         assert_eq!(app.sessions.focused(), Some(first));
         let state = &app.sessions.get(first).unwrap().state;
         assert!(matches!(state.conn, ConnState::Disconnected));
         assert_eq!(state.password, "typed");
         assert!(state.focus_password);
+    }
+
+    /// One idle session showing `host`/`port_str` with a typed `password`,
+    /// whose bridge commands the test reads.
+    fn idle_app(
+        host: &str,
+        port_str: &str,
+        password: &str,
+    ) -> (OptiVncApp, std::sync::mpsc::Receiver<VncCommand>) {
+        let (cmd_tx, cmd_rx) = std::sync::mpsc::sync_channel(8);
+        let (_event_tx, event_rx) = std::sync::mpsc::channel();
+        let mut first = VncSession::placeholder();
+        first.host = host.into();
+        first.port_str = port_str.into();
+        first.password = password.into();
+        first.bridge = Some(Bridge { cmd_tx, event_rx });
+        let app = OptiVncApp::assemble(first, HostList::default(), TlsPolicy::default(), false, false);
+        (app, cmd_rx)
+    }
+
+    #[test]
+    fn show_endpoint_connects_a_reused_form_to_the_resolved_port() {
+        let (mut app, rx) = idle_app("a.example", " 5901 ", "typed");
+        app.show_endpoint_with("a.example", 5901, ("pw5901".into(), true));
+        match rx.try_recv() {
+            Ok(VncCommand::Connect {
+                host,
+                port,
+                password,
+                ..
+            }) => {
+                assert_eq!((host.as_str(), port), ("a.example", 5901));
+                assert_eq!(password.as_deref(), Some("pw5901"));
+            }
+            _ => panic!("expected a Connect to a.example:5901"),
+        }
+        assert_eq!(app.sessions.len(), 1);
+    }
+
+    #[test]
+    fn show_endpoint_never_sends_a_draft_for_a_no_auth_marker() {
+        let (mut app, rx) = idle_app("a.example", "5900", "typed");
+        app.show_endpoint_with("a.example", 5900, (String::new(), true));
+        assert!(rx.try_recv().is_err(), "the typed draft must not be sent");
+        let state = &app.sessions.get(app.sessions.focused().unwrap()).unwrap().state;
+        assert_eq!(state.password, "typed");
+        assert!(state.focus_password);
+        // With nothing typed, the no-auth endpoint connects without a password.
+        let (mut app, rx) = idle_app("a.example", "5900", "");
+        app.show_endpoint_with("a.example", 5900, (String::new(), true));
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(VncCommand::Connect { password: None, port: 5900, .. })
+        ));
+    }
+
+    #[test]
+    fn delete_prompt_removes_only_the_record_it_showed() {
+        let mut app = app();
+        app.hosts.save_vnc("A", "a.example", 5900);
+        let shown = app.hosts.get("A").unwrap().id;
+        let id = app.sessions.focused().unwrap();
+        // Deleted and saved again under the same nickname meanwhile.
+        app.hosts.remove("A");
+        app.hosts.save_vnc("A", "other.example", 5900);
+        app.with_session(id, |a| {
+            a.s.pending_delete = Some((shown, "A".into()));
+            a.confirm_delete();
+            assert!(a.s.status.contains("nothing was deleted"));
+            assert!(a.s.pending_delete.is_none());
+        });
+        assert_eq!(app.hosts.hosts().len(), 1);
+        let current = app.hosts.get("A").unwrap().id;
+        app.with_session(id, |a| {
+            a.s.pending_delete = Some((current, "A".into()));
+            a.confirm_delete();
+        });
+        assert!(app.hosts.is_empty());
     }
 
     #[test]

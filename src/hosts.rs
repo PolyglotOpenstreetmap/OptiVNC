@@ -37,9 +37,22 @@ pub struct SftpAccount {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HostProfile {
+    /// Stable identity, kept through renames and when a host name change
+    /// splits the record. 0 (records stored without one) is replaced by a
+    /// fresh id when the list is loaded; [`HostList`] assigns all ids.
+    #[serde(default)]
+    pub id: u64,
     pub nickname: String,
     pub host: String,
     pub vnc_port: u16,
+    /// Whether a VNC connection was saved for this host (a VNC save, or a
+    /// `saved_connections` entry migrated in). Only such hosts are exported
+    /// to `saved_connections`; for the others `vnc_port` is just the port
+    /// the rules or the default gave when the host was created from SFTP.
+    /// Records stored without the flag count as VNC hosts, as they were all
+    /// exported when they were written.
+    #[serde(default = "vnc_saved_default")]
+    pub vnc_saved: bool,
     /// `None` takes the port from the rules, else [`DEFAULT_SFTP_PORT`].
     #[serde(default)]
     pub sftp_port: Option<u16>,
@@ -49,6 +62,10 @@ pub struct HostProfile {
     /// any renaming to avoid a clash. Only migration reads it.
     #[serde(skip)]
     legacy_nickname: Option<String>,
+}
+
+fn vnc_saved_default() -> bool {
+    true
 }
 
 /// Host names compare case-insensitively, ignoring IPv6 brackets.
@@ -63,11 +80,14 @@ pub fn same_host(a: &str, b: &str) -> bool {
 }
 
 impl HostProfile {
+    /// A host with a saved VNC connection; see [`Self::vnc_saved`].
     pub fn new(nickname: impl Into<String>, host: impl Into<String>, vnc_port: u16) -> Self {
         Self {
+            id: 0,
             nickname: nickname.into(),
             host: host.into(),
             vnc_port,
+            vnc_saved: true,
             sftp_port: None,
             accounts: Vec::new(),
             legacy_nickname: None,
@@ -142,15 +162,22 @@ pub struct HostList {
     hosts: Vec<HostProfile>,
     connections: Vec<SavedConnection>,
     dirty: bool,
+    /// Next id to hand out; never reuses one of this run.
+    next_id: u64,
 }
 
 impl HostList {
+    /// Missing (0) or duplicate ids get fresh ones.
     pub fn from_hosts(hosts: Vec<HostProfile>) -> Self {
         let mut list = Self {
-            hosts,
+            next_id: hosts.iter().map(|host| host.id).max().unwrap_or(0) + 1,
+            hosts: Vec::new(),
             connections: Vec::new(),
             dirty: false,
         };
+        for host in hosts {
+            list.push_host(host);
+        }
         list.refresh();
         list.dirty = false;
         list
@@ -202,7 +229,7 @@ impl HostList {
                 let nickname = self.unique_nickname(&connection.nickname);
                 let mut host = HostProfile::new(nickname, &connection.host, connection.port);
                 host.legacy_nickname = Some(connection.nickname.clone());
-                self.hosts.push(host);
+                self.push_host(host);
             }
         }
         for profile in sftp {
@@ -248,9 +275,11 @@ impl HostList {
                 format!("{}:{}", profile.host, profile.port)
             };
             let mut host = HostProfile::new(self.unique_nickname(&base), &profile.host, vnc_port);
+            // Created from SFTP: its VNC port is a guess, not a saved one.
+            host.vnc_saved = false;
             host.sftp_port = Some(profile.port);
             host.accounts.push(account);
-            self.hosts.push(host);
+            self.push_host(host);
         }
         self.refresh();
     }
@@ -275,6 +304,26 @@ impl HostList {
 
     pub fn get(&self, nickname: &str) -> Option<&HostProfile> {
         self.hosts.iter().find(|host| host.nickname == nickname)
+    }
+
+    pub fn get_id(&self, id: u64) -> Option<&HostProfile> {
+        self.hosts.iter().find(|host| host.id == id)
+    }
+
+    /// Append `host`, giving it a fresh id unless it has an unused one.
+    fn push_host(&mut self, mut host: HostProfile) -> usize {
+        if host.id == 0 || self.get_id(host.id).is_some() {
+            host.id = self.fresh_id();
+        }
+        self.next_id = self.next_id.max(host.id + 1);
+        self.hosts.push(host);
+        self.hosts.len() - 1
+    }
+
+    fn fresh_id(&mut self) -> u64 {
+        let id = self.next_id.max(1);
+        self.next_id = id + 1;
+        id
     }
 
     /// The first host saved for this VNC endpoint.
@@ -312,7 +361,9 @@ impl HostList {
     /// existing one's VNC address. An existing host keeps its SFTP port and
     /// accounts while its host name stays the same. When the host name
     /// changes, they stay with the old host name instead: they move to a new
-    /// entry for the old endpoint, whose nickname is returned.
+    /// entry for the old endpoint, whose nickname is returned. That entry
+    /// keeps the record's id, so SFTP tabs associated with it still find
+    /// it; the overwritten nickname gets a new id.
     pub fn save_vnc(&mut self, nickname: &str, host: &str, vnc_port: u16) -> Option<String> {
         let mut split_off = None;
         match self.hosts.iter().position(|h| h.nickname == nickname) {
@@ -323,7 +374,9 @@ impl HostList {
                     let mut old = existing.clone();
                     old.nickname = self.unique_nickname(nickname);
                     old.legacy_nickname = None;
+                    let id = self.fresh_id();
                     let existing = &mut self.hosts[index];
+                    existing.id = id;
                     existing.sftp_port = None;
                     existing.accounts.clear();
                     split_off = Some(old.nickname.clone());
@@ -332,8 +385,11 @@ impl HostList {
                 let existing = &mut self.hosts[index];
                 existing.host = host.to_string();
                 existing.vnc_port = vnc_port;
+                existing.vnc_saved = true;
             }
-            None => self.hosts.push(HostProfile::new(nickname, host, vnc_port)),
+            None => {
+                self.push_host(HostProfile::new(nickname, host, vnc_port));
+            }
         }
         self.refresh();
         split_off
@@ -343,22 +399,22 @@ impl HostList {
     /// reaches this SFTP endpoint (host name and port) or has no SFTP port
     /// and accounts yet, else to the host already reaching the endpoint,
     /// else to a new host. A host's port never changes under its existing
-    /// accounts. Returns the nickname of the host saved to.
+    /// accounts. Returns the id of the host saved to.
     pub fn save_sftp(
         &mut self,
-        selected: Option<&str>,
+        selected: Option<u64>,
         host: &str,
         sftp_port: u16,
         account: SftpAccount,
         rules: &Rules,
-    ) -> String {
+    ) -> u64 {
         let reaches =
             |h: &HostProfile| same_host(&h.host, host) && h.effective_sftp_port(rules) == sftp_port;
         let unused = |h: &HostProfile| {
             same_host(&h.host, host) && h.sftp_port.is_none() && h.accounts.is_empty()
         };
         let index = selected
-            .and_then(|nickname| self.hosts.iter().position(|h| h.nickname == nickname))
+            .and_then(|id| self.hosts.iter().position(|h| h.id == id))
             .filter(|&i| reaches(&self.hosts[i]) || unused(&self.hosts[i]))
             .or_else(|| self.hosts.iter().position(reaches));
         let index = index.unwrap_or_else(|| {
@@ -370,8 +426,10 @@ impl HostList {
             } else {
                 format!("{host}:{sftp_port}")
             });
-            self.hosts.push(HostProfile::new(nickname, host, vnc_port));
-            self.hosts.len() - 1
+            let mut created = HostProfile::new(nickname, host, vnc_port);
+            // Created from SFTP: its VNC port is a guess, not a saved one.
+            created.vnc_saved = false;
+            self.push_host(created)
         });
         let profile = &mut self.hosts[index];
         if profile.effective_sftp_port(rules) != sftp_port {
@@ -385,14 +443,14 @@ impl HostList {
             Some(existing) => *existing = account,
             None => profile.accounts.push(account),
         }
-        let nickname = profile.nickname.clone();
+        let id = profile.id;
         self.refresh();
-        nickname
+        id
     }
 
     /// Remove one account from a host. Returns whether it existed.
-    pub fn remove_account(&mut self, nickname: &str, username: &str) -> bool {
-        let Some(host) = self.hosts.iter_mut().find(|h| h.nickname == nickname) else {
+    pub fn remove_account(&mut self, id: u64, username: &str) -> bool {
+        let Some(host) = self.hosts.iter_mut().find(|h| h.id == id) else {
             return false;
         };
         let before = host.accounts.len();
@@ -412,10 +470,24 @@ impl HostList {
         Some(removed)
     }
 
+    /// Remove exactly the record a confirmation prompt showed: the host with
+    /// this id, while it still has this nickname. Nothing is removed if it
+    /// was replaced, renamed or deleted in the meantime.
+    pub fn remove_exact(&mut self, id: u64, nickname: &str) -> Option<HostProfile> {
+        let index = self
+            .hosts
+            .iter()
+            .position(|h| h.id == id && h.nickname == nickname)?;
+        let removed = self.hosts.remove(index);
+        self.refresh();
+        Some(removed)
+    }
+
     fn refresh(&mut self) {
         self.connections = self
             .hosts
             .iter()
+            .filter(|host| host.vnc_saved)
             .map(|host| SavedConnection {
                 nickname: host.nickname.clone(),
                 host: host.host.clone(),
@@ -515,7 +587,9 @@ remote_dir = "/"
         assert_eq!(hosts[2].vnc_port, DEFAULT_VNC_PORT);
         assert_eq!(hosts[2].sftp_port, Some(2222));
         assert_eq!(hosts[2].accounts[0].username, "carol");
-        assert_eq!(list.saved_connections().len(), 3);
+        // Created from SFTP: listed, but its VNC port is not exported.
+        assert!(!hosts[2].vnc_saved);
+        assert_eq!(list.saved_connections().len(), 2);
     }
 
     #[test]
@@ -695,48 +769,53 @@ remote_dir = "/"
             remote_dir: dir.into(),
             local_dir: "/tmp".into(),
         };
+        let name = |list: &HostList, id| list.get_id(id).unwrap().nickname.clone();
+        let dev = list.get("Dev").unwrap().id;
         // Reaches the host through the rule-derived port: no explicit port.
         let saved_to = list.save_sftp(None, "RELAY.example.com", 41234, account("u", "/a"), &rules);
-        assert_eq!(saved_to, "Dev");
+        assert_eq!(saved_to, dev);
         assert_eq!(list.get("Dev").unwrap().sftp_port, None);
         // Same user again replaces the account.
         list.save_sftp(
-            Some("Dev"),
+            Some(dev),
             "relay.example.com",
             41234,
             account("u", "/b"),
             &rules,
         );
-        let dev = list.get("Dev").unwrap();
-        assert_eq!(dev.accounts.len(), 1);
-        assert_eq!(dev.accounts[0].remote_dir, "/b");
+        let host = list.get("Dev").unwrap();
+        assert_eq!(host.accounts.len(), 1);
+        assert_eq!(host.accounts[0].remote_dir, "/b");
         // Another port is another endpoint: the selected host's accounts
         // keep their port, and the account goes to a host of its own.
         let saved_to = list.save_sftp(
-            Some("Dev"),
+            Some(dev),
             "relay.example.com",
             2222,
             account("v", "/"),
             &rules,
         );
-        assert_eq!(saved_to, "relay.example.com:2222");
+        assert_eq!(name(&list, saved_to), "relay.example.com:2222");
         assert_eq!(list.get("Dev").unwrap().sftp_port, None);
         assert_eq!(list.get("Dev").unwrap().accounts.len(), 1);
-        assert_eq!(list.get(&saved_to).unwrap().sftp_port, Some(2222));
+        assert_eq!(list.get_id(saved_to).unwrap().sftp_port, Some(2222));
         // Saving there again finds that host by its endpoint.
         let again = list.save_sftp(None, "relay.example.com", 2222, account("x", "/"), &rules);
         assert_eq!(again, saved_to);
-        assert_eq!(list.get(&saved_to).unwrap().accounts.len(), 2);
+        assert_eq!(list.get_id(saved_to).unwrap().accounts.len(), 2);
         // A selected host not used for SFTP yet takes the port.
         list.save_vnc("Spare", "relay.example.com", 5900);
-        let spare = list.save_sftp(
-            Some("Spare"),
-            "relay.example.com",
-            2200,
-            account("y", "/"),
-            &rules,
+        let spare = list.get("Spare").unwrap().id;
+        assert_eq!(
+            list.save_sftp(
+                Some(spare),
+                "relay.example.com",
+                2200,
+                account("y", "/"),
+                &rules
+            ),
+            spare
         );
-        assert_eq!(spare, "Spare");
         assert_eq!(list.get("Spare").unwrap().sftp_port, Some(2200));
         // An unknown endpoint becomes a new host.
         let saved_to = list.save_sftp(
@@ -746,10 +825,113 @@ remote_dir = "/"
             account("w", "/"),
             &Rules::default(),
         );
-        assert_eq!(saved_to, "files.example.com");
+        assert_eq!(name(&list, saved_to), "files.example.com");
         assert_eq!(list.get("files.example.com").unwrap().sftp_port, None);
-        assert!(list.remove_account("Dev", "u"));
-        assert!(!list.remove_account("Dev", "u"));
+        assert!(list.remove_account(dev, "u"));
+        assert!(!list.remove_account(dev, "u"));
+    }
+
+    #[test]
+    fn only_saved_vnc_connections_are_exported() {
+        let rules = relay_rules();
+        let mut list = HostList::default();
+        list.migrate(
+            &[saved("Office", "box.example.com", 5900)],
+            &[
+                sftp("box.example.com", "alice", 22, "/"),
+                sftp("files.example.com", "carol", 2222, "/"),
+            ],
+            &rules,
+        );
+        let exported = |list: &HostList| -> Vec<String> {
+            list.saved_connections()
+                .iter()
+                .map(|c| c.nickname.clone())
+                .collect()
+        };
+        // The SFTP-only host is listed, but not exported with a guessed port.
+        assert_eq!(list.hosts().len(), 2);
+        assert!(!list.get("files.example.com:2222").unwrap().vnc_saved);
+        assert_eq!(exported(&list), ["Office"]);
+        // Nor is a host created by an SFTP save.
+        let account = SftpAccount {
+            username: "dave".into(),
+            ..Default::default()
+        };
+        list.save_sftp(None, "relay.example.com", 41234, account, &rules);
+        assert_eq!(list.hosts().len(), 3);
+        assert_eq!(exported(&list), ["Office"]);
+        // Saving a VNC connection under its nickname makes it a VNC host.
+        list.save_vnc("relay.example.com:41234", "relay.example.com", 51234);
+        assert_eq!(list.hosts().len(), 3);
+        assert_eq!(exported(&list), ["Office", "relay.example.com:41234"]);
+        // Migration stays idempotent with the flag.
+        let mut again = HostList::default();
+        let legacy = [saved("Office", "box.example.com", 5900)];
+        let profiles = [sftp("files.example.com", "carol", 2222, "/")];
+        again.migrate(&legacy, &profiles, &rules);
+        let snapshot = again.hosts().to_vec();
+        again.migrate(&legacy, &profiles, &rules);
+        assert_eq!(again.hosts(), snapshot);
+    }
+
+    #[test]
+    fn records_stored_without_id_or_vnc_flag_load() {
+        let mut storage = Memory::default();
+        storage.set_string(
+            HOSTS_KEY,
+            r#"[(nickname: "A", host: "a.example.com", vnc_port: 5900), (nickname: "B", host: "b.example.com", vnc_port: 5901, sftp_port: Some(2222), accounts: [(username: "u")])]"#
+                .into(),
+        );
+        let list = HostList::load(Some(&storage), &Rules::default());
+        let hosts = list.hosts();
+        assert_eq!(hosts.len(), 2);
+        assert!(hosts.iter().all(|h| h.vnc_saved && h.id != 0));
+        assert_ne!(hosts[0].id, hosts[1].id);
+        assert_eq!(list.saved_connections().len(), 2);
+        // Ids survive a store and load.
+        list.store(&mut storage);
+        let reloaded = HostList::load(Some(&storage), &Rules::default());
+        assert_eq!(reloaded.hosts(), list.hosts());
+    }
+
+    #[test]
+    fn ids_are_stable_and_unique() {
+        let mut list = HostList::from_hosts(vec![
+            HostProfile::new("A", "a.example.com", 5900),
+            HostProfile::new("B", "b.example.com", 5900),
+        ]);
+        let b = list.get("B").unwrap().id;
+        list.remove("B");
+        list.save_vnc("C", "c.example.com", 5900);
+        assert_ne!(list.get("C").unwrap().id, b, "an id is not reused in a run");
+        // A host name change splits the record: the part with the SFTP
+        // accounts keeps the id that associations hold.
+        let mut office = HostProfile::new("Office", "box.example.com", 5900);
+        office.accounts.push(SftpAccount {
+            username: "alice".into(),
+            ..Default::default()
+        });
+        let mut list = HostList::from_hosts(vec![office]);
+        let id = list.get("Office").unwrap().id;
+        list.save_vnc("Office", "new.example.com", 5900);
+        assert_eq!(list.get_id(id).unwrap().nickname, "Office (2)");
+        assert_ne!(list.get("Office").unwrap().id, id);
+    }
+
+    #[test]
+    fn remove_exact_deletes_only_the_record_shown() {
+        let mut list = HostList::from_hosts(vec![HostProfile::new("A", "a.example.com", 5900)]);
+        let shown = list.get("A").unwrap().id;
+        // "A" was deleted and saved again: a replacement, not the record shown.
+        list.remove("A");
+        list.save_vnc("A", "other.example.com", 5900);
+        assert!(list.remove_exact(shown, "A").is_none());
+        assert_eq!(list.hosts().len(), 1);
+        let current = list.get("A").unwrap().id;
+        assert!(list.remove_exact(current, "B").is_none());
+        assert!(list.remove_exact(current, "A").is_some());
+        assert!(list.is_empty());
     }
 
     #[test]
