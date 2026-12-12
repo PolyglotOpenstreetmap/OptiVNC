@@ -116,6 +116,7 @@ fn opts(port: u16, pws: &[&str]) -> SshConnectOptions {
         "user",
         pws.iter().map(|s| s.to_string()).collect(),
         "SSH-2.0-OptiVncTest_0",
+        Arc::new(AcceptAllHostKeys),
     )
 }
 

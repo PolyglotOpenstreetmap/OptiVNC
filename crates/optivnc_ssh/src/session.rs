@@ -6,15 +6,15 @@ pub use russh::keys::PublicKey;
 
 /// Decides whether a server's host key is trusted.
 ///
-/// The default ([`AcceptAllHostKeys`]) preserves the legacy behaviour.
-/// Applications that verify host keys supply their policy in
-/// [`SshConnectOptions`].
+/// There is no default: every caller of [`SshConnectOptions::new`] states
+/// its policy.
 pub trait HostKeyPolicy: Send + Sync + 'static {
     /// `host`/`port` are the address that was dialled.
     fn check(&self, host: &str, port: u16, key: &PublicKey) -> bool;
 }
 
-/// Accept any host key (current default; no verification).
+/// Accept any host key: no verification, so an impersonating server receives
+/// the password. Only for links where that risk is accepted.
 pub struct AcceptAllHostKeys;
 
 impl HostKeyPolicy for AcceptAllHostKeys {
@@ -60,6 +60,7 @@ impl SshConnectOptions {
         username: impl Into<String>,
         passwords: Vec<String>,
         client_id: impl Into<String>,
+        host_key_policy: Arc<dyn HostKeyPolicy>,
     ) -> Self {
         Self {
             host: host.into(),
@@ -67,7 +68,7 @@ impl SshConnectOptions {
             username: username.into(),
             passwords,
             client_id: client_id.into(),
-            host_key_policy: Arc::new(AcceptAllHostKeys),
+            host_key_policy,
         }
     }
 

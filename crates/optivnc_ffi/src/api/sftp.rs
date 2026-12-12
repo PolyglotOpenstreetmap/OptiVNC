@@ -3,7 +3,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use flutter_rust_bridge::frb;
-use tokio::sync::Mutex as AsyncMutex;
+use tokio::sync::{Mutex as AsyncMutex, watch};
 use optivnc_ssh::{HashAlg, HostKeyPolicy, PublicKey, SftpConnection, SshConnectOptions};
 
 const CLIENT_ID: &str = concat!("SSH-2.0-OptiVNC_", env!("CARGO_PKG_VERSION"));
@@ -66,6 +66,8 @@ impl HostKeyPolicy for PinCheck {
 #[frb(opaque)]
 pub struct SftpSession {
     connection: AsyncMutex<Option<SftpConnection>>,
+    /// Set by `disconnect` to abandon the operation in progress.
+    closing: watch::Sender<bool>,
 }
 
 impl SftpSession {
@@ -88,9 +90,14 @@ impl SftpSession {
             expected: pinned_fingerprint,
             rejected: Mutex::new(None),
         });
-        let options =
-            SshConnectOptions::new(host.trim(), port, username, vec![password], CLIENT_ID)
-                .with_host_key_policy(policy.clone());
+        let options = SshConnectOptions::new(
+            host.trim(),
+            port,
+            username,
+            vec![password],
+            CLIENT_ID,
+            policy.clone(),
+        );
         let result =
             tokio::time::timeout(Duration::from_secs(30), SftpConnection::connect(options)).await;
         if let Some(presented) = policy.rejected.lock().ok().and_then(|mut key| key.take()) {
@@ -107,6 +114,7 @@ impl SftpSession {
         })??;
         Ok(Self {
             connection: AsyncMutex::new(Some(connection)),
+            closing: watch::Sender::new(false),
         })
     }
 
@@ -118,12 +126,29 @@ impl SftpSession {
             .map_err(|_| SftpFfiError::SessionClosed)
     }
 
+    /// Run `operation` unless the session is closed while it is in progress.
+    async fn until_closed<T>(
+        &self,
+        operation: impl Future<Output = Result<T, SftpFfiError>>,
+    ) -> Result<T, SftpFfiError> {
+        let mut closing = self.closing.subscribe();
+        tokio::select! {
+            biased;
+            _ = closing.wait_for(|closing| *closing) => Err(SftpFfiError::SessionClosed),
+            result = operation => result,
+        }
+    }
+
     pub async fn list_dir(&self, remote_path: String) -> Result<Vec<SftpFileEntry>, SftpFfiError> {
         let entries = self
-            .connected()
-            .await?
-            .files()
-            .list_dir(&remote_path)
+            .until_closed(async {
+                Ok(self
+                    .connected()
+                    .await?
+                    .files()
+                    .list_dir(&remote_path)
+                    .await?)
+            })
             .await?;
         Ok(entries
             .into_iter()
@@ -142,12 +167,15 @@ impl SftpSession {
         local_path: String,
         remote_path: String,
     ) -> Result<u64, SftpFfiError> {
-        Ok(self
-            .connected()
-            .await?
-            .files()
-            .upload_file_streamed(Path::new(&local_path), &remote_path)
-            .await?)
+        self.until_closed(async {
+            Ok(self
+                .connected()
+                .await?
+                .files()
+                .upload_file_streamed(Path::new(&local_path), &remote_path)
+                .await?)
+        })
+        .await
     }
 
     /// Download to a new local file; an existing destination is left intact.
@@ -156,52 +184,66 @@ impl SftpSession {
         remote_path: String,
         local_path: String,
     ) -> Result<u64, SftpFfiError> {
-        Ok(self
-            .connected()
-            .await?
-            .files()
-            .download_new_file(&remote_path, Path::new(&local_path))
-            .await?)
+        self.until_closed(async {
+            Ok(self
+                .connected()
+                .await?
+                .files()
+                .download_new_file(&remote_path, Path::new(&local_path))
+                .await?)
+        })
+        .await
     }
 
     pub async fn create_dir(&self, remote_path: String) -> Result<(), SftpFfiError> {
-        Ok(self
-            .connected()
-            .await?
-            .files()
-            .create_dir(&remote_path)
-            .await?)
+        self.until_closed(async {
+            Ok(self
+                .connected()
+                .await?
+                .files()
+                .create_dir(&remote_path)
+                .await?)
+        })
+        .await
     }
 
     pub async fn remove_file(&self, remote_path: String) -> Result<(), SftpFfiError> {
-        Ok(self
-            .connected()
-            .await?
-            .files()
-            .remove_file(&remote_path)
-            .await?)
+        self.until_closed(async {
+            Ok(self
+                .connected()
+                .await?
+                .files()
+                .remove_file(&remote_path)
+                .await?)
+        })
+        .await
     }
 
     /// Remove an empty remote directory.
     pub async fn remove_dir(&self, remote_path: String) -> Result<(), SftpFfiError> {
-        Ok(self
-            .connected()
-            .await?
-            .files()
-            .remove_dir(&remote_path)
-            .await?)
+        self.until_closed(async {
+            Ok(self
+                .connected()
+                .await?
+                .files()
+                .remove_dir(&remote_path)
+                .await?)
+        })
+        .await
     }
 
-    /// Close the connection. Calls made after closing report `SessionClosed`.
+    /// Close the connection, abandoning any operation in progress. That
+    /// operation and every later call, including another `disconnect`, report
+    /// `SessionClosed`.
     pub async fn disconnect(&self) -> Result<(), SftpFfiError> {
+        self.closing.send_replace(true);
         let connection = self.connection.lock().await.take();
-        if let Some(connection) = connection {
-            tokio::time::timeout(Duration::from_secs(3), connection.disconnect())
-                .await
-                .map_err(|_| SftpFfiError::OperationFailed {
-                    message: "Timed out closing the SFTP session".into(),
-                })??;
-        }
+        let connection = connection.ok_or(SftpFfiError::SessionClosed)?;
+        tokio::time::timeout(Duration::from_secs(3), connection.disconnect())
+            .await
+            .map_err(|_| SftpFfiError::OperationFailed {
+                message: "Timed out closing the SFTP session".into(),
+            })??;
         Ok(())
     }
 }

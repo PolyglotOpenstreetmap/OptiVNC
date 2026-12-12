@@ -43,6 +43,8 @@ struct PendingOverwrite {
     nickname: String,
     host: String,
     port: u16,
+    /// The entry's `(host, port)` when the prompt was raised.
+    replaces: Option<(String, u16)>,
 }
 
 // ── Main app struct ───────────────────────────────────────────────────────────
@@ -64,9 +66,9 @@ pub struct VncSession {
     /// confirmed; only this (never the merely requested `connect_target`)
     /// says what the live connection talks to.
     confirmed_target: Option<(String, u16)>,
-    /// Id of the most recent Connect sent (0 = none / disconnected). Carried
-    /// through the bridge so only the matching attempt's `Connected` event
-    /// confirms an endpoint.
+    /// Id of the most recent Connect sent (0 = none yet). Never reused, also
+    /// advanced on disconnect, and carried through the bridge so only the
+    /// matching attempt's `Connected` event confirms an endpoint.
     attempt_seq: u64,
     /// Set right before sending Connect: true if the password we're about to
     /// try is *not* what the keyring already has on file for this host:port
@@ -506,6 +508,9 @@ impl OptiVncApp {
                         }
                     };
                 }
+                // While connecting, this can only be about the connection the
+                // new attempt replaced: a failed attempt reports `Error`.
+                BridgeEvent::Disconnected if self.s.conn == ConnState::Connecting => {}
                 BridgeEvent::Disconnected => {
                     self.s.confirmed_target = None;
                     self.s.conn = ConnState::Disconnected;
@@ -584,7 +589,7 @@ impl OptiVncApp {
         self.s.connect_target = None;
         self.s.confirmed_target = None;
         self.s.pending_save_connection = None;
-        self.s.attempt_seq = 0;
+        self.s.attempt_seq += 1; // a late `Connected` must not match
         self.s.texture = None;
         #[cfg(feature = "macros")]
         self.s.mac.halt();
@@ -1073,10 +1078,16 @@ impl OptiVncApp {
             }
         }
         if self.connections.iter().any(|c| c.nickname == nickname) {
+            let replaces = self
+                .connections
+                .iter()
+                .find(|c| c.nickname == nickname)
+                .map(|c| (c.host.clone(), c.port));
             self.s.pending_overwrite = Some(PendingOverwrite {
                 nickname,
                 host,
                 port,
+                replaces,
             });
         } else {
             self.s.selected_connection = Some(nickname.clone());
@@ -1124,6 +1135,14 @@ impl OptiVncApp {
                     .iter()
                     .position(|c| c.nickname == pending.nickname)
                 {
+                    let current = &self.connections[idx];
+                    if pending.replaces != Some((current.host.clone(), current.port)) {
+                        self.s.status = format!(
+                            "\"{}\" changed in the meantime and was not overwritten",
+                            pending.nickname
+                        );
+                        return;
+                    }
                     self.connections[idx].host = pending.host;
                     self.connections[idx].port = pending.port;
                     self.s.selected_connection = Some(pending.nickname);
@@ -1995,6 +2014,19 @@ mod session_tests {
         assert_eq!(s.confirmed_target, None);
         assert!(!s.confirm_attempt(0));
         assert!(s.confirm_attempt(c));
+    }
+
+    #[test]
+    fn disconnect_never_lets_an_attempt_id_be_reused() {
+        let (mut app, _rx) = connected_app("relay.example", 5901);
+        let id = app.sessions.focused().unwrap();
+        app.with_session(id, |a| {
+            let first = a.s.begin_attempt(5901);
+            a.do_disconnect();
+            assert!(!a.s.confirm_attempt(first));
+            assert_ne!(a.s.begin_attempt(5901), first);
+            assert!(!a.s.confirm_attempt(first));
+        });
     }
 
     #[test]

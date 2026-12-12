@@ -9,7 +9,8 @@ use crate::ssh::{HashAlg, HostKeyPolicy, PublicKey, SftpConnection, SftpEntry, S
 pub(super) enum Job {
     List(String),
     Upload {
-        files: Vec<(PathBuf, String)>,
+        /// Local file, remote path, and whether the user approved replacing it.
+        files: Vec<(PathBuf, String, bool)>,
     },
     Download {
         targets: Vec<(String, bool)>,
@@ -35,6 +36,7 @@ pub(super) enum Event {
     Connected,
     ConnectionFailed(String),
     UnverifiedKey(String),
+    KeyChanged { expected: String, presented: String },
     Progress { done: usize, total: usize },
     Complete(Result<Output, String>),
 }
@@ -75,7 +77,11 @@ pub(super) struct Worker {
 impl Worker {
     pub(super) fn start(
         ctx: egui::Context,
-        mut options: SshConnectOptions,
+        host: String,
+        port: u16,
+        username: String,
+        password: String,
+        client_id: &str,
         expected_key: Option<String>,
     ) -> Result<Self, String> {
         let (commands, mut jobs) = async_mpsc::unbounded_channel();
@@ -85,7 +91,14 @@ impl Worker {
             expected: expected_key,
             presented: Mutex::new(None),
         });
-        options = options.with_host_key_policy(host_key.clone());
+        let options = SshConnectOptions::new(
+            host,
+            port,
+            username,
+            vec![password],
+            client_id,
+            host_key.clone(),
+        );
         std::thread::Builder::new()
             .name("optivnc-sftp".into())
             .spawn(move || {
@@ -115,9 +128,10 @@ impl Worker {
                                         .and_then(|mut key| key.take());
                                     let event = match (presented, &host_key.expected) {
                                         (Some(presented), None) => Event::UnverifiedKey(presented),
-                                        (Some(presented), Some(expected)) => Event::ConnectionFailed(
-                                            format!("Host key changed. Expected {expected}, received {presented}.")
-                                        ),
+                                        (Some(presented), Some(expected)) => Event::KeyChanged {
+                                            expected: expected.clone(),
+                                            presented,
+                                        },
                                         _ => Event::ConnectionFailed(match result {
                                             Ok(Err(err)) => err,
                                             Err(_) => "Timed out connecting to the server.".into(),
@@ -168,8 +182,12 @@ async fn run(
         Job::Upload { files } => {
             let total = files.len();
             progress(0, total);
-            for (index, (local, remote)) in files.into_iter().enumerate() {
-                client.files().upload_file(&local, &remote).await?;
+            for (index, (local, remote, replace)) in files.into_iter().enumerate() {
+                if replace {
+                    client.files().upload_file(&local, &remote).await?;
+                } else {
+                    client.files().upload_new_file(&local, &remote).await?;
+                }
                 progress(index + 1, total);
             }
             Output::Change(format!("Uploaded {total} file(s)."))

@@ -34,7 +34,11 @@ flutter build apk --debug --target-platform android-arm64,android-x64
 
 For an ARM64 phone only, use `-t arm64-v8a` and
 `--target-platform android-arm64`. The app opens the packaged
-`liboptivnc_ffi.so`. Use your own app ID and release signing for distribution.
+`liboptivnc_ffi.so`. Use your own app ID for distribution.
+
+Release builds are unsigned unless `mobile/android/key.properties` (ignored by
+git) sets `storeFile` (relative to `mobile/android`), `storePassword`,
+`keyAlias` and `keyPassword` for your own keystore.
 
 ## iOS
 
