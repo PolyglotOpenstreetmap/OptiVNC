@@ -177,6 +177,20 @@ impl Workspace {
         }
     }
 
+    /// [`Self::open`] for a target another copy of the program handed over:
+    /// a tab that had to be added for it (the focused one was in use) gets a
+    /// window of its own. Returns whether it did.
+    pub(super) fn open_launched(&mut self, ctx: &Context, target: Target) -> bool {
+        let before = self.sessions.ids();
+        self.open(ctx, target);
+        let added = self
+            .sessions
+            .ids()
+            .into_iter()
+            .find(|id| !before.contains(id));
+        added.is_some_and(|id| self.sessions.detach(id))
+    }
+
     pub(super) fn show_detached(&mut self, ctx: &Context, hosts: &mut HostList, rules: &Rules) {
         let mut env = Env {
             prefs: &mut self.preferences,

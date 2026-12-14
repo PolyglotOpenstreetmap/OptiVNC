@@ -1702,6 +1702,25 @@ impl OptiVncApp {
         self.show_endpoint_with(host, port, credential);
     }
 
+    /// [`Self::show_endpoint`] for a target another copy of the program
+    /// handed over, with the password of a `.vnc` file if it had one. A
+    /// session that had to be added for it (the focused one was in use)
+    /// gets a window of its own. Returns whether it did.
+    pub(crate) fn show_launched(&mut self, host: &str, port: u16, password: Option<String>) -> bool {
+        let before = self.sessions.ids();
+        let credential = match password {
+            Some(password) => (password, true),
+            None => Self::keyring_lookup(host, &port.to_string()),
+        };
+        self.show_endpoint_with(host, port, credential);
+        let added = self
+            .sessions
+            .ids()
+            .into_iter()
+            .find(|id| !before.contains(id));
+        added.is_some_and(|id| self.sessions.detach(id))
+    }
+
     /// [`Self::show_endpoint`] with the keyring's answer for `host:port`
     /// (see [`Self::keyring_lookup`]).
     fn show_endpoint_with(&mut self, host: &str, port: u16, (saved, ready): (String, bool)) {

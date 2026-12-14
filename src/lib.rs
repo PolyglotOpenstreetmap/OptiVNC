@@ -11,6 +11,7 @@ pub mod macro_engine;
 pub mod ocr;
 pub mod rules;
 pub mod session_manager;
+pub mod single_instance;
 pub mod vnc_file;
 
 // The headless core lives in `optivnc_core`; re-exported so existing

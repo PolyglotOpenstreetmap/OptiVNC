@@ -8,6 +8,7 @@ use crate::hosts::{
 };
 use crate::launch::SftpLaunch;
 use crate::rules::{Port, RULES_FILE, Rules};
+use crate::single_instance::Inbox;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Workspace {
@@ -30,6 +31,9 @@ pub(super) struct DesktopApp {
     /// The `sftp://` link the program was started on, opened on the first
     /// frame (opening needs the egui context).
     pending_sftp: Option<sftp_ui::Target>,
+    /// Targets later copies of the program hand over (see
+    /// `crate::single_instance`); `None` when this is not the primary.
+    inbox: Option<Inbox>,
     /// Outcome of the last "Register links" click, and whether it failed.
     #[cfg(target_os = "windows")]
     register_status: Option<(String, bool)>,
@@ -157,7 +161,16 @@ fn vnc_endpoint(hosts: &HostList, rules: &Rules, sftp: &sftp_ui::Endpoint) -> (S
 }
 
 impl DesktopApp {
-    pub(super) fn new(cc: &eframe::CreationContext<'_>, launch: Option<Launch>) -> Self {
+    pub(super) fn new(
+        cc: &eframe::CreationContext<'_>,
+        launch: Option<Launch>,
+        inbox: Option<Inbox>,
+    ) -> Self {
+        if let Some(inbox) = &inbox {
+            // A target arrives on another thread: wake the window for it.
+            let ctx = cc.egui_ctx.clone();
+            inbox.set_waker(move || ctx.request_repaint());
+        }
         let rules_path = rules_path();
         let (rules, rules_status) = load_rules(rules_path.as_deref());
         let (initial, sftp_launch) = match launch {
@@ -185,6 +198,7 @@ impl DesktopApp {
             rules_status,
             rules_replace: None,
             pending_sftp,
+            inbox,
             #[cfg(target_os = "windows")]
             register_status: None,
         }
@@ -228,6 +242,45 @@ impl DesktopApp {
         let target = sftp_target(self.vnc.hosts(), &self.rules, host, port);
         self.sftp.open(ctx, target);
         self.workspace = Workspace::Sftp;
+    }
+
+    /// Open what a later copy of the program was started on. A target that
+    /// is already open is brought forward. Otherwise it reuses an idle form
+    /// in the main window, or gets a window of its own when that is busy,
+    /// so a session being worked in is never replaced.
+    fn handed_over(&mut self, ctx: &egui::Context, target: &str) {
+        let in_main_window = if target.is_empty() {
+            true
+        } else {
+            match super::launch_for(target) {
+                Ok(Launch::Vnc(initial)) => {
+                    let own_window =
+                        self.vnc
+                            .show_launched(&initial.host, initial.port, initial.password);
+                    if !own_window {
+                        self.workspace = Workspace::Vnc;
+                    }
+                    !own_window
+                }
+                Ok(Launch::Sftp(launch)) => {
+                    let target = launch_target(self.vnc.hosts(), &self.rules, &launch);
+                    let own_window = self.sftp.open_launched(ctx, target);
+                    if !own_window {
+                        self.workspace = Workspace::Sftp;
+                    }
+                    !own_window
+                }
+                Err(error) => {
+                    self.rules_status = Some((error, true));
+                    true
+                }
+            }
+        };
+        if in_main_window {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+        }
+        ctx.request_repaint();
     }
 
     fn open_vnc(&mut self, endpoint: &sftp_ui::Endpoint) {
@@ -382,6 +435,9 @@ impl eframe::App for DesktopApp {
         let ctx = ui.ctx().clone();
         if let Some(target) = self.pending_sftp.take() {
             self.sftp.open(&ctx, target);
+        }
+        while let Some(target) = self.inbox.as_ref().and_then(Inbox::try_next) {
+            self.handed_over(&ctx, &target);
         }
         if self.workspace != before {
             self.switched(&ctx, self.workspace);
