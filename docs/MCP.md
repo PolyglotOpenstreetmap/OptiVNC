@@ -62,8 +62,8 @@ The first three only read. The input and macro tools change what the host
 is doing, and are marked for the assistant's host program as not read-only
 and possibly destructive, so it can ask you before each use. With
 `view_screens` they also return the screen as it is about 0.6 seconds after
-the action; without it the assistant acts blind and only gets a
-confirmation. Text given to `type_text` is not repeated in the answer.
+the action (or only what changed, see below); without it the assistant acts
+blind and only gets a confirmation. Text given to `type_text` is not repeated in the answer.
 
 No tool deletes, renames or overwrites a file, on the host or on your
 computer, and none changes a setting.
@@ -94,6 +94,30 @@ folder, and what `read_text_file` returns goes to the assistant itself.
 With `write_files` it can put new files on a host, but only ones you (or
 it, if its host program lets it write there) placed in the exchange folder.
 Remote paths are always full paths starting with `/`.
+
+## Smaller pictures
+
+An assistant pays for a picture by its number of pixels, so every tool that
+returns the screen (`screenshot` and, with `view_screens`, the input and
+macro tools) takes three optional settings:
+
+- `changes_only` (true or false): return only the areas that changed since
+  the last picture the server sent of that host, each with its position
+  and size, or a note that nothing changed. Up to four areas are returned;
+  more are joined. The whole screen comes back when there is nothing to
+  compare with yet, the resolution changed, or most of the screen changed.
+  A changed dialog costs a fraction of a full screen, and "nothing changed"
+  costs almost nothing while telling the assistant its action had no
+  visible effect.
+- `format`: `png` (default, exact) or `jpeg`, which is several times
+  smaller to transfer for photographic screens and slightly blurred.
+- `scale`: a number from 0.25 to 1 to shrink the picture. Half size is a
+  quarter of the pixels, at the cost of small text. Positions for `click`
+  always stay in real screen pixels.
+
+The server remembers the last picture per host address only while it runs,
+in memory. A full screenshot (without `changes_only`) is always available
+and resets the comparison.
 
 ## Macros
 
