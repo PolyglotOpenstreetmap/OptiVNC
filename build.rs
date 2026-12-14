@@ -1,6 +1,17 @@
 use std::{env, fs, path::Path};
 
 fn main() {
+    // The program icon, on Windows. Only this package's own program gets
+    // it, not a program that uses OptiVNC as a library.
+    println!("cargo:rerun-if-changed=assets/optivnc.rc");
+    println!("cargo:rerun-if-changed=assets/icons/Windows/OptiVNC.ico");
+    #[cfg(windows)]
+    if env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
+        embed_resource::compile("assets/optivnc.rc", embed_resource::NONE)
+            .manifest_optional()
+            .expect("cannot embed the program icon");
+    }
+
     // The OCR models are only used by the `macros` feature.
     if env::var_os("CARGO_FEATURE_MACROS").is_none() {
         return;
