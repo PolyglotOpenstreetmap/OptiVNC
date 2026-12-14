@@ -30,6 +30,8 @@ macros = true
 [mcp]
 enabled = true
 view_screens = true
+send_input = true
+run_macros = true
 ```
 
 ## Modules
@@ -49,5 +51,7 @@ With macros off, `optivnc play …` stops with a message naming the file.
 The MCP server, `optivnc mcp`, through which an AI assistant can use
 OptiVNC: see [MCP.md](MCP.md). It is part of every build and needs no
 feature. `enabled` lets the server run and the assistant read the list of
-saved hosts; `view_screens` also lets it look at a saved host's screen. The
-GUI is not affected by these keys.
+saved hosts; `view_screens` also lets it look at a saved host's screen,
+`send_input` lets it click and type there, and `run_macros` lets it run the
+macros in the `macros` folder (which needs `macros = true` too). The GUI is
+not affected by these keys.

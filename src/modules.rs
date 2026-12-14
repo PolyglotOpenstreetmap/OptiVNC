@@ -36,6 +36,13 @@ pub struct McpSettings {
     /// and look at the screen. It cannot send input.
     #[serde(default)]
     pub view_screens: bool,
+    /// Let the assistant click, type and press keys on a saved host.
+    #[serde(default)]
+    pub send_input: bool,
+    /// Let the assistant run the macros in the `macros` folder on a saved
+    /// host. Also needs the macro module (`macros = true`, built in).
+    #[serde(default)]
+    pub run_macros: bool,
 }
 
 impl Modules {
@@ -100,7 +107,10 @@ mod tests {
         assert!(listing.enabled && !listing.view_screens);
         let viewing = Modules::parse("[mcp]\nenabled = true\nview_screens = true").unwrap();
         assert!(viewing.mcp.view_screens && !viewing.macros);
-        assert!(Modules::parse("[mcp]\nenabled = true\nsend_input = true").is_err());
+        let acting = Modules::parse("[mcp]\nenabled = true\nsend_input = true").unwrap().mcp;
+        assert!(acting.send_input && !acting.view_screens && !acting.run_macros);
+        assert!(Modules::parse("[mcp]\nrun_macros = true").unwrap().mcp.run_macros);
+        assert!(Modules::parse("[mcp]\nenabled = true\ndelete_files = true").is_err());
         assert!(Modules::parse("mcp = true").is_err());
     }
 

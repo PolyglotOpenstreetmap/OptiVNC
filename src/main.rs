@@ -161,7 +161,16 @@ fn main() -> anyhow::Result<()> {
                     file.display()
                 );
             }
-            let server = optivnc::mcp::Server::new(optivnc::mcp::Saved::new(folder)?, modules.mcp);
+            // Macros can only be run where the macro module itself is on.
+            let mut allowed = modules.mcp.clone();
+            if allowed.run_macros && !modules.macros_active() {
+                eprintln!(
+                    "run_macros is set, but the macro module is off or not built in: \
+                     macros are not offered."
+                );
+                allowed.run_macros = false;
+            }
+            let server = optivnc::mcp::Server::new(optivnc::mcp::Saved::new(folder)?, allowed);
             server.serve(std::io::stdin().lock(), std::io::stdout().lock())?;
             Ok(())
         }
