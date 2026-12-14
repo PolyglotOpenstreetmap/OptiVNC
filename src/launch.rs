@@ -25,8 +25,9 @@ pub struct VncLaunch {
 /// The part of `url` after `scheme://`, compared without regard to case.
 fn strip_scheme<'a>(url: &'a str, scheme: &str) -> Option<&'a str> {
     let prefix_len = scheme.len() + 3;
-    let prefix = url.get(..prefix_len)?;
-    let (name, slashes) = prefix.split_at(scheme.len());
+    // Checked slices: any of these places may fall inside a character.
+    let name = url.get(..scheme.len())?;
+    let slashes = url.get(scheme.len()..prefix_len)?;
     (name.eq_ignore_ascii_case(scheme) && slashes == "://").then(|| &url[prefix_len..])
 }
 
@@ -271,6 +272,15 @@ mod tests {
         let vnc = parse_vnc_url("vnc://[::1]").unwrap();
         assert_eq!((vnc.host.as_str(), vnc.port), ("::1", None));
         assert_eq!(vnc.url(), "vnc://[::1]");
+    }
+
+    #[test]
+    fn text_that_is_no_link_is_refused_without_panicking() {
+        // The scheme's length falls inside "é" in each of these.
+        for text in ["aaéxx", "aaaéxx", "é", "", "vnc:/é"] {
+            assert_eq!(parse_vnc_url(text), None, "{text}");
+            assert_eq!(parse_sftp_url(text), None, "{text}");
+        }
     }
 
     #[test]
