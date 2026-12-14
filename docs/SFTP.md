@@ -164,3 +164,23 @@ On Windows, **Register links** in the top bar (or `optivnc --register`)
 makes this copy of OptiVNC open `.vnc` files and `vnc://` and `sftp://`
 links for your account, so they can be clicked in a browser, a document or
 the Run box. Each start opens its own window.
+
+### One process for all windows
+
+OptiVNC runs once. When it is started again, with or without a target,
+the copy already running takes over and the new one ends at once:
+
+- a target that is already open is brought forward;
+- otherwise it is opened in the main window when the form or tab there is
+  idle, and in a window of its own when that one is in use, so a session
+  you are working in is never replaced;
+- without a target the main window is brought forward.
+
+All windows therefore share one host list and one set of settings. The
+first copy holds a lock file (`instance.lock`) in the settings folder and
+listens on a loopback port; later copies read the port and a random token
+from `instance.addr` there. Only the target is passed on, never a password.
+
+`optivnc --new-instance …` starts a separate copy anyway. Separate copies
+each keep their own view of the host list, and the one that saves last
+wins.
