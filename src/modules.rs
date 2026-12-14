@@ -43,6 +43,14 @@ pub struct McpSettings {
     /// host. Also needs the macro module (`macros = true`, built in).
     #[serde(default)]
     pub run_macros: bool,
+    /// Let the assistant list folders, read text files and download files
+    /// from a saved host over SFTP.
+    #[serde(default)]
+    pub read_files: bool,
+    /// Let the assistant upload files to a saved host over SFTP. Existing
+    /// files are never replaced.
+    #[serde(default)]
+    pub write_files: bool,
 }
 
 impl Modules {
@@ -110,6 +118,9 @@ mod tests {
         let acting = Modules::parse("[mcp]\nenabled = true\nsend_input = true").unwrap().mcp;
         assert!(acting.send_input && !acting.view_screens && !acting.run_macros);
         assert!(Modules::parse("[mcp]\nrun_macros = true").unwrap().mcp.run_macros);
+        let reading = Modules::parse("[mcp]\nread_files = true").unwrap().mcp;
+        assert!(reading.read_files && !reading.write_files);
+        assert!(Modules::parse("[mcp]\nwrite_files = true").unwrap().mcp.write_files);
         assert!(Modules::parse("[mcp]\nenabled = true\ndelete_files = true").is_err());
         assert!(Modules::parse("mcp = true").is_err());
     }

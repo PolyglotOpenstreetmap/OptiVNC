@@ -16,6 +16,8 @@ enabled = true        # the assistant may read the list of saved hosts
 view_screens = true   # ... and look at a saved host's screen
 send_input = true     # ... and click, type and press keys on it
 run_macros = true     # ... and run the macros you put in the macros folder
+read_files = true     # ... and list, read and download files over SFTP
+write_files = true    # ... and upload files over SFTP
 ```
 
 Each key is its own permission; leave out what you do not want to allow.
@@ -46,6 +48,10 @@ A change to `modules.toml` applies the next time the server is started.
 | `press_key` | `send_input` | One key, optionally with modifiers: `Enter`, `F5`, `Ctrl+c`, `Alt+F4`. |
 | `list_macros` | `run_macros` | Names of the macros in the macros folder. |
 | `run_macro` | `run_macros` | Runs one of those macros on a saved host. |
+| `list_files` | `read_files` | Lists a remote folder: names, sizes, folders, modification times. |
+| `read_text_file` | `read_files` | Returns the text of a remote file of up to 256 KiB. |
+| `download_file` | `read_files` | Copies a remote file into the exchange folder. |
+| `upload_file` | `write_files` | Copies a file from the exchange folder to the host. |
 
 Every tool that touches a host takes `host`, a nickname from `list_hosts`,
 and optionally `address` (`name:vnc_port`) to pick one of that host's other
@@ -59,7 +65,35 @@ and possibly destructive, so it can ask you before each use. With
 the action; without it the assistant acts blind and only gets a
 confirmation. Text given to `type_text` is not repeated in the answer.
 
-No tool transfers files or changes a setting.
+No tool deletes, renames or overwrites a file, on the host or on your
+computer, and none changes a setting.
+
+## Files
+
+The file tools log in over SFTP as one of the accounts saved for the host
+(`account`, by default the first), on the SFTP port of the address in use.
+Two things must already be in place, both of which happen when you connect
+to that account once in OptiVNC:
+
+- the server's key was accepted, so the password only goes to the server
+  you approved; if the key has changed since, the tools refuse until you
+  accept the new one in OptiVNC;
+- the account's password is stored.
+
+On your computer the tools touch one folder only, `exchange` inside the
+settings folder (next to `modules.toml`):
+
+- `download_file` saves into `exchange/<host nickname>/` under the file's
+  own name and never replaces a file that is already there.
+- `upload_file` sends only a file that is inside `exchange`. A path that
+  leads out of it is refused, and a remote file that already exists is not
+  replaced.
+
+So with `read_files` the assistant can copy files from your hosts to that
+folder, and what `read_text_file` returns goes to the assistant itself.
+With `write_files` it can put new files on a host, but only ones you (or
+it, if its host program lets it write there) placed in the exchange folder.
+Remote paths are always full paths starting with `/`.
 
 ## Macros
 
@@ -93,6 +127,7 @@ every call, so changes made in OptiVNC show up without a restart.
 
 Keep in mind what `view_screens` shares: a screenshot goes to the assistant
 and so to its provider. Leave it off for hosts whose screens show things
-that must stay private. And `send_input` lets the assistant do on a host
-whatever you could do at its screen. Both apply to every saved host; there
+that must stay private. `send_input` lets the assistant do on a host
+whatever you could do at its screen, and `read_files` lets it read whatever
+the saved accounts can read. All of them apply to every saved host; there
 is no per-host setting yet.
