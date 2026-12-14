@@ -251,9 +251,12 @@ impl DesktopApp {
         } else {
             match super::launch_for(target) {
                 Ok(Launch::Vnc(initial)) => {
-                    let own_window =
-                        self.vnc
-                            .show_launched(&initial.host, initial.port, initial.password);
+                    let own_window = self.vnc.show_launched(
+                        &initial.host,
+                        initial.port,
+                        initial.password,
+                        initial.vnc_file.as_deref(),
+                    );
                     if !own_window {
                         self.workspace = Workspace::Vnc;
                     }
@@ -375,6 +378,7 @@ impl DesktopApp {
         match Rules::import(source, destination).and_then(|_| Rules::load(destination)) {
             Ok(rules) => {
                 self.rules_status = Some((format!("Imported {} rule(s).", rules.len()), false));
+                self.vnc.set_rules(&rules);
                 self.rules = rules;
             }
             Err(error) => self.rules_status = Some((format!("Not imported: {error}"), true)),
