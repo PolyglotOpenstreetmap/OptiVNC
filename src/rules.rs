@@ -174,7 +174,7 @@ pub struct RuleAccount {
 /// the home folder is unknown.
 pub fn expand_home(dir: &str) -> String {
     let rest = match dir.strip_prefix('~') {
-        Some(rest) if rest.is_empty() || rest.starts_with(['/', '\\']) => rest,
+        Some(rest) if rest.is_empty() || starts_with_separator(rest) => rest,
         _ => return dir.to_string(),
     };
     let home = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
@@ -183,6 +183,12 @@ pub fn expand_home(dir: &str) -> String {
         Some(home) => format!("{}{rest}", home.to_string_lossy()),
         None => dir.to_string(),
     }
+}
+
+/// Whether `rest` starts with a path separator: `/` everywhere, `\` only on
+/// Windows (elsewhere a backslash is part of a file name).
+fn starts_with_separator(rest: &str) -> bool {
+    rest.starts_with('/') || (cfg!(windows) && rest.starts_with('\\'))
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -460,8 +466,9 @@ fn validate(raw: RawRule) -> Result<Rule, String> {
                 ));
             }
             let local_dir = account.local_dir.trim().to_string();
-            let in_home =
-                local_dir == "~" || local_dir.starts_with("~/") || local_dir.starts_with("~\\");
+            let in_home = local_dir
+                .strip_prefix('~')
+                .is_some_and(|rest| rest.is_empty() || starts_with_separator(rest));
             if !local_dir.is_empty() && !in_home && !Path::new(&local_dir).is_absolute() {
                 return Err(format!(
                     "account \"{username}\": local_dir \"{local_dir}\" must be a full path or start with ~/"
@@ -535,6 +542,21 @@ remote_dir = "/home/technician"
         assert_eq!(expand_home("/srv/~x"), "/srv/~x");
         assert_eq!(expand_home("~other/x"), "~other/x");
         assert_eq!(expand_home(""), "");
+    }
+
+    /// A backslash separates folders only on Windows; elsewhere `~\x` is a
+    /// file name, so it is neither expanded nor accepted as a home folder.
+    #[test]
+    fn a_backslash_after_the_tilde_counts_only_on_windows() {
+        let rule = "[[rule]]\nname = \"r\"\nhosts = [\"h\"]\n\
+                    [[rule.account]]\nusername = \"u\"\nlocal_dir = '~\\Devices'\n";
+        if cfg!(windows) {
+            assert!(Rules::parse(rule).is_ok());
+            assert_ne!(expand_home("~\\Devices"), "~\\Devices");
+        } else {
+            assert!(Rules::parse(rule).unwrap_err().contains("local_dir"));
+            assert_eq!(expand_home("~\\Devices"), "~\\Devices");
+        }
     }
 
     #[test]
