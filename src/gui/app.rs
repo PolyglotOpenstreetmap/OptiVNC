@@ -760,13 +760,31 @@ impl OptiVncApp {
                                     .selectable_value(
                                         &mut self.s.selected_connection,
                                         Some(nickname.clone()),
-                                        nickname,
+                                        nickname.as_str(),
                                     )
                                     .clicked();
-                                if picked {
-                                    let c = &self.hosts.hosts()[i];
-                                    self.s.host = c.host.clone();
-                                    self.s.port_str = c.vnc_port.to_string();
+                                let mut chosen =
+                                    picked.then(|| self.hosts.hosts()[i].main_address());
+                                // The machine's other addresses, under its name.
+                                for address in self.hosts.hosts()[i].other_addresses.clone() {
+                                    let shown = self.s.selected_connection.as_deref()
+                                        == Some(nickname.as_str())
+                                        && crate::hosts::same_host(&self.s.host, &address.host)
+                                        && self.s.port_str == address.vnc_port.to_string();
+                                    let label =
+                                        format!("      ↳ {}:{}", address.host, address.vnc_port);
+                                    if ui
+                                        .selectable_label(shown, label)
+                                        .on_hover_text(format!("Another address of \"{nickname}\""))
+                                        .clicked()
+                                    {
+                                        self.s.selected_connection = Some(nickname.clone());
+                                        chosen = Some(address);
+                                    }
+                                }
+                                if let Some(address) = chosen {
+                                    self.s.host = address.host;
+                                    self.s.port_str = address.vnc_port.to_string();
                                     let (pw, _ready) =
                                         Self::keyring_lookup(&self.s.host, &self.s.port_str);
                                     self.s.password = pw;
@@ -776,6 +794,7 @@ impl OptiVncApp {
                                 }
                             }
                         });
+                    self.address_controls(ui);
                     ui.horizontal(|ui| {
                         ui.add(
                             egui::TextEdit::singleline(&mut self.s.new_nickname)
@@ -1093,6 +1112,68 @@ impl OptiVncApp {
                 })
                 .ok();
             self.s.last_pointer_sent = Some((vx, vy));
+        }
+    }
+
+    /// Under the saved-connections list: record the address in the form as
+    /// another address of the selected host, or forget / promote one.
+    fn address_controls(&mut self, ui: &mut egui::Ui) {
+        let Some(selected) = self
+            .s
+            .selected_connection
+            .as_deref()
+            .and_then(|nickname| self.hosts.get(nickname))
+        else {
+            return;
+        };
+        let (id, nickname) = (selected.id, selected.nickname.clone());
+        let host = self.s.host.trim().to_string();
+        let Ok(port) = self.s.port_str.trim().parse::<u16>() else {
+            return;
+        };
+        if host.is_empty() {
+            return;
+        }
+        let is_main = crate::hosts::same_host(&selected.host, &host) && selected.vnc_port == port;
+        let is_other = !is_main && selected.vnc_address(&host, port).is_some();
+        if is_main {
+            return;
+        }
+        let mut outcome = None;
+        ui.horizontal(|ui| {
+            if is_other {
+                ui.label(RichText::new(format!("Another address of \"{nickname}\"")).small());
+                if ui
+                    .small_button("Make main")
+                    .on_hover_text("Use this address when the host is picked by name")
+                    .clicked()
+                {
+                    self.hosts.make_main_address(id, &host, port);
+                }
+                if ui
+                    .small_button("Forget")
+                    .on_hover_text("Remove this address from the host; the host itself stays")
+                    .clicked()
+                {
+                    self.hosts.remove_address(id, &host, port);
+                }
+            } else if ui
+                .button(format!("＋ Address of \"{nickname}\""))
+                .on_hover_text(format!(
+                    "Remember {host}:{port} as another address of the same machine as \
+                     \"{nickname}\": it shares that host's name and SFTP accounts"
+                ))
+                .clicked()
+            {
+                outcome = Some(self.hosts.add_address(id, &host, port, None));
+            }
+        });
+        match outcome {
+            Some(Ok(())) => {
+                self.s.status = format!("{host}:{port} is now an address of \"{nickname}\"");
+            }
+            Some(Err(error)) => self.s.status = error,
+            None => {}
         }
     }
 
