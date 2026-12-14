@@ -56,6 +56,64 @@ pub trait Backend {
     -> Result<Screen, String>;
     /// Names of the macros the user put in the macros folder.
     fn macros(&self) -> Result<Vec<String>, String>;
+    /// Log in to `at` over SFTP with its stored password and do `job`.
+    fn files(&self, at: &FileTarget, job: &FileJob) -> Result<FileOutcome, String>;
+}
+
+/// An SFTP login on a saved host.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FileTarget {
+    pub nickname: String,
+    pub host: String,
+    pub sftp_port: u16,
+    pub username: String,
+}
+
+/// Something done with a host's files. Remote paths are absolute.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FileJob {
+    List(String),
+    ReadText(String),
+    /// Save the remote file in the exchange folder.
+    Download(String),
+    /// Send `local`, a path inside the exchange folder, to `remote`.
+    Upload { local: String, remote: String },
+}
+
+/// One entry of a remote folder.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FileEntry {
+    pub name: String,
+    pub size: u64,
+    pub is_dir: bool,
+    /// Unix epoch seconds, when the server reports them.
+    pub modified: Option<u32>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FileOutcome {
+    Listing(Vec<FileEntry>),
+    Text(String),
+    /// Where the download was saved, and its size.
+    Saved { local: std::path::PathBuf, bytes: u64 },
+    Sent { bytes: u64 },
+}
+
+/// The largest text file `read_text_file` returns; larger ones are for
+/// `download_file`.
+pub const MAX_TEXT_BYTES: u64 = 256 * 1024;
+
+/// A remote path as the tools accept it: absolute, on one line.
+fn remote_path(arguments: &Value, name: &str) -> Result<String, String> {
+    let path = arguments
+        .get(name)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or_default();
+    if !path.starts_with('/') || path.chars().any(char::is_control) {
+        return Err(format!("\"{name}\" must be a full remote path starting with /."));
+    }
+    Ok(path.to_string())
 }
 
 /// Which mouse action a click is.
@@ -315,6 +373,67 @@ impl<B: Backend> Server<B> {
                 "annotations": acts,
             }));
         }
+        let account = json!({
+            "account": {
+                "type": "string",
+                "description": "Optional: user name of one of the host's SFTP accounts, \
+                    from list_hosts. Defaults to the first."
+            }
+        });
+        let with_account = |extra: Value, required: &[&str]| {
+            let mut merged = account.clone();
+            if let (Some(merged), Some(extra)) = (merged.as_object_mut(), extra.as_object()) {
+                merged.extend(extra.clone());
+            }
+            with_host(merged, required)
+        };
+        if self.settings.read_files {
+            tools.push(json!({
+                "name": "list_files",
+                "description": "List a folder on a saved host over SFTP: names, sizes, \
+                    which are folders, and modification times.",
+                "inputSchema": with_account(json!({
+                    "path": { "type": "string", "description": "Full remote path; defaults to /." }
+                }), &[]),
+                "annotations": read_only,
+            }));
+            tools.push(json!({
+                "name": "read_text_file",
+                "description": format!("Return the text of a file on a saved host, up to {} KiB. \
+                    For larger or binary files use download_file.", MAX_TEXT_BYTES / 1024),
+                "inputSchema": with_account(json!({
+                    "path": { "type": "string", "description": "Full remote path." }
+                }), &["path"]),
+                "annotations": read_only,
+            }));
+            tools.push(json!({
+                "name": "download_file",
+                "description": "Copy a file from a saved host into OptiVNC's exchange folder \
+                    on the user's computer and return where it was saved. A file already \
+                    there is not replaced.",
+                "inputSchema": with_account(json!({
+                    "path": { "type": "string", "description": "Full remote path." }
+                }), &["path"]),
+                "annotations": { "readOnlyHint": false, "destructiveHint": false },
+            }));
+        }
+        if self.settings.write_files {
+            tools.push(json!({
+                "name": "upload_file",
+                "description": "Copy a file from OptiVNC's exchange folder to a saved host. \
+                    Only files inside that folder can be sent, and a remote file that \
+                    already exists is not replaced.",
+                "inputSchema": with_account(json!({
+                    "file": {
+                        "type": "string",
+                        "description": "Path of the file inside the exchange folder, \
+                            such as \"Tower/settings.csv\"."
+                    },
+                    "remote_path": { "type": "string", "description": "Full remote path to create." }
+                }), &["file", "remote_path"]),
+                "annotations": { "readOnlyHint": false, "destructiveHint": false },
+            }));
+        }
         if self.settings.run_macros {
             tools.push(json!({
                 "name": "list_macros",
@@ -345,6 +464,10 @@ impl<B: Backend> Server<B> {
                 (self.settings.send_input, "Sending input", "send_input")
             }
             "list_macros" | "run_macro" => (self.settings.run_macros, "Running macros", "run_macros"),
+            "list_files" | "read_text_file" | "download_file" => {
+                (self.settings.read_files, "Reading files", "read_files")
+            }
+            "upload_file" => (self.settings.write_files, "Sending files", "write_files"),
             _ => return None,
         };
         (!allowed).then(|| {
@@ -436,6 +559,9 @@ impl<B: Backend> Server<B> {
             "list_hosts" => self.list_hosts(),
             tool if self.refusal(tool).is_some() => Err(self.refusal(tool).unwrap_or_default()),
             "click" | "type_text" | "press_key" | "run_macro" => self.act(name, arguments),
+            "list_files" | "read_text_file" | "download_file" | "upload_file" => {
+                self.files(name, arguments)
+            }
             "list_macros" => self.backend.macros().map(|names| {
                 vec![text(if names.is_empty() {
                     "The macros folder holds no macros.".to_string()
@@ -498,6 +624,96 @@ impl<B: Backend> Server<B> {
         arguments: &Value,
         action: Option<&Action>,
     ) -> Result<(Screen, String), String> {
+        let (host, address) = self.pick(arguments)?;
+        let shown = self
+            .backend
+            .visit(&address.host, address.vnc_port, action)?;
+        Ok((
+            shown,
+            format!("{} ({}:{})", host.nickname, address.host, address.vnc_port),
+        ))
+    }
+
+    /// What a file tool asks for, done over SFTP on the saved host and
+    /// account the arguments name.
+    fn files(&self, tool: &str, arguments: &Value) -> ToolResult {
+        let job = match tool {
+            "list_files" if arguments.get("path").is_none() => FileJob::List("/".into()),
+            "list_files" => FileJob::List(remote_path(arguments, "path")?),
+            "read_text_file" => FileJob::ReadText(remote_path(arguments, "path")?),
+            "download_file" => FileJob::Download(remote_path(arguments, "path")?),
+            _ => {
+                let local = arguments
+                    .get("file")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|file| !file.is_empty())
+                    .ok_or("Give the \"file\" inside the exchange folder to send.")?;
+                FileJob::Upload {
+                    local: local.to_string(),
+                    remote: remote_path(arguments, "remote_path")?,
+                }
+            }
+        };
+        let (host, address) = self.pick(arguments)?;
+        let username = match arguments.get("account").and_then(Value::as_str) {
+            None => host.accounts.first(),
+            Some(asked) => host.accounts.iter().find(|name| *name == asked.trim()),
+        }
+        .ok_or_else(|| {
+            if host.accounts.is_empty() {
+                format!(
+                    "\"{}\" has no SFTP account. The user has to save one in OptiVNC first.",
+                    host.nickname
+                )
+            } else {
+                format!(
+                    "\"{}\" has no such account. Its accounts: {}.",
+                    host.nickname,
+                    host.accounts.join(", ")
+                )
+            }
+        })?;
+        let at = FileTarget {
+            nickname: host.nickname.clone(),
+            host: address.host.clone(),
+            sftp_port: address.sftp_port,
+            username: username.clone(),
+        };
+        let place = format!("{username}@{} ({}:{})", at.nickname, at.host, at.sftp_port);
+        Ok(vec![text(match (self.backend.files(&at, &job)?, &job) {
+            (FileOutcome::Listing(entries), FileJob::List(path)) => {
+                let listed: Vec<Value> = entries
+                    .iter()
+                    .map(|entry| {
+                        json!({
+                            "name": entry.name,
+                            "folder": entry.is_dir,
+                            "size": entry.size,
+                            "modified_unix": entry.modified,
+                        })
+                    })
+                    .collect();
+                format!(
+                    "{path} on {place}, {} entries:\n{}",
+                    listed.len(),
+                    serde_json::to_string_pretty(&listed).map_err(|e| e.to_string())?
+                )
+            }
+            (FileOutcome::Text(content), _) => content,
+            (FileOutcome::Saved { local, bytes }, FileJob::Download(path)) => format!(
+                "Downloaded {path} from {place}: {bytes} bytes, saved as {}.",
+                local.display()
+            ),
+            (FileOutcome::Sent { bytes }, FileJob::Upload { local, remote }) => {
+                format!("Uploaded {local} to {remote} on {place}: {bytes} bytes.")
+            }
+            _ => return Err("The file operation answered with something else.".into()),
+        })])
+    }
+
+    /// The saved host and the address of it the arguments name.
+    fn pick(&self, arguments: &Value) -> Result<(HostView, AddressView), String> {
         let wanted = arguments
             .get("host")
             .and_then(Value::as_str)
@@ -535,10 +751,7 @@ impl<B: Backend> Server<B> {
                     .join(", ")
             )
         })?;
-        let shown = self
-            .backend
-            .visit(&address.host, address.vnc_port, action)?;
-        Ok((shown, format!("{} ({})", host.nickname, spelled(address))))
+        Ok((host.clone(), address.clone()))
     }
 }
 
@@ -584,6 +797,87 @@ const MACRO_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(600);
 const SETTLE: std::time::Duration = std::time::Duration::from_millis(600);
 /// The folder, inside the settings folder, whose macros may be run.
 pub const MACROS_FOLDER: &str = "macros";
+/// The folder, inside the settings folder, that downloads are saved in
+/// and uploads are taken from. No other local file is read or written.
+pub const EXCHANGE_FOLDER: &str = "exchange";
+
+/// The SSH host keys the user accepted in the GUI, by `host:port`.
+#[derive(Default, serde::Deserialize)]
+struct HostKeyPins {
+    #[serde(default)]
+    host_keys: std::collections::BTreeMap<String, String>,
+}
+
+/// Accept exactly the key the user accepted, by SHA-256 fingerprint.
+struct PinnedKey(String);
+
+impl crate::ssh::HostKeyPolicy for PinnedKey {
+    fn check(&self, _host: &str, _port: u16, key: &crate::ssh::PublicKey) -> bool {
+        key.fingerprint(crate::ssh::HashAlg::Sha256).to_string() == self.0
+    }
+}
+
+/// `name` made safe as one file or folder name on any system.
+fn safe_name(name: &str) -> String {
+    let cleaned: String = name
+        .chars()
+        .map(|c| match c {
+            '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|' => '_',
+            c if c.is_control() => '_',
+            c => c,
+        })
+        .collect();
+    let cleaned = cleaned.trim().trim_end_matches('.').to_string();
+    if cleaned.is_empty() || cleaned.chars().all(|c| c == '.') {
+        "_".into()
+    } else {
+        cleaned
+    }
+}
+
+/// Where a download of `remote` from the host `nickname` is saved: a
+/// folder per host inside the exchange folder, under the file's own name.
+fn download_destination(
+    exchange: &std::path::Path,
+    nickname: &str,
+    remote: &str,
+) -> Result<std::path::PathBuf, String> {
+    let name = remote.trim_end_matches('/').rsplit('/').next().unwrap_or("");
+    if name.is_empty() || name == "." || name == ".." {
+        return Err(format!("{remote} does not name a file."));
+    }
+    let local = exchange.join(safe_name(nickname)).join(safe_name(name));
+    if local.exists() {
+        return Err(format!(
+            "{} already exists and is not replaced. The user can move or delete it.",
+            local.display()
+        ));
+    }
+    Ok(local)
+}
+
+/// The file inside the exchange folder that `asked` names. Anything that
+/// leads outside it (an absolute path, `..`, a link) is refused.
+fn upload_source(exchange: &std::path::Path, asked: &str) -> Result<std::path::PathBuf, String> {
+    use std::path::Component;
+    let relative = std::path::Path::new(asked);
+    if !relative
+        .components()
+        .all(|part| matches!(part, Component::Normal(_)))
+    {
+        return Err(format!(
+            "\"{asked}\" must be a path inside the exchange folder {}.",
+            exchange.display()
+        ));
+    }
+    let outside = || format!("\"{asked}\" is not a file in the exchange folder {}.", exchange.display());
+    let root = exchange.canonicalize().map_err(|_| outside())?;
+    let file = root.join(relative).canonicalize().map_err(|_| outside())?;
+    if !file.starts_with(&root) || !file.is_file() {
+        return Err(outside());
+    }
+    Ok(file)
+}
 
 impl Saved {
     pub fn new(folder: std::path::PathBuf) -> std::io::Result<Self> {
@@ -697,6 +991,116 @@ impl Backend for Saved {
             .collect())
     }
 
+    fn files(&self, at: &FileTarget, job: &FileJob) -> Result<FileOutcome, String> {
+        let endpoint = if at.host.contains(':') {
+            format!("[{}]:{}", at.host, at.sftp_port)
+        } else {
+            format!("{}:{}", at.host, at.sftp_port)
+        };
+        // Local problems first, before anything is sent anywhere.
+        let exchange = self.folder.join(EXCHANGE_FOLDER);
+        let local = match job {
+            FileJob::Download(remote) => Some(download_destination(&exchange, &at.nickname, remote)?),
+            FileJob::Upload { local, .. } => Some(upload_source(&exchange, local)?),
+            _ => None,
+        };
+        // Only a server whose key the user accepted in OptiVNC gets the
+        // password.
+        let pins: HostKeyPins =
+            eframe::get_value(&self.settings()?, crate::hosts::SFTP_WORKSPACE_KEY).unwrap_or_default();
+        let expected = pins.host_keys.get(&endpoint).cloned().ok_or_else(|| {
+            format!(
+                "The key of {endpoint} has not been accepted yet. The user has to connect to \
+                 it once in OptiVNC first."
+            )
+        })?;
+        let login = format!("{}@{endpoint}", at.username);
+        let password = keyring::Entry::new("optivnc_sftp", &login)
+            .and_then(|entry| entry.get_password())
+            .map_err(|_| {
+                format!(
+                    "No password is stored for {login}. The user has to connect once in \
+                     OptiVNC and save it."
+                )
+            })?;
+        let options = crate::ssh::SshConnectOptions::new(
+            at.host.clone(),
+            at.sftp_port,
+            at.username.clone(),
+            vec![password],
+            concat!("SSH-2.0-OptiVNC_", env!("CARGO_PKG_VERSION")),
+            std::sync::Arc::new(PinnedKey(expected)),
+        );
+        let patience = match job {
+            FileJob::List(_) | FileJob::ReadText(_) => SCREEN_TIMEOUT,
+            _ => MACRO_TIMEOUT,
+        };
+        self.runtime.block_on(async {
+            let work = async {
+                let connection = crate::ssh::SftpConnection::connect(options)
+                    .await
+                    .map_err(|error| {
+                        format!("Could not log in to {login}: {error}. If its key changed, the \
+                                 user has to accept the new one in OptiVNC.")
+                    })?;
+                let files = connection.files();
+                let entry = |e: crate::ssh::SftpEntry| FileEntry {
+                    name: e.name,
+                    size: e.size,
+                    is_dir: e.is_dir,
+                    modified: e.mtime,
+                };
+                let outcome = match job {
+                    FileJob::List(path) => files
+                        .list_dir(path)
+                        .await
+                        .map(|entries| FileOutcome::Listing(entries.into_iter().map(entry).collect())),
+                    FileJob::ReadText(path) => {
+                        // The size comes from the folder: never pull a huge
+                        // file into an answer.
+                        let (folder, name) = path.rsplit_once('/').unwrap_or(("", path));
+                        let folder = if folder.is_empty() { "/" } else { folder };
+                        let listed = files.list_dir(folder).await?;
+                        match listed.iter().find(|e| e.name == name) {
+                            None => Err(format!("There is no {path}.")),
+                            Some(e) if e.is_dir => Err(format!("{path} is a folder.")),
+                            Some(e) if e.size > MAX_TEXT_BYTES => Err(format!(
+                                "{path} is {} bytes, more than read_text_file returns. Use \
+                                 download_file.",
+                                e.size
+                            )),
+                            Some(_) => files
+                                .read_text(path)
+                                .await?
+                                .map(FileOutcome::Text)
+                                .ok_or_else(|| format!("{path} cannot be read with this account.")),
+                        }
+                    }
+                    FileJob::Download(remote) => {
+                        let local = local.clone().unwrap_or_default();
+                        if let Some(parent) = local.parent() {
+                            std::fs::create_dir_all(parent)
+                                .map_err(|e| format!("Cannot create {}: {e}", parent.display()))?;
+                        }
+                        files
+                            .download_new_file(remote, &local)
+                            .await
+                            .map(|bytes| FileOutcome::Saved { local, bytes })
+                    }
+                    FileJob::Upload { remote, .. } => files
+                        .upload_new_file(&local.clone().unwrap_or_default(), remote)
+                        .await
+                        .map(|bytes| FileOutcome::Sent { bytes }),
+                };
+                let _ = connection.disconnect().await;
+                outcome
+            };
+            tokio::time::timeout(patience, work)
+                .await
+                .unwrap_or_else(|_| Err(format!("{login} did not finish in time.")))
+        })
+    }
+
     fn macros(&self) -> Result<Vec<String>, String> {
         let folder = self.macros_folder();
         let entries = match std::fs::read_dir(&folder) {
@@ -791,6 +1195,143 @@ mod tests {
     struct Fake {
         looked_at: RefCell<Vec<(String, u16)>>,
         done: RefCell<Vec<Action>>,
+        file_jobs: RefCell<Vec<(FileTarget, FileJob)>>,
+    }
+
+    fn filing(fake: &Fake, read_files: bool, write_files: bool) -> Server<&Fake> {
+        Server::new(
+            fake,
+            McpSettings {
+                enabled: true,
+                read_files,
+                write_files,
+                ..Default::default()
+            },
+        )
+    }
+
+    #[test]
+    fn file_tools_use_the_saved_account_at_the_address_own_sftp_port() {
+        let fake = Fake::default();
+        let server = filing(&fake, true, true);
+        let listed = call(&server, "list_files", json!({"host": "Tower"}));
+        assert_eq!(listed["isError"], false);
+        assert!(said(&listed).starts_with("/ on user@Tower (relay.example.com:40306), 2 entries:"));
+        assert!(said(&listed).contains("\"log.csv\"") && said(&listed).contains("1700000000"));
+
+        let read = call(
+            &server,
+            "read_text_file",
+            json!({"host": "Tower", "account": "user", "address": "10.1.2.3:5900", "path": "/backup/log.csv"}),
+        );
+        assert_eq!(said(&read), "line one\nline two");
+        let saved = call(&server, "download_file", json!({"host": "Tower", "path": "/backup/log.csv"}));
+        assert!(said(&saved).contains("1234 bytes, saved as exchange"));
+        let sent = call(
+            &server,
+            "upload_file",
+            json!({"host": "Tower", "file": "Tower/new.csv", "remote_path": "/backup/new.csv"}),
+        );
+        assert!(said(&sent).starts_with("Uploaded Tower/new.csv to /backup/new.csv on user@Tower"));
+
+        let jobs = fake.file_jobs.borrow();
+        let target = |host: &str, sftp_port| FileTarget {
+            nickname: "Tower".into(),
+            host: host.into(),
+            sftp_port,
+            username: "user".into(),
+        };
+        assert_eq!(jobs[0], (target("relay.example.com", 40306), FileJob::List("/".into())));
+        assert_eq!(jobs[1], (target("10.1.2.3", 22), FileJob::ReadText("/backup/log.csv".into())));
+        assert_eq!(jobs[2].1, FileJob::Download("/backup/log.csv".into()));
+        assert_eq!(
+            jobs[3].1,
+            FileJob::Upload {
+                local: "Tower/new.csv".into(),
+                remote: "/backup/new.csv".into()
+            }
+        );
+    }
+
+    #[test]
+    fn file_tools_need_their_permission_a_saved_account_and_a_full_path() {
+        let fake = Fake::default();
+        let names = |server: &Server<&Fake>| -> Vec<String> {
+            let reply = ask(server, json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}));
+            reply["result"]["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|tool| tool["name"].as_str().unwrap().to_string())
+                .collect()
+        };
+        assert_eq!(
+            names(&filing(&fake, true, false)),
+            ["list_hosts", "list_files", "read_text_file", "download_file"]
+        );
+        assert_eq!(names(&filing(&fake, false, true)), ["list_hosts", "upload_file"]);
+
+        let upload = json!({"host": "Tower", "file": "a.txt", "remote_path": "/a.txt"});
+        assert!(said(&call(&filing(&fake, true, false), "upload_file", upload)).contains("write_files"));
+        let list = json!({"host": "Tower"});
+        assert!(said(&call(&filing(&fake, false, true), "list_files", list)).contains("read_files"));
+
+        let server = filing(&fake, true, true);
+        for (tool, arguments) in [
+            ("list_files", json!({"host": "Tower", "path": "backup"})),
+            ("list_files", json!({"host": "Tower", "account": "root"})),
+            ("list_files", json!({"host": "Desk"})),
+            ("list_files", json!({"host": "192.0.2.1"})),
+            ("read_text_file", json!({"host": "Tower"})),
+            ("read_text_file", json!({"host": "Tower", "path": "/a\nb"})),
+            ("download_file", json!({"host": "Tower", "path": "../etc/passwd"})),
+            ("upload_file", json!({"host": "Tower", "remote_path": "/a.txt"})),
+            ("upload_file", json!({"host": "Tower", "file": "a.txt", "remote_path": "a.txt"})),
+        ] {
+            let refused = call(&server, tool, arguments.clone());
+            assert_eq!(refused["isError"], true, "{tool} {arguments}");
+        }
+        assert!(said(&call(&server, "list_files", json!({"host": "Desk"}))).contains("no SFTP account"));
+        assert!(fake.file_jobs.borrow().is_empty());
+    }
+
+    /// Downloads land in a folder per host inside the exchange folder and
+    /// replace nothing; uploads come from inside it and nowhere else.
+    #[test]
+    fn local_files_stay_inside_the_exchange_folder() {
+        let folder = std::env::temp_dir().join(format!("optivnc_mcp_files_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        let exchange = folder.join(EXCHANGE_FOLDER);
+        std::fs::create_dir_all(exchange.join("Tower")).unwrap();
+        std::fs::write(exchange.join("Tower").join("have.csv"), "x").unwrap();
+        std::fs::write(folder.join("secret.txt"), "x").unwrap();
+
+        let to = |nickname: &str, remote: &str| download_destination(&exchange, nickname, remote);
+        assert_eq!(to("Tower", "/backup/log.csv"), Ok(exchange.join("Tower").join("log.csv")));
+        assert_eq!(
+            to("Kerk: \"Noord\"/..", "/a/b:c?.txt"),
+            Ok(exchange.join("Kerk_ _Noord__").join("b_c_.txt"))
+        );
+        assert_eq!(to("..", "/x"), Ok(exchange.join("_").join("x")));
+        assert!(to("Tower", "/backup/have.csv").unwrap_err().contains("already exists"));
+        assert!(to("Tower", "/").is_err());
+        assert!(to("Tower", "/backup/..").is_err());
+
+        let from = |asked: &str| upload_source(&exchange, asked);
+        assert_eq!(from("Tower/have.csv"), Ok(exchange.join("Tower").join("have.csv").canonicalize().unwrap()));
+        for outside in [
+            "../secret.txt",
+            "Tower/../../secret.txt",
+            "Tower",
+            "Tower/missing.csv",
+            "",
+            "/etc/passwd",
+            "C:\\Windows\\win.ini",
+        ] {
+            assert!(from(outside).is_err(), "{outside}");
+        }
+        assert!(folder.join("secret.txt").canonicalize().is_ok_and(|p| from(&p.to_string_lossy()).is_err()));
+        let _ = std::fs::remove_dir_all(&folder);
     }
 
     impl Backend for &Fake {
@@ -819,6 +1360,32 @@ mod tests {
 
         fn macros(&self) -> Result<Vec<String>, String> {
             Ok(vec!["Reboot".into(), "Set clock".into()])
+        }
+
+        fn files(&self, at: &FileTarget, job: &FileJob) -> Result<FileOutcome, String> {
+            self.file_jobs.borrow_mut().push((at.clone(), job.clone()));
+            Ok(match job {
+                FileJob::List(_) => FileOutcome::Listing(vec![
+                    FileEntry {
+                        name: "backup".into(),
+                        size: 0,
+                        is_dir: true,
+                        modified: None,
+                    },
+                    FileEntry {
+                        name: "log.csv".into(),
+                        size: 1234,
+                        is_dir: false,
+                        modified: Some(1_700_000_000),
+                    },
+                ]),
+                FileJob::ReadText(_) => FileOutcome::Text("line one\nline two".into()),
+                FileJob::Download(_) => FileOutcome::Saved {
+                    local: "exchange/Tower/log.csv".into(),
+                    bytes: 1234,
+                },
+                FileJob::Upload { .. } => FileOutcome::Sent { bytes: 99 },
+            })
         }
 
         fn visit(
@@ -863,6 +1430,7 @@ mod tests {
                 view_screens,
                 send_input: true,
                 run_macros: true,
+                ..Default::default()
             },
         )
     }
@@ -951,6 +1519,7 @@ mod tests {
                     view_screens: false,
                     send_input,
                     run_macros,
+                    ..Default::default()
                 },
             )
         };
