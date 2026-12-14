@@ -81,6 +81,29 @@ guess; saving a VNC connection under such a host's nickname makes it a
 VNC host. Hosts stored by a build without this distinction count as VNC
 hosts, as that build exported all of them.
 
+### Several addresses for one host
+
+A machine is often reached in more than one way: directly on the local
+network, through a relay, over a VPN, or by a local name. A saved host can
+hold those as other addresses beside its main one. Whichever address you
+connect to, it is the same entry, with the same nickname and SFTP accounts,
+and no second host appears in the list.
+
+- **Add**: pick the host in **Saved connections**, type the other address
+  in the form and click **＋ Address of "…"**. An address that already
+  belongs to another saved host is refused: one address names one machine.
+- **Use**: the other addresses are listed under the host's name in
+  **Saved connections**; picking one fills the form with it.
+- **Make main** turns the address in the form into the one used when the
+  host is picked by name; **Forget** removes it from the host.
+- Each address has its own ports: the SFTP port follows the
+  [rules](RULES.md) for that address, else 22. Switching between VNC and
+  SFTP stays on the address you are connected to.
+
+Passwords are stored per address, as before, so the first connection to a
+newly added address asks for the password. The SFTP host list fills in a
+host's main address.
+
 ## Switching between VNC and SFTP
 
 A connected VNC session offers **Open SFTP to this host**, and selecting

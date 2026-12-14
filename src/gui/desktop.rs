@@ -4,7 +4,7 @@ use egui::RichText;
 
 use super::{APP_ID, Launch, OptiVncApp, sftp_ui};
 use crate::hosts::{
-    DEFAULT_SFTP_PORT, DEFAULT_VNC_PORT, HostList, SftpAccount, rule_accounts, same_host,
+    DEFAULT_SFTP_PORT, DEFAULT_VNC_PORT, HostList, SftpAccount, rule_accounts,
 };
 use crate::launch::SftpLaunch;
 use crate::modules::{MODULES_FILE, Modules};
@@ -47,13 +47,7 @@ pub(super) struct DesktopApp {
 fn launch_target(hosts: &HostList, rules: &Rules, launch: &SftpLaunch) -> sftp_ui::Target {
     let port = launch
         .port
-        .or_else(|| {
-            hosts
-                .hosts()
-                .iter()
-                .find(|profile| same_host(&profile.host, &launch.host))
-                .map(|profile| profile.effective_sftp_port(rules))
-        })
+        .or_else(|| hosts.sftp_port_on(&launch.host, rules))
         .unwrap_or(DEFAULT_SFTP_PORT);
     let profile = hosts.find_sftp(&launch.host, port, rules);
     let suggested = rule_accounts(rules, &launch.host, Port::Sftp(port));
@@ -137,7 +131,8 @@ fn load_rules(path: Option<&Path>) -> (Rules, Option<(String, bool)>) {
 fn sftp_target(hosts: &HostList, rules: &Rules, host: &str, port: u16) -> sftp_ui::Target {
     let profile = hosts.find_vnc(host, port);
     let sftp_port = match profile {
-        Some(profile) => profile.effective_sftp_port(rules),
+        // Of the address the VNC session is on, not always the main one.
+        Some(profile) => profile.sftp_port_at(host, port, rules),
         None => rules
             .sftp_port_for_vnc(host, port)
             .map_or(DEFAULT_SFTP_PORT, |(port, _)| port),
@@ -166,12 +161,14 @@ fn vnc_endpoint(hosts: &HostList, rules: &Rules, sftp: &sftp_ui::Endpoint) -> (S
     let associated = sftp
         .host_id
         .and_then(|id| hosts.get_id(id))
-        .filter(|profile| {
-            same_host(&profile.host, &sftp.host) && profile.effective_sftp_port(rules) == sftp.port
-        });
+        .filter(|profile| profile.sftp_address(&sftp.host, sftp.port, rules).is_some());
     let profile = associated.or_else(|| hosts.find_sftp(&sftp.host, sftp.port, rules));
-    if let Some(profile) = profile.filter(|profile| profile.vnc_saved) {
-        return (profile.host.clone(), profile.vnc_port);
+    // The VNC endpoint of the same address the SFTP tab is on.
+    if let Some(address) = profile
+        .filter(|profile| profile.vnc_saved)
+        .and_then(|profile| profile.sftp_address(&sftp.host, sftp.port, rules))
+    {
+        return (address.host, address.vnc_port);
     }
     let port = rules
         .vnc_port_for_sftp(&sftp.host, sftp.port)
@@ -286,9 +283,12 @@ impl DesktopApp {
         } else {
             match super::launch_for(target) {
                 Ok(Launch::Vnc(initial)) => {
-                    let own_window =
-                        self.vnc
-                            .show_launched(&initial.host, initial.port, initial.password);
+                    let own_window = self.vnc.show_launched(
+                        &initial.host,
+                        initial.port,
+                        initial.password,
+                        initial.vnc_file.as_deref(),
+                    );
                     if !own_window {
                         self.workspace = Workspace::Vnc;
                     }
@@ -410,6 +410,7 @@ impl DesktopApp {
         match Rules::import(source, destination).and_then(|_| Rules::load(destination)) {
             Ok(rules) => {
                 self.rules_status = Some((format!("Imported {} rule(s).", rules.len()), false));
+                self.vnc.set_rules(&rules);
                 self.rules = rules;
             }
             Err(error) => self.rules_status = Some((format!("Not imported: {error}"), true)),
