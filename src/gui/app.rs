@@ -1948,6 +1948,14 @@ impl OptiVncApp {
 
     }
 
+    /// Keeps the sessions alive on a frame where the host app is not showing
+    /// [`Self::ui`] (another of its tabs is in front): polls every session and
+    /// draws the detached windows. Call it instead of `ui`, never as well.
+    pub fn ui_in_background(&mut self, ctx: &egui::Context) {
+        self.poll_session_events(ctx);
+        self.show_detached_sessions(ctx);
+    }
+
     /// Renders the VNC workspace inside an existing panel.
     pub fn ui(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
