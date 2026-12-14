@@ -1,0 +1,98 @@
+# MCP server
+
+The Model Context Protocol (MCP) lets an AI assistant use tools that a
+program offers. `optivnc mcp` is such a server: the assistant's host
+program starts it and talks to it over standard input and output.
+
+It is an optional module and off by default. Nothing runs until you turn it
+on in `modules.toml` (see [MODULES.md](MODULES.md)), and each thing the
+assistant may do beyond reading your host list is a separate permission.
+
+## Turning it on
+
+```toml
+[mcp]
+enabled = true        # the assistant may read the list of saved hosts
+view_screens = true   # ... and look at a saved host's screen
+send_input = true     # ... and click, type and press keys on it
+run_macros = true     # ... and run the macros you put in the macros folder
+```
+
+Each key is its own permission; leave out what you do not want to allow.
+
+Then add OptiVNC to your assistant's MCP servers as a command, for example:
+
+```json
+{
+  "mcpServers": {
+    "optivnc": { "command": "optivnc", "args": ["mcp"] }
+  }
+}
+```
+
+With the server off, `optivnc mcp` stops with a message naming the file.
+A change to `modules.toml` applies the next time the server is started.
+
+## Tools
+
+| Tool | Needs | What it does |
+|------|-------|--------------|
+| `list_hosts` | `enabled` | Saved hosts: nickname, every address with its VNC and SFTP port, SFTP account names. |
+| `screen_info` | `view_screens` | Connects to a saved host over VNC and reports the desktop name and resolution. |
+| `screenshot` | `view_screens` | Connects to a saved host over VNC and returns its screen as a PNG image. |
+
+| `click` | `send_input` | Left, right or double click at a pixel position. |
+| `type_text` | `send_input` | Types text (up to 2000 characters), without pressing Enter. |
+| `press_key` | `send_input` | One key, optionally with modifiers: `Enter`, `F5`, `Ctrl+c`, `Alt+F4`. |
+| `list_macros` | `run_macros` | Names of the macros in the macros folder. |
+| `run_macro` | `run_macros` | Runs one of those macros on a saved host. |
+
+Every tool that touches a host takes `host`, a nickname from `list_hosts`,
+and optionally `address` (`name:vnc_port`) to pick one of that host's other
+addresses. A tool whose permission is off is not offered, and a call to it
+is refused.
+
+The first three only read. The input and macro tools change what the host
+is doing, and are marked for the assistant's host program as not read-only
+and possibly destructive, so it can ask you before each use. With
+`view_screens` they also return the screen as it is about 0.6 seconds after
+the action; without it the assistant acts blind and only gets a
+confirmation. Text given to `type_text` is not repeated in the answer.
+
+No tool transfers files or changes a setting.
+
+## Macros
+
+`run_macros` needs the macro module as well: a build with macros and
+`macros = true` (see [MODULES.md](MODULES.md)). Otherwise the macro tools
+are not offered and the server says why on standard error.
+
+The assistant can only run macros you put there for it: the `.json` files
+directly inside the `macros` folder of the settings folder (next to
+`modules.toml`). Save a macro there from the macro panel, or copy one in.
+The file name without `.json` is the macro's name. The assistant cannot
+read, write or change a macro, and cannot run a file from anywhere else. A
+macro may run for up to ten minutes.
+
+## What the assistant cannot do
+
+- **See or supply a password.** Connections use the password stored in the
+  system keyring for that address. A host without a stored password cannot
+  be looked at until you have connected to it once in OptiVNC.
+- **Reach a host you did not save.** The screen tools accept nicknames
+  only, and only addresses saved for that host (including those from a
+  [hosts file](HOSTS.md)). An address typed by the assistant is refused.
+- **Change your settings.** The server reads the settings folder and
+  writes nothing to it.
+
+Connections follow the encryption setting you chose in OptiVNC, and each
+tool call makes its own short connection. A host that accepts only one
+viewer at a time may therefore drop your own session while the assistant
+is using it. The host list is read afresh on
+every call, so changes made in OptiVNC show up without a restart.
+
+Keep in mind what `view_screens` shares: a screenshot goes to the assistant
+and so to its provider. Leave it off for hosts whose screens show things
+that must stay private. And `send_input` lets the assistant do on a host
+whatever you could do at its screen. Both apply to every saved host; there
+is no per-host setting yet.

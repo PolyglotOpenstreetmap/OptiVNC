@@ -252,7 +252,7 @@ impl VncSession {
                     on_timeout,
                 } => {
                     let deadline = Instant::now() + Duration::from_millis(*timeout_ms);
-                    let mut last = String::new();
+                    let mut last;
                     loop {
                         last = self.ocr_text(*x, *y, *w, *h).await?;
                         if last.contains(expected_text.as_str()) {
