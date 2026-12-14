@@ -9,6 +9,7 @@ pub mod launch;
 pub mod macro_engine;
 #[cfg(feature = "macros")]
 pub mod ocr;
+pub mod modules;
 pub mod rules;
 pub mod session_manager;
 pub mod vnc_file;

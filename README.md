@@ -7,7 +7,9 @@ Flutter mobile client (see [mobile/README.md](mobile/README.md)).
 
     cargo build --release
 
-Macro recording, playback and editing are an optional module:
+Macro recording, playback and editing are an optional module. It has to be
+built in and then switched on in `modules.toml`
+(see [docs/MODULES.md](docs/MODULES.md)):
 
     cargo build --release --features macros
 
@@ -19,6 +21,7 @@ The Rust crates are `optivnc`, `optivnc_core`, `optivnc_ssh` and `optivnc_ffi`.
   switching between VNC and SFTP
 - [docs/RULES.md](docs/RULES.md): rules for ports and default accounts
 - [docs/MULTI_HOST.md](docs/MULTI_HOST.md): several VNC sessions at once
+- [docs/MODULES.md](docs/MODULES.md): optional modules (macros), off by default
 
 ## License
 

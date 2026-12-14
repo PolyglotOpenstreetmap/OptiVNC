@@ -7,6 +7,7 @@ use crate::hosts::{
     DEFAULT_SFTP_PORT, DEFAULT_VNC_PORT, HostList, SftpAccount, rule_accounts, same_host,
 };
 use crate::launch::SftpLaunch;
+use crate::modules::{MODULES_FILE, Modules};
 use crate::rules::{Port, RULES_FILE, Rules};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -88,6 +89,24 @@ pub fn rules_path() -> Option<PathBuf> {
     eframe::storage_dir(APP_ID).map(|folder| folder.join(RULES_FILE))
 }
 
+/// `modules.toml`, beside the rules file.
+pub fn modules_path() -> Option<PathBuf> {
+    eframe::storage_dir(APP_ID).map(|folder| folder.join(MODULES_FILE))
+}
+
+/// Load the optional modules; any problem leaves all of them off and a
+/// message to show.
+fn load_modules(path: Option<&Path>) -> (Modules, Option<String>) {
+    match path.map(Modules::load) {
+        Some(Ok(modules)) => {
+            let note = modules.unavailable();
+            (modules, note)
+        }
+        Some(Err(error)) => (Modules::default(), Some(format!("Modules not loaded: {error}"))),
+        None => (Modules::default(), None),
+    }
+}
+
 /// Load the rules; any problem leaves no rules and a message to show.
 fn load_rules(path: Option<&Path>) -> (Rules, Option<(String, bool)>) {
     let Some(path) = path else {
@@ -159,7 +178,16 @@ fn vnc_endpoint(hosts: &HostList, rules: &Rules, sftp: &sftp_ui::Endpoint) -> (S
 impl DesktopApp {
     pub(super) fn new(cc: &eframe::CreationContext<'_>, launch: Option<Launch>) -> Self {
         let rules_path = rules_path();
-        let (rules, rules_status) = load_rules(rules_path.as_deref());
+        let (rules, mut rules_status) = load_rules(rules_path.as_deref());
+        let (modules, modules_note) = load_modules(modules_path().as_deref());
+        if let Some(note) = modules_note {
+            // Shown in the top bar with (or instead of) a rules problem.
+            let text = match rules_status.take() {
+                Some((rules_text, _)) => format!("{rules_text}\n{note}"),
+                None => note,
+            };
+            rules_status = Some((text, true));
+        }
         let (initial, sftp_launch) = match launch {
             Some(Launch::Vnc(initial)) => (Some(initial), None),
             Some(Launch::Sftp(launch)) => (None, Some(launch)),
@@ -167,6 +195,10 @@ impl DesktopApp {
         };
         let mut vnc = OptiVncApp::with_rules(cc, initial, &rules);
         vnc.enable_sftp_switch();
+        #[cfg(feature = "macros")]
+        vnc.set_macros_enabled(modules.macros_active());
+        #[cfg(not(feature = "macros"))]
+        let _ = modules;
         let pending_sftp = sftp_launch.map(|launch| launch_target(vnc.hosts(), &rules, &launch));
         if pending_sftp.is_some() {
             // Started for SFTP: leave the VNC host of the last run alone.
