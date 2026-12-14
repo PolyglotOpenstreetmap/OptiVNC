@@ -144,6 +144,24 @@ fn main() -> anyhow::Result<()> {
 
         // ── Headless / scripting mode ─────────────────────────────────────────
         Some(cmd) => {
+            // `play` belongs to the macro module, which is off unless the
+            // user's modules file turns it on.
+            #[cfg(feature = "macros")]
+            if matches!(cmd, CliCommand::Play { .. }) {
+                let path = gui::modules_path();
+                let modules = match &path {
+                    Some(path) => optivnc::modules::Modules::load(path)
+                        .map_err(|error| anyhow::anyhow!(error))?,
+                    None => Default::default(),
+                };
+                if !modules.macros_active() {
+                    let file = path.map_or_else(
+                        || optivnc::modules::MODULES_FILE.to_string(),
+                        |path| path.display().to_string(),
+                    );
+                    anyhow::bail!("Macros are off. Turn them on with `macros = true` in {file}.");
+                }
+            }
             let rt = tokio::runtime::Builder::new_multi_thread()
                 .enable_all()
                 .build()?;

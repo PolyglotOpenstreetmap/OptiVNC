@@ -233,6 +233,10 @@ pub struct OptiVncApp {
     /// Error message from the last attempt to load the OCR engine
     #[cfg(feature = "macros")]
     ocr_load_error: Option<String>,
+    /// Whether the macro module is switched on (see `crate::modules`). Off
+    /// by default: the macro toolbar, panel and overlays stay hidden.
+    #[cfg(feature = "macros")]
+    macros_enabled: bool,
 
     // ── Session state ─────────────────────────────────────────────────────────
     /// Every open connection (docked tab or detached window).
@@ -394,6 +398,8 @@ impl OptiVncApp {
             ocr_engine: None,
             #[cfg(feature = "macros")]
             ocr_load_error: None,
+            #[cfg(feature = "macros")]
+            macros_enabled: false,
             sessions,
             s: VncSession::placeholder(),
             cur_id: None,
@@ -654,7 +660,9 @@ impl OptiVncApp {
                 }
             }
             #[cfg(feature = "macros")]
-            self.macro_toolbar(ui, connected);
+            if self.macros_enabled {
+                self.macro_toolbar(ui, connected);
+            }
         });
     }
 
@@ -1016,12 +1024,18 @@ impl OptiVncApp {
         );
 
         #[cfg(feature = "macros")]
-        self.paint_macro_overlays(ui, &painter, img);
+        if self.macros_enabled {
+            self.paint_macro_overlays(ui, &painter, img);
+        }
 
 
         // ── Input handling ────────────────────────────────────────────────────
         #[cfg(feature = "macros")]
-        self.handle_canvas_input(&resp, img, &ctx);
+        if self.macros_enabled {
+            self.handle_canvas_input(&resp, img, &ctx);
+        } else {
+            self.handle_normal_input(&resp, img);
+        }
         #[cfg(not(feature = "macros"))]
         self.handle_normal_input(&resp, img);
 
@@ -1679,6 +1693,13 @@ impl OptiVncApp {
         self.connect_on_first_frame = false;
     }
 
+    /// Switch the macro module on or off (off unless the user's
+    /// `modules.toml` asks for it).
+    #[cfg(feature = "macros")]
+    pub fn set_macros_enabled(&mut self, enabled: bool) {
+        self.macros_enabled = enabled;
+    }
+
     /// Offer "Open SFTP to this host" on connected sessions.
     pub(crate) fn enable_sftp_switch(&mut self) {
         self.sftp_switch = true;
@@ -1917,7 +1938,9 @@ impl OptiVncApp {
 
         // Sidebar / flow panel
         #[cfg(feature = "macros")]
-        self.macro_panel(ui);
+        if self.macros_enabled {
+            self.macro_panel(ui);
+        }
 
         // Central panel
         egui::CentralPanel::default().show(ui, |ui| match &self.s.conn {
@@ -1926,7 +1949,9 @@ impl OptiVncApp {
         });
 
         #[cfg(feature = "macros")]
-        self.macro_dialogs(&ctx);
+        if self.macros_enabled {
+            self.macro_dialogs(&ctx);
+        }
 
 
         self.save_connection_dialog(&ctx);
