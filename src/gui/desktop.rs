@@ -82,8 +82,9 @@ fn launch_target(hosts: &HostList, rules: &Rules, launch: &SftpLaunch) -> sftp_u
     }
 }
 
-/// `rules.toml` in the folder eframe keeps OptiVNC's settings in.
-fn rules_path() -> Option<PathBuf> {
+/// `rules.toml` in the folder eframe keeps OptiVNC's settings in. Public so
+/// a program that knows a site's conventions can install a rules file.
+pub fn rules_path() -> Option<PathBuf> {
     eframe::storage_dir(APP_ID).map(|folder| folder.join(RULES_FILE))
 }
 
@@ -468,12 +469,18 @@ remote_dir = "/"
     #[test]
     fn a_link_to_an_unsaved_host_uses_the_rules() {
         let hosts = HostList::from_hosts(Vec::new());
-        let target =
-            launch_target(&hosts, &rules(), &link("sftp://user@relay.example.com:41234"));
+        let target = launch_target(
+            &hosts,
+            &rules(),
+            &link("sftp://user@relay.example.com:41234"),
+        );
         assert_eq!(target.port, 41234);
         assert_eq!(target.host_id, None);
         let found = target.account.unwrap();
-        assert_eq!((found.username.as_str(), found.remote_dir.as_str()), ("user", "/"));
+        assert_eq!(
+            (found.username.as_str(), found.remote_dir.as_str()),
+            ("user", "/")
+        );
         assert_eq!(target.suggested.len(), 1);
     }
 
@@ -489,7 +496,10 @@ remote_dir = "/"
         // An unknown user, and no user at all, still open the path.
         let target = launch_target(&hosts, &rules(), &link("sftp://x@other.example.com/srv"));
         let found = target.account.unwrap();
-        assert_eq!((found.username.as_str(), found.remote_dir.as_str()), ("x", "/srv"));
+        assert_eq!(
+            (found.username.as_str(), found.remote_dir.as_str()),
+            ("x", "/srv")
+        );
         assert_eq!(target.port, DEFAULT_SFTP_PORT);
         let target = launch_target(&hosts, &rules(), &link("sftp://other.example.com/srv"));
         assert_eq!(target.account.unwrap().remote_dir, "/srv");
