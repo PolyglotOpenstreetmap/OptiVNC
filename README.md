@@ -18,6 +18,7 @@ The Rust crates are `optivnc`, `optivnc_core`, `optivnc_ssh` and `optivnc_ffi`.
 - [docs/SFTP.md](docs/SFTP.md): SFTP, the saved host list shared with VNC and
   switching between VNC and SFTP
 - [docs/RULES.md](docs/RULES.md): rules for ports and default accounts
+- [docs/HOSTS.md](docs/HOSTS.md): hosts supplied by another program
 - [docs/MULTI_HOST.md](docs/MULTI_HOST.md): several VNC sessions at once
 
 ## License
