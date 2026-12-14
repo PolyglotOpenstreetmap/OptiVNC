@@ -649,6 +649,8 @@ impl OptiVncApp {
 
     fn do_connect(&mut self) {
         let port: u16 = self.s.port_str.parse().unwrap_or(5900);
+        // A certificate question belongs to the attempt that raised it.
+        self.s.cert_prompt = None;
 
         // Is the password we're about to try different from (or better than)
         // what the keyring already has on file? If so, a successful connect
@@ -1877,20 +1879,27 @@ impl OptiVncApp {
     }
 
     /// [`Self::show_endpoint`] for a target another copy of the program
-    /// handed over, with the password of a `.vnc` file if it had one. A
-    /// session that had to be added for it (the focused one was in use)
-    /// gets a window of its own. Returns whether it did.
+    /// handed over, with the password of a `.vnc` file if it had one. With
+    /// `auto_connect` (a link or file opened on purpose) it connects even
+    /// when the keyring knows no password, as the first copy does, unless a
+    /// password draft is typed. A session that had to be added for it (the
+    /// focused one was in use) gets a window of its own. Returns whether it
+    /// did.
     pub(crate) fn show_launched(
         &mut self,
         host: &str,
         port: u16,
         password: Option<String>,
+        auto_connect: bool,
         vnc_file: Option<&std::path::Path>,
     ) -> bool {
         let before = self.sessions.ids();
         let credential = match password {
             Some(password) => (password, true),
-            None => Self::keyring_lookup(host, &port.to_string()),
+            None => {
+                let (saved, ready) = Self::keyring_lookup(host, &port.to_string());
+                (saved, ready || auto_connect)
+            }
         };
         self.show_endpoint_with(host, port, credential);
         if let Some(path) = vnc_file {
@@ -1933,6 +1942,9 @@ impl OptiVncApp {
             self.sessions.focus(id);
             return;
         }
+        // A session asking about a changed certificate is in use too: the
+        // question stays with the endpoint that raised it.
+        let asking = self.focused_state().is_some_and(|s| s.cert_prompt.is_some());
         let idle = find(
             |s| !matches!(s.conn, ConnState::Connected | ConnState::Connecting),
             &|s| {
@@ -1950,9 +1962,11 @@ impl OptiVncApp {
                 a.s.host = host.to_string();
                 a.s.port_str = port_str.clone();
             });
-        } else if self.focused_state().is_some_and(|s| {
-            matches!(s.conn, ConnState::Connected | ConnState::Connecting)
-        }) {
+        } else if asking
+            || self.focused_state().is_some_and(|s| {
+                matches!(s.conn, ConnState::Connected | ConnState::Connecting)
+            })
+        {
             // Always a new session: `open_session` would reuse any session
             // whose form merely shows this endpoint, busy or not.
             let key = format!("{host}:{port_str}");
@@ -1964,6 +1978,12 @@ impl OptiVncApp {
         } else {
             self.with_focused(|a| {
                 a.do_disconnect();
+                // Another endpoint now: the `.vnc` file the form was loaded
+                // from is not this one's to update.
+                if a.s.port_str.trim() != port_str || !crate::hosts::same_host(&a.s.host, host) {
+                    a.s.current_vnc_path = None;
+                    a.s.vnc_file_host = None;
+                }
                 a.s.host = host.to_string();
                 a.s.port_str = port_str;
                 a.s.password.clear();
@@ -1972,7 +1992,10 @@ impl OptiVncApp {
         }
         self.sync_session_labels();
         self.with_focused(|a| {
-            let idle = matches!(a.s.conn, ConnState::Disconnected | ConnState::Error(_));
+            // Not while its certificate question is open: that is answered
+            // first (trusting it connects).
+            let idle = matches!(a.s.conn, ConnState::Disconnected | ConnState::Error(_))
+                && a.s.cert_prompt.is_none();
             // A saved password is sent; the no-auth marker (ready, but no
             // password) only while nothing is typed, so a draft is never sent.
             let send = idle && ready && (!saved.is_empty() || a.s.password.is_empty());
@@ -2588,6 +2611,55 @@ mod session_tests {
             rx.try_recv(),
             Ok(VncCommand::Connect { password: None, port: 5900, .. })
         ));
+    }
+
+    #[test]
+    fn a_certificate_question_stays_with_the_endpoint_that_raised_it() {
+        let (mut app, rx) = idle_app("a.example", "5900", "");
+        let first = app.sessions.focused().unwrap();
+        {
+            let state = &mut app.sessions.get_mut(first).unwrap().state;
+            state.conn = ConnState::Error("certificate changed".into());
+            state.cert_prompt = Some(CertPrompt {
+                host: "a.example".into(),
+                port: 5900,
+                stored: "aa".into(),
+                presented: "bb".into(),
+            });
+        }
+        // Another endpoint gets a session of its own.
+        app.show_endpoint_with("b.example", 5900, (String::new(), false));
+        let second = app.sessions.focused().unwrap();
+        assert_ne!(second, first);
+        assert_eq!(app.current_host(), "b.example");
+        assert!(app.sessions.get(second).unwrap().state.cert_prompt.is_none());
+        let asked = &app.sessions.get(first).unwrap().state;
+        assert_eq!(asked.host, "a.example");
+        assert!(asked.cert_prompt.is_some());
+        // The same endpoint shows the question again and does not retry
+        // under it, even with a saved password.
+        app.show_endpoint_with("a.example", 5900, ("pw".into(), true));
+        assert_eq!(app.sessions.focused(), Some(first));
+        assert!(app.sessions.get(first).unwrap().state.cert_prompt.is_some());
+        assert!(rx.try_recv().is_err());
+        // A new attempt drops the question of the one before.
+        app.with_session(first, |a| a.do_connect());
+        assert!(app.sessions.get(first).unwrap().state.cert_prompt.is_none());
+    }
+
+    #[test]
+    fn a_reused_form_forgets_the_vnc_file_of_the_endpoint_before() {
+        let (mut app, _rx) = idle_app("a.example", "5900", "");
+        let id = app.sessions.focused().unwrap();
+        let file = std::path::PathBuf::from("A.vnc");
+        app.sessions.get_mut(id).unwrap().state.current_vnc_path = Some(file.clone());
+        // The same endpoint keeps it.
+        app.show_endpoint_with("A.example", 5900, (String::new(), false));
+        assert_eq!(app.sessions.get(id).unwrap().state.current_vnc_path, Some(file));
+        // Another one does not: "Update A.vnc" would write B into it.
+        app.show_endpoint_with("b.example", 5900, (String::new(), false));
+        assert_eq!(app.sessions.focused(), Some(id));
+        assert_eq!(app.sessions.get(id).unwrap().state.current_vnc_path, None);
     }
 
     #[test]

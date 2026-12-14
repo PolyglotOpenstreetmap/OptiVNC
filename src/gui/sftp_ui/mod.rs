@@ -80,9 +80,12 @@ pub(super) struct Target {
     pub(super) account: Option<SftpAccount>,
     /// Id of the saved host it came from, if any.
     pub(super) host_id: Option<u64>,
-    /// Rule accounts found for the VNC endpoint, offered in the account
-    /// list while the form stays on this endpoint.
-    pub(super) suggested: Vec<SftpAccount>,
+    /// The VNC port the switch came from: the rules are asked for accounts
+    /// by it, to offer in the account list while the form stays on this
+    /// endpoint.
+    pub(super) source: Option<Port>,
+    /// A folder the link named: opened even in a tab that is reused.
+    pub(super) folder: Option<String>,
 }
 
 pub(super) struct Workspace {
@@ -153,6 +156,9 @@ impl Workspace {
             Some(id) => {
                 if let Some(session) = self.sessions.get_mut(id) {
                     session.state.associate(&target);
+                    if let Some(folder) = &target.folder {
+                        session.state.open_folder(folder);
+                    }
                 }
                 id
             }
@@ -403,8 +409,10 @@ struct Tab {
     /// Id of the saved host the form is associated with (picked, saved to,
     /// or passed by the VNC switch).
     selected_host: Option<u64>,
-    /// Rule accounts the VNC switch found for `host:port`.
-    suggestions: Option<(String, u16, Vec<SftpAccount>)>,
+    /// The SFTP endpoint a VNC switch filled in and the port the rules are
+    /// asked by for its accounts. They are looked up when shown, so they
+    /// follow the rules in use.
+    suggestions: Option<(String, u16, Port)>,
     /// The account's remote folder, opened after connecting.
     start_remote: String,
     /// The account's local folder, shown in the local pane.
@@ -503,8 +511,22 @@ impl Tab {
         if target.host_id.is_some() {
             self.selected_host = target.host_id;
         }
-        self.suggestions = (!target.suggested.is_empty())
-            .then(|| (target.host.clone(), target.port, target.suggested.clone()));
+        self.suggestions = target
+            .source
+            .map(|source| (target.host.clone(), target.port, source));
+    }
+
+    /// Show the remote folder a link named: now when connected, else once
+    /// the connection is there.
+    fn open_folder(&mut self, path: &str) {
+        self.start_remote = path.to_string();
+        self.remote_input = remote_start(path);
+        if let Some(profile) = &mut self.profile {
+            profile.remote = folder(path).into();
+        }
+        if self.connected {
+            self.list_remote(self.remote_input.clone());
+        }
     }
 
     /// The selected saved host, only while the form is on its SFTP
@@ -1051,10 +1073,9 @@ impl Tab {
     /// The saved host's accounts, then rule defaults it lacks, then a way to
     /// start a new one.
     fn account_combo(&mut self, ui: &mut Ui, ctx: &Context, env: &mut Env) {
-        let host = self
-            .selected_host
-            .and_then(|id| env.hosts.get_id(id))
-            .filter(|host| same_host(&host.host, &self.host));
+        // Only while the form is on the saved host's SFTP endpoint, port
+        // included: another port is another machine's accounts.
+        let host = self.selected_record(env.hosts, env.rules);
         let saved: Vec<SftpAccount> = host.map(|host| host.accounts.clone()).unwrap_or_default();
         let suggested: Vec<SftpAccount> = self
             .rule_suggestions(host, env.rules)
@@ -1110,10 +1131,10 @@ impl Tab {
         match (host, self.port.trim().parse::<u16>()) {
             (Some(host), _) => rule_accounts(rules, &host.host, Port::Vnc(host.vnc_port)),
             (None, Ok(port)) => match &self.suggestions {
-                Some((host, suggested_port, accounts))
+                Some((host, suggested_port, source))
                     if *suggested_port == port && same_host(host, &self.host) =>
                 {
-                    accounts.clone()
+                    rule_accounts(rules, host, *source)
                 }
                 _ => rule_accounts(rules, self.host.trim(), Port::Sftp(port)),
             },
@@ -1765,8 +1786,27 @@ mod tests {
             port,
             account: None,
             host_id: None,
-            suggested: Vec::new(),
+            source: None,
+            folder: None,
         }
+    }
+
+    #[test]
+    fn a_link_folder_is_opened_in_a_reused_tab() {
+        let ctx = Context::default();
+        let mut workspace = Workspace::new(None);
+        workspace.open(&ctx, target("box.example.com", 22));
+        let id = workspace.sessions.focused().unwrap();
+        workspace.sessions.get_mut(id).unwrap().state.remote_input = "/alpha".into();
+        let mut again = target("box.example.com", 22);
+        again.folder = Some("/beta".into());
+        workspace.open(&ctx, again);
+        assert_eq!(workspace.sessions.focused(), Some(id));
+        let tab = &workspace.sessions.get(id).unwrap().state;
+        assert_eq!((tab.remote_input.as_str(), tab.start_remote.as_str()), ("/beta", "/beta"));
+        // Without one, the tab stays where it is.
+        workspace.open(&ctx, target("box.example.com", 22));
+        assert_eq!(workspace.sessions.get(id).unwrap().state.remote_input, "/beta");
     }
 
     #[test]
@@ -1894,24 +1934,32 @@ mod tests {
         let id = workspace.sessions.focused().unwrap();
         let mut again = target("box.example.com", 22);
         again.host_id = Some(7);
-        again.suggested = vec![SftpAccount {
-            username: "tech".into(),
-            ..Default::default()
-        }];
+        // Switched from VNC on relay port 51234, which the rules map here.
+        again.source = Some(Port::Vnc(51234));
+        let rules = |username: &str| {
+            Rules::parse(&format!(
+                "[[rule]]\nname = \"Relay\"\nhosts = [\"box.example.com\"]\n\
+                 vnc_port = \"5####\"\nsftp_port = 22\n\
+                 [[rule.account]]\nusername = \"{username}\"\n"
+            ))
+            .unwrap()
+        };
         workspace.open(&ctx, again);
         assert_eq!(workspace.sessions.focused(), Some(id));
         let tab = &mut workspace.sessions.get_mut(id).unwrap().state;
         assert_eq!(tab.selected_host, Some(7));
         // The switch's suggestions are offered while the form stays there.
-        let names = |tab: &Tab| -> Vec<String> {
-            tab.rule_suggestions(None, &Rules::default())
+        let names = |tab: &Tab, rules: &Rules| -> Vec<String> {
+            tab.rule_suggestions(None, rules)
                 .into_iter()
                 .map(|a| a.username)
                 .collect()
         };
-        assert_eq!(names(tab), ["tech"]);
+        assert_eq!(names(tab, &rules("tech")), ["tech"]);
+        // Rules imported meanwhile are the ones asked.
+        assert_eq!(names(tab, &rules("admin")), ["admin"]);
         tab.port = "2222".into();
-        assert!(names(tab).is_empty());
+        assert!(names(tab, &rules("tech")).is_empty());
         tab.port = "22".into();
         // The association travels with the connected endpoint.
         tab.connected = true;
