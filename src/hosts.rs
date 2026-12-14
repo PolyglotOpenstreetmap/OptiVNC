@@ -406,6 +406,19 @@ impl HostList {
             .find(|profile| profile.sftp_address(host, sftp_port, rules).is_some())
     }
 
+    /// The saved host a `.vnc` file with this name belongs to: the first
+    /// one with an address that a rule's file-name marker points at (see
+    /// [`crate::rules::Rule::vnc_port_for_file`]).
+    pub fn find_for_vnc_file(&self, file_name: &str, rules: &Rules) -> Option<&HostProfile> {
+        rules.vnc_ports_for_file(file_name).find_map(|(rule, port)| {
+            self.hosts.iter().find(|profile| {
+                profile
+                    .addresses()
+                    .any(|address| address.vnc_port == port && rule.matches_host(&address.host))
+            })
+        })
+    }
+
     /// The SFTP port of the first saved address on the host name `host`.
     pub fn sftp_port_on(&self, host: &str, rules: &Rules) -> Option<u16> {
         self.hosts
@@ -1225,6 +1238,29 @@ remote_dir = "/"
         assert_eq!(tower.other_addresses.len(), 1);
         assert_eq!(tower.other_addresses[0].host, "relay.example.com");
         assert_eq!(list.hosts().len(), 2);
+    }
+
+    #[test]
+    fn a_vnc_file_name_finds_the_saved_host_its_number_points_at() {
+        let rules = Rules::parse(
+            "[[rule]]\nname = \"Relay\"\nhosts = [\"relay.example.com\"]\n\
+             vnc_port = \"5####\"\nvnc_file_marker = \"SN\"\n",
+        )
+        .unwrap();
+        let (mut list, id) = two_address_list();
+        let found = |list: &HostList, name: &str| {
+            list.find_for_vnc_file(name, &rules).map(|host| host.id)
+        };
+        assert_eq!(found(&list, "Tower SN1234.vnc"), Some(id));
+        assert_eq!(found(&list, "SN-9999.vnc"), None, "no such saved host");
+        assert_eq!(found(&list, "Tower.vnc"), None);
+        // The same port on a host the rule does not cover is another machine.
+        list.save_vnc("Elsewhere", "other.example.com", 59999);
+        assert_eq!(found(&list, "SN-9999.vnc"), None);
+        // Still found once the relay address is no longer the main one.
+        list.make_main_address(id, "10.1.2.3", 5900);
+        assert_eq!(found(&list, "Tower SN1234.vnc"), Some(id));
+        assert_eq!(list.find_for_vnc_file("Tower SN1234.vnc", &Rules::default()), None);
     }
 
     #[test]

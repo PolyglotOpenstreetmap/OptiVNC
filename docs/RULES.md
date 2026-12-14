@@ -52,6 +52,8 @@ Each `[[rule]]` has:
   case. `*` matches any run of characters, so `*.relay.example.net`
   matches `eu.relay.example.net` but not `relay.example.net`.
 - `vnc_port` and `sftp_port` (optional): port patterns, see below.
+- `vnc_file_marker` (optional): how the name of a `.vnc` file tells which
+  device it is for, see below.
 - `[[rule.account]]` entries (optional): `username`, an optional absolute
   `remote_dir` and an optional `local_dir`.
 
@@ -80,6 +82,42 @@ A pattern without `#` is a fixed port: `sftp_port = "2222"` (or
 
 For each direction the first rule whose hosts and source pattern match
 and which produces a port wins. Later rules can provide broader fallbacks.
+
+## Telling a device from the name of its `.vnc` file
+
+A `.vnc` file may hold another address of a device you already saved, for
+example its address on a private network while the saved host is its port
+on a relay. If the file's name carries the device's number, a rule can make
+the link:
+
+```toml
+[[rule]]
+name = "Example relay"
+hosts = ["relay.example.com"]
+vnc_port  = "5####"
+vnc_file_marker = "SN"
+```
+
+`vnc_file_marker` is the text that precedes the number in the file name. It
+is compared without regard to case, and separators (spaces, `-`, `_`, …)
+may sit between it and the number. The number goes into the `#`s of
+`vnc_port`, with leading zeros added or dropped to fit, so
+`Tower SN0306.vnc`, `sn-306.vnc` and `Device_SN_0306.vnc` all name VNC port
+50306.
+
+When such a file is opened and a saved host has that port on one of the
+rule's `hosts`:
+
+- that saved host is shown as selected, and the connection goes to the
+  address in the file;
+- once the connection succeeds, the file's address is added to the saved
+  host as [another address](SFTP.md#several-addresses-for-one-host), so it
+  shares the host's nickname and SFTP accounts. Nothing is added if the
+  connection fails or goes elsewhere.
+
+If no saved host has that port, the file opens as any other. The marker
+must be letters only, and the rule needs a `vnc_port` with `#`. A name with
+more digits than the pattern has `#`s names no device.
 
 ## Accounts
 

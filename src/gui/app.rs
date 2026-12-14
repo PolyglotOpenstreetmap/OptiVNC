@@ -87,6 +87,11 @@ pub struct VncSession {
     /// "save as .vnc file" update that same file instead of always prompting
     /// for a fresh location.
     current_vnc_path: Option<std::path::PathBuf>,
+    /// The saved host the name of the opened `.vnc` file points at (by the
+    /// rules' file-name marker), with the endpoint the file gave. Once a
+    /// connection to exactly that endpoint succeeds, it is recorded as
+    /// another address of that host.
+    vnc_file_host: Option<(u64, String, u16)>,
     // Drafts belong to the session that is editing or connecting.
     selected_connection: Option<String>,
     new_nickname: String,
@@ -173,6 +178,7 @@ impl VncSession {
             encrypted: false,
             cert_prompt: None,
             current_vnc_path: None,
+            vnc_file_host: None,
             selected_connection: None,
             new_nickname: String::new(),
             pending_save_connection: None,
@@ -213,6 +219,9 @@ pub struct OptiVncApp {
     /// by [`OptiVncApp::take_connections_dirty`], lets an embedding host
     /// re-import on the frame something actually changed, instead of polling.
     hosts: HostList,
+    /// The user's rules, for telling which saved host a `.vnc` file
+    /// belongs to from its name.
+    rules: Rules,
     /// Show "Open SFTP to this host"; only the standalone desktop app, which
     /// has an SFTP workspace to answer it, turns this on.
     sftp_switch: bool,
@@ -330,6 +339,7 @@ impl OptiVncApp {
         let auto_connect = stored_auto_connect || cli_auto_connect;
 
         let hosts = HostList::load(cc.storage, rules);
+        let vnc_file = initial.as_ref().and_then(|init| init.vnc_file.clone());
 
         // Only fire the stored auto-connect when keyring has a usable credential.
         // For CLI / file-association opens the user explicitly asked, so always fire.
@@ -348,6 +358,7 @@ impl OptiVncApp {
             encrypted: false,
             cert_prompt: None,
             current_vnc_path: None,
+            vnc_file_host: None,
             selected_connection: None,
             new_nickname: String::new(),
             pending_save_connection: None,
@@ -369,7 +380,63 @@ impl OptiVncApp {
             .storage
             .and_then(|s| eframe::get_value::<TlsPolicy>(s, "tls_policy"))
             .unwrap_or_default();
-        Self::assemble(s, hosts, tls_policy, auto_connect, connect_on_first_frame)
+        let mut app = Self::assemble(s, hosts, tls_policy, auto_connect, connect_on_first_frame);
+        app.rules = rules.clone();
+        if let Some(path) = vnc_file {
+            app.with_focused(|a| a.note_vnc_file(&path));
+        }
+        app
+    }
+
+    /// The rules changed (a file was imported).
+    pub(crate) fn set_rules(&mut self, rules: &Rules) {
+        self.rules = rules.clone();
+    }
+
+    /// The form was just filled from the `.vnc` file at `path`. When its
+    /// name points at a saved host that does not have the file's address
+    /// yet, show that host as selected and remember to add the address
+    /// once the connection succeeds.
+    fn note_vnc_file(&mut self, path: &std::path::Path) {
+        self.s.vnc_file_host = None;
+        let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+            return;
+        };
+        let Ok(port) = self.s.port_str.trim().parse::<u16>() else {
+            return;
+        };
+        let Some(host) = self.hosts.find_for_vnc_file(name, &self.rules) else {
+            return;
+        };
+        self.s.selected_connection = Some(host.nickname.clone());
+        if host.vnc_address(&self.s.host, port).is_none() {
+            self.s.status = format!(
+                "This file is for \"{}\"; its address is added to that host once connected",
+                host.nickname
+            );
+            self.s.vnc_file_host = Some((host.id, self.s.host.clone(), port));
+        }
+    }
+
+    /// After a successful connection to `host:port`: record it as another
+    /// address of the saved host the opened `.vnc` file belongs to.
+    fn adopt_vnc_file_address(&mut self, host: &str, port: u16) {
+        let Some((id, file_host, file_port)) = self.s.vnc_file_host.take() else {
+            return;
+        };
+        if file_port != port || !crate::hosts::same_host(&file_host, host) {
+            return;
+        }
+        let nickname = self.hosts.get_id(id).map(|host| host.nickname.clone());
+        match (self.hosts.add_address(id, host, port, None), nickname) {
+            (Ok(()), Some(nickname)) => {
+                self.s.selected_connection = Some(nickname.clone());
+                self.s.status
+                    .push_str(&format!("  ·  now an address of \"{nickname}\""));
+            }
+            (Err(error), _) => warn!("address from .vnc file not recorded: {error}"),
+            _ => {}
+        }
     }
 
     /// Build the app around its first session.
@@ -387,6 +454,7 @@ impl OptiVncApp {
             auto_connect,
             connect_on_first_frame,
             hosts,
+            rules: Rules::default(),
             sftp_switch: false,
             sftp_request: None,
             tls_policy,
@@ -513,6 +581,8 @@ impl OptiVncApp {
                     // password the keyring didn't already have (e.g. it was
                     // missing/stale and the user just typed the working one).
                     let port_num: u16 = self.s.port_str.parse().unwrap_or(0);
+                    let connected_host = self.s.host.clone();
+                    self.adopt_vnc_file_address(&connected_host, port_num);
                     let existing = self.hosts.find_vnc(&self.s.host, port_num);
                     self.s.pending_save_connection = match existing {
                         Some(c) if self.s.connecting_with_new_credential => {
@@ -854,9 +924,10 @@ impl OptiVncApp {
                                         if let Some(pw) = cfg.password {
                                             self.s.password = pw;
                                         }
-                                        self.s.current_vnc_path = Some(path);
                                         self.s.status =
                                             "Loaded .vnc file — click Connect to proceed".into();
+                                        self.note_vnc_file(&path);
+                                        self.s.current_vnc_path = Some(path);
                                     } else {
                                         self.s.status = "Could not parse .vnc file".into();
                                     }
@@ -1787,13 +1858,22 @@ impl OptiVncApp {
     /// handed over, with the password of a `.vnc` file if it had one. A
     /// session that had to be added for it (the focused one was in use)
     /// gets a window of its own. Returns whether it did.
-    pub(crate) fn show_launched(&mut self, host: &str, port: u16, password: Option<String>) -> bool {
+    pub(crate) fn show_launched(
+        &mut self,
+        host: &str,
+        port: u16,
+        password: Option<String>,
+        vnc_file: Option<&std::path::Path>,
+    ) -> bool {
         let before = self.sessions.ids();
         let credential = match password {
             Some(password) => (password, true),
             None => Self::keyring_lookup(host, &port.to_string()),
         };
         self.show_endpoint_with(host, port, credential);
+        if let Some(path) = vnc_file {
+            self.with_focused(|a| a.note_vnc_file(path));
+        }
         let added = self
             .sessions
             .ids()
@@ -2216,6 +2296,43 @@ mod session_tests {
         first.host = "a.example".into();
         first.port_str = "5900".into();
         OptiVncApp::assemble(first, HostList::default(), TlsPolicy::default(), false, false)
+    }
+
+    #[test]
+    fn a_vnc_file_named_for_a_saved_host_adds_its_address_once_connected() {
+        let mut app = app();
+        app.set_rules(
+            &Rules::parse(
+                "[[rule]]\nname = \"Relay\"\nhosts = [\"relay.example.com\"]\n\
+                 vnc_port = \"5####\"\nvnc_file_marker = \"SN\"\n",
+            )
+            .unwrap(),
+        );
+        app.hosts.save_vnc("Tower", "relay.example.com", 50306);
+        let file = std::path::Path::new("downloads/Tower SN0306.vnc");
+        app.with_focused(|a| {
+            a.s.host = "10.1.2.3".into();
+            a.s.port_str = "5900".into();
+            a.note_vnc_file(file);
+            assert_eq!(a.s.selected_connection.as_deref(), Some("Tower"));
+            // Connected somewhere else than the file said: nothing is added.
+            a.adopt_vnc_file_address("10.9.9.9", 5900);
+            assert_eq!(a.hosts.hosts()[0].other_addresses.len(), 0);
+            assert!(a.s.vnc_file_host.is_none());
+
+            a.note_vnc_file(file);
+            a.adopt_vnc_file_address("10.1.2.3", 5900);
+            assert_eq!(a.hosts.find_vnc("10.1.2.3", 5900).unwrap().nickname, "Tower");
+            assert_eq!(a.hosts.hosts().len(), 1);
+
+            // Already an address of that host: selected, nothing pending.
+            a.note_vnc_file(file);
+            assert!(a.s.vnc_file_host.is_none());
+            // A name that points at no saved host leaves everything alone.
+            a.s.selected_connection = None;
+            a.note_vnc_file(std::path::Path::new("SN9999.vnc"));
+            assert!(a.s.selected_connection.is_none() && a.s.vnc_file_host.is_none());
+        });
     }
 
     #[test]
