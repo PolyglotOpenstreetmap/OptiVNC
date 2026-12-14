@@ -10,6 +10,7 @@ pub mod macro_engine;
 #[cfg(feature = "macros")]
 pub mod ocr;
 pub mod modules;
+pub mod provided_hosts;
 pub mod rules;
 pub mod session_manager;
 pub mod single_instance;

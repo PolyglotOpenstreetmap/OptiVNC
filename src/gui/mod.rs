@@ -7,7 +7,7 @@ pub mod session_windows;
 mod sftp_ui;
 
 pub use app::OptiVncApp;
-pub use desktop::{modules_path, rules_path};
+pub use desktop::{hosts_path, modules_path, rules_path};
 
 /// Optional connection settings supplied at launch (e.g. from a `.vnc` file).
 #[derive(Debug, Clone)]
@@ -18,6 +18,9 @@ pub struct InitialSettings {
     /// If `true` the app will connect immediately without waiting for the user
     /// to click the Connect button.
     pub auto_connect: bool,
+    /// The `.vnc` file the settings came from, if any. Its name can tell
+    /// which saved host it belongs to (see `vnc_file_marker` in the rules).
+    pub vnc_file: Option<std::path::PathBuf>,
 }
 
 /// What the standalone program is started on.
@@ -47,6 +50,7 @@ pub fn launch_for(target: &str) -> Result<Launch, String> {
                     port: link.port.unwrap_or(crate::hosts::DEFAULT_VNC_PORT),
                     password: None,
                     auto_connect: true,
+                    vnc_file: None,
                 })
             })
             .ok_or_else(|| format!("Not a usable vnc:// link: {target}")),
@@ -60,6 +64,7 @@ pub fn launch_for(target: &str) -> Result<Launch, String> {
                 port: cfg.port,
                 password: cfg.password,
                 auto_connect: true, // opened on purpose → connect immediately
+                vnc_file: Some(std::path::PathBuf::from(target)),
             }))
         }
     }

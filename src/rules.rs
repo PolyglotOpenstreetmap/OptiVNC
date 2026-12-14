@@ -198,6 +198,32 @@ pub struct Rule {
     pub vnc_port: Option<PortPattern>,
     pub sftp_port: Option<PortPattern>,
     pub accounts: Vec<RuleAccount>,
+    /// Text that precedes a device's number in the name of its `.vnc`
+    /// file, lower case; see [`Rule::vnc_port_for_file`].
+    pub vnc_file_marker: Option<String>,
+}
+
+/// The number that follows `marker` (lower case) in `file_name`: the digits
+/// after the first occurrence of the marker that has any, compared without
+/// regard to case and with separators (anything but a letter or digit)
+/// allowed in between. "sn" finds 306 in `Tower SN0306.vnc`, `sn-306.vnc`
+/// and `Device_SN_0306 (copy).vnc`.
+fn number_after(marker: &str, file_name: &str) -> Option<String> {
+    let lower = file_name.to_ascii_lowercase();
+    let mut from = 0;
+    while let Some(found) = lower[from..].find(marker) {
+        let after = from + found + marker.len();
+        let digits: String = lower[after..]
+            .chars()
+            .skip_while(|c| !c.is_alphanumeric())
+            .take_while(char::is_ascii_digit)
+            .collect();
+        if !digits.is_empty() {
+            return Some(digits);
+        }
+        from = after;
+    }
+    None
 }
 
 /// Which of a host's ports a lookup starts from.
@@ -210,6 +236,24 @@ pub enum Port {
 impl Rule {
     pub fn matches_host(&self, host: &str) -> bool {
         self.hosts.iter().any(|pattern| pattern.matches(host))
+    }
+
+    /// The VNC port of the device a `.vnc` file with this name belongs to:
+    /// the number after [`Self::vnc_file_marker`] in the name, written into
+    /// the `#`s of `vnc_port` with leading zeros added or dropped to fit.
+    /// `None` without a marker, when the name has no such number, or when
+    /// the number has more digits than the pattern has `#`s.
+    pub fn vnc_port_for_file(&self, file_name: &str) -> Option<u16> {
+        let pattern = self.vnc_port.as_ref()?;
+        let number = number_after(self.vnc_file_marker.as_deref()?, file_name)?;
+        let number = number.trim_start_matches('0');
+        if number.len() > pattern.captures {
+            return None;
+        }
+        let digits: Vec<char> = format!("{number:0>width$}", width = pattern.captures)
+            .chars()
+            .collect();
+        pattern.fill(&digits)
     }
 
     /// Whether `port` fits this rule's pattern for its kind. An omitted
@@ -266,6 +310,8 @@ struct RawRule {
     vnc_port: Option<RawPort>,
     #[serde(default)]
     sftp_port: Option<RawPort>,
+    #[serde(default)]
+    vnc_file_marker: Option<String>,
     #[serde(default)]
     account: Vec<RawAccount>,
 }
@@ -380,6 +426,17 @@ impl Rules {
             .find_map(|rule| rule.map(port).map(|mapped| (mapped, rule)))
     }
 
+    /// The VNC endpoints a `.vnc` file with this name may belong to: each
+    /// rule whose marker finds a number in the name, with the port it gives.
+    pub fn vnc_ports_for_file<'a>(
+        &'a self,
+        file_name: &'a str,
+    ) -> impl Iterator<Item = (&'a Rule, u16)> + 'a {
+        self.rules
+            .iter()
+            .filter_map(move |rule| rule.vnc_port_for_file(file_name).map(|port| (rule, port)))
+    }
+
     /// The first rule matching `host` and `port` that offers accounts.
     pub fn accounts_for(&self, host: &str, port: Port) -> Option<&Rule> {
         self.rules
@@ -448,6 +505,23 @@ fn validate(raw: RawRule) -> Result<Rule, String> {
             vnc.text, vnc.captures, sftp.text, sftp.captures
         ));
     }
+    let vnc_file_marker = raw
+        .vnc_file_marker
+        .map(|marker| {
+            let marker = marker.trim().to_ascii_lowercase();
+            if marker.is_empty() || !marker.chars().all(|c| c.is_ascii_alphabetic()) {
+                return Err(format!(
+                    "vnc_file_marker \"{marker}\" must be letters only, such as \"SN\""
+                ));
+            }
+            if vnc_port.as_ref().is_none_or(PortPattern::is_fixed) {
+                return Err(
+                    "vnc_file_marker needs a vnc_port with '#' for the number to go into".into(),
+                );
+            }
+            Ok(marker)
+        })
+        .transpose()?;
     let accounts = raw
         .account
         .into_iter()
@@ -487,7 +561,60 @@ fn validate(raw: RawRule) -> Result<Rule, String> {
         vnc_port,
         sftp_port,
         accounts,
+        vnc_file_marker,
     })
+}
+
+#[cfg(test)]
+mod vnc_file_tests {
+    use super::*;
+
+    fn relay() -> Rules {
+        Rules::parse(
+            "[[rule]]\nname = \"Relay\"\nhosts = [\"relay.example.com\"]\n\
+             vnc_port = \"5####\"\nsftp_port = \"4####\"\nvnc_file_marker = \"SN\"\n",
+        )
+        .unwrap()
+    }
+
+    fn port(name: &str) -> Option<u16> {
+        relay().vnc_ports_for_file(name).map(|(_, port)| port).next()
+    }
+
+    #[test]
+    fn the_number_after_the_marker_gives_the_vnc_port() {
+        assert_eq!(port("Tower SN0306.vnc"), Some(50306));
+        assert_eq!(port("sn-306.vnc"), Some(50306));
+        assert_eq!(port("Device_SN_3078 (copy).vnc"), Some(53078));
+        assert_eq!(port("SN 00306.vnc"), Some(50306), "extra leading zeros drop");
+        // The first marker that is followed by a number counts.
+        assert_eq!(port("Snowhill church sn12.vnc"), Some(50012));
+        assert_eq!(port("Ünïcode SN7.vnc"), Some(50007));
+    }
+
+    #[test]
+    fn names_without_a_usable_number_identify_nothing() {
+        assert_eq!(port("Tower.vnc"), None);
+        assert_eq!(port("SN.vnc"), None);
+        assert_eq!(port("SNX12.vnc"), None, "letters are not separators");
+        assert_eq!(port("SN123456.vnc"), None, "more digits than the port holds");
+        assert_eq!(port("306.vnc"), None);
+        assert_eq!(Rules::default().vnc_ports_for_file("SN0306.vnc").count(), 0);
+    }
+
+    #[test]
+    fn a_marker_is_letters_and_needs_a_port_to_fill() {
+        let rule = |extra: &str| {
+            Rules::parse(&format!(
+                "[[rule]]\nname = \"R\"\nhosts = [\"*\"]\n{extra}\n"
+            ))
+        };
+        assert!(rule("vnc_port = \"5####\"\nvnc_file_marker = \"S N\"").is_err());
+        assert!(rule("vnc_port = \"5####\"\nvnc_file_marker = \"\"").is_err());
+        assert!(rule("vnc_port = 5900\nvnc_file_marker = \"SN\"").is_err());
+        assert!(rule("vnc_file_marker = \"SN\"").is_err());
+        assert!(rule("vnc_port = \"5####\"\nvnc_file_marker = \"sn\"").is_ok());
+    }
 }
 
 #[cfg(test)]
