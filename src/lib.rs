@@ -4,6 +4,7 @@ pub mod connections;
 pub mod gui;
 pub mod hosts;
 pub mod keyring_pins;
+pub mod launch;
 #[cfg(feature = "macros")]
 pub mod macro_engine;
 #[cfg(feature = "macros")]

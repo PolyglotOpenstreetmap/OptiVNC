@@ -37,9 +37,17 @@ struct Cli {
     #[arg(short, long, default_value_t = 3)]
     retries: u32,
 
-    /// Open a `.vnc` configuration file in the GUI (used by file association)
-    #[arg(value_name = "VNC_FILE")]
-    vnc_file: Option<String>,
+    /// Open the GUI on a `.vnc` configuration file, a `vnc://host[:port]`
+    /// link or an `sftp://[user@]host[:port][/folder]` link (used by the
+    /// file and link associations). Links carry no password.
+    #[arg(value_name = "TARGET")]
+    target: Option<String>,
+
+    /// Make this program open `.vnc` files and `vnc://` and `sftp://` links
+    /// for the current user, then exit
+    #[cfg(target_os = "windows")]
+    #[arg(long)]
+    register: bool,
 
     /// Subcommand — omit to launch the GUI
     #[command(subcommand)]
@@ -60,6 +68,39 @@ impl From<TlsArg> for TlsPolicy {
             TlsArg::Off => TlsPolicy::Off,
             TlsArg::Prefer => TlsPolicy::Prefer,
             TlsArg::Require => TlsPolicy::Require,
+        }
+    }
+}
+
+/// What the GUI starts on for the command-line `target`. `Err` when it
+/// names a link or file that cannot be used.
+fn launch_for(target: &str) -> Result<gui::Launch, String> {
+    let scheme = target.split_once("://").map(|(scheme, _)| scheme.to_ascii_lowercase());
+    match scheme.as_deref() {
+        Some("sftp") => optivnc::launch::parse_sftp_url(target)
+            .map(gui::Launch::Sftp)
+            .ok_or_else(|| format!("Not a usable sftp:// link: {target}")),
+        Some("vnc") => optivnc::launch::parse_vnc_url(target)
+            .map(|link| {
+                gui::Launch::Vnc(gui::InitialSettings {
+                    host: link.host,
+                    port: link.port.unwrap_or(optivnc::hosts::DEFAULT_VNC_PORT),
+                    password: None,
+                    auto_connect: true,
+                })
+            })
+            .ok_or_else(|| format!("Not a usable vnc:// link: {target}")),
+        _ => {
+            let content = std::fs::read_to_string(target)
+                .map_err(|e| format!("Cannot read {target}: {e}"))?;
+            let cfg = vnc_file::parse_vnc_file(&content)
+                .ok_or_else(|| format!("{target} is not a .vnc file"))?;
+            Ok(gui::Launch::Vnc(gui::InitialSettings {
+                host: cfg.host,
+                port: cfg.port,
+                password: cfg.password,
+                auto_connect: true, // opened on purpose → connect immediately
+            }))
         }
     }
 }
@@ -98,22 +139,19 @@ fn main() -> anyhow::Result<()> {
     match cli.command {
         // ── GUI mode (default) ────────────────────────────────────────────────
         None => {
-            // If a .vnc file was given (e.g. via file-association double-click),
-            // parse it and pass the settings to the GUI so it can pre-fill and
-            // optionally auto-connect.
-            let initial = cli.vnc_file.and_then(|path| {
-                let content = std::fs::read_to_string(&path)
-                    .map_err(|e| eprintln!("Cannot read {path}: {e}"))
-                    .ok()?;
-                let cfg = vnc_file::parse_vnc_file(&content)?;
-                Some(gui::InitialSettings {
-                    host: cfg.host,
-                    port: cfg.port,
-                    password: cfg.password,
-                    auto_connect: true, // open-via-file-association → connect immediately
-                })
+            #[cfg(target_os = "windows")]
+            if cli.register {
+                optivnc::launch::register_associations().map_err(anyhow::Error::msg)?;
+                println!("Registered .vnc files and vnc:// and sftp:// links.");
+                return Ok(());
+            }
+            // A .vnc file or a link (e.g. from a double-click or another
+            // program): start on it. One that cannot be used is reported and
+            // the GUI opens as usual.
+            let launch = cli.target.and_then(|target| {
+                launch_for(&target).map_err(|error| eprintln!("{error}")).ok()
             });
-            gui::run(initial)
+            gui::run(launch)
         }
 
         // ── Headless / scripting mode ─────────────────────────────────────────

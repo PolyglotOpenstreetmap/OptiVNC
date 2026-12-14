@@ -2,8 +2,11 @@ use std::path::{Path, PathBuf};
 
 use egui::RichText;
 
-use super::{APP_ID, InitialSettings, OptiVncApp, sftp_ui};
-use crate::hosts::{DEFAULT_SFTP_PORT, DEFAULT_VNC_PORT, HostList, rule_accounts, same_host};
+use super::{APP_ID, Launch, OptiVncApp, sftp_ui};
+use crate::hosts::{
+    DEFAULT_SFTP_PORT, DEFAULT_VNC_PORT, HostList, SftpAccount, rule_accounts, same_host,
+};
+use crate::launch::SftpLaunch;
 use crate::rules::{Port, RULES_FILE, Rules};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -24,6 +27,59 @@ pub(super) struct DesktopApp {
     rules_status: Option<(String, bool)>,
     /// A validated file waiting for confirmation to replace the current one.
     rules_replace: Option<PathBuf>,
+    /// The `sftp://` link the program was started on, opened on the first
+    /// frame (opening needs the egui context).
+    pending_sftp: Option<sftp_ui::Target>,
+    /// Outcome of the last "Register links" click, and whether it failed.
+    #[cfg(target_os = "windows")]
+    register_status: Option<(String, bool)>,
+}
+
+/// Where an `sftp://` link goes. The port is the link's, else the SFTP port
+/// of the saved host with that name, else 22. The account is the link's
+/// user with the folders the saved host or the rules know for it, else the
+/// first known account; a path in the link replaces its remote folder.
+fn launch_target(hosts: &HostList, rules: &Rules, launch: &SftpLaunch) -> sftp_ui::Target {
+    let port = launch
+        .port
+        .or_else(|| {
+            hosts
+                .hosts()
+                .iter()
+                .find(|profile| same_host(&profile.host, &launch.host))
+                .map(|profile| profile.effective_sftp_port(rules))
+        })
+        .unwrap_or(DEFAULT_SFTP_PORT);
+    let profile = hosts.find_sftp(&launch.host, port, rules);
+    let suggested = rule_accounts(rules, &launch.host, Port::Sftp(port));
+    let known = match profile {
+        Some(profile) if !profile.accounts.is_empty() => profile.accounts.clone(),
+        _ => suggested.clone(),
+    };
+    let mut account = match &launch.username {
+        Some(username) => Some(
+            known
+                .iter()
+                .chain(&suggested)
+                .find(|account| account.username == *username)
+                .cloned()
+                .unwrap_or_else(|| SftpAccount {
+                    username: username.clone(),
+                    ..SftpAccount::default()
+                }),
+        ),
+        None => known.first().cloned(),
+    };
+    if let Some(path) = &launch.path {
+        account.get_or_insert_with(SftpAccount::default).remote_dir = path.clone();
+    }
+    sftp_ui::Target {
+        host: launch.host.clone(),
+        port,
+        account,
+        host_id: profile.map(|profile| profile.id),
+        suggested,
+    }
 }
 
 /// `rules.toml` in the folder eframe keeps OptiVNC's settings in.
@@ -100,19 +156,70 @@ fn vnc_endpoint(hosts: &HostList, rules: &Rules, sftp: &sftp_ui::Endpoint) -> (S
 }
 
 impl DesktopApp {
-    pub(super) fn new(cc: &eframe::CreationContext<'_>, initial: Option<InitialSettings>) -> Self {
+    pub(super) fn new(cc: &eframe::CreationContext<'_>, launch: Option<Launch>) -> Self {
         let rules_path = rules_path();
         let (rules, rules_status) = load_rules(rules_path.as_deref());
+        let (initial, sftp_launch) = match launch {
+            Some(Launch::Vnc(initial)) => (Some(initial), None),
+            Some(Launch::Sftp(launch)) => (None, Some(launch)),
+            None => (None, None),
+        };
         let mut vnc = OptiVncApp::with_rules(cc, initial, &rules);
         vnc.enable_sftp_switch();
+        let pending_sftp = sftp_launch.map(|launch| launch_target(vnc.hosts(), &rules, &launch));
+        if pending_sftp.is_some() {
+            // Started for SFTP: leave the VNC host of the last run alone.
+            vnc.skip_startup_connect();
+        }
         Self {
             sftp: sftp_ui::Workspace::new(cc.storage),
             vnc,
-            workspace: Workspace::Vnc,
+            workspace: if pending_sftp.is_some() {
+                Workspace::Sftp
+            } else {
+                Workspace::Vnc
+            },
             rules,
             rules_path,
             rules_status,
             rules_replace: None,
+            pending_sftp,
+            #[cfg(target_os = "windows")]
+            register_status: None,
+        }
+    }
+
+    /// "Register links": make this program open `.vnc` files and `vnc://`
+    /// and `sftp://` links.
+    #[cfg(target_os = "windows")]
+    fn register_controls(&mut self, ui: &mut egui::Ui) {
+        if ui
+            .button("🔗 Register links")
+            .on_hover_text(
+                "Open .vnc files and vnc:// and sftp:// links with this copy of OptiVNC \
+                 (for your Windows account only)",
+            )
+            .clicked()
+        {
+            self.register_status = Some(match crate::launch::register_associations() {
+                Ok(()) => (
+                    ".vnc files and vnc:// and sftp:// links now open with OptiVNC".into(),
+                    false,
+                ),
+                Err(error) => (format!("Registration failed: {error}"), true),
+            });
+        }
+        if let Some((message, failed)) = &self.register_status {
+            let text = RichText::new(message);
+            ui.add(
+                egui::Label::new(if *failed {
+                    text.color(ui.visuals().error_fg_color)
+                } else {
+                    text.weak()
+                })
+                .truncate(),
+            )
+            .on_hover_text(message);
         }
     }
 
@@ -263,10 +370,18 @@ impl eframe::App for DesktopApp {
                 ui.selectable_value(&mut self.workspace, Workspace::Sftp, "SFTP");
                 ui.separator();
                 self.rules_controls(ui);
+                #[cfg(target_os = "windows")]
+                {
+                    ui.separator();
+                    self.register_controls(ui);
+                }
             });
         });
 
         let ctx = ui.ctx().clone();
+        if let Some(target) = self.pending_sftp.take() {
+            self.sftp.open(&ctx, target);
+        }
         if self.workspace != before {
             self.switched(&ctx, self.workspace);
         }
@@ -329,6 +444,55 @@ remote_dir = "/"
             remote_dir: "/srv".into(),
             local_dir: String::new(),
         }
+    }
+
+    fn link(url: &str) -> SftpLaunch {
+        crate::launch::parse_sftp_url(url).unwrap()
+    }
+
+    #[test]
+    fn a_link_takes_port_and_folders_from_the_saved_host() {
+        let mut office = HostProfile::new("Office", "box.example.com", 5900);
+        office.sftp_port = Some(2222);
+        office.accounts = vec![account("alice"), account("bob")];
+        let hosts = HostList::from_hosts(vec![office]);
+        let target = launch_target(&hosts, &rules(), &link("sftp://bob@BOX.example.com"));
+        assert_eq!(target.port, 2222);
+        assert_eq!(target.account, Some(account("bob")));
+        assert_eq!(target.host_id, Some(hosts.get("Office").unwrap().id));
+        // No user in the link: the host's first account.
+        let target = launch_target(&hosts, &rules(), &link("sftp://box.example.com"));
+        assert_eq!(target.account, Some(account("alice")));
+    }
+
+    #[test]
+    fn a_link_to_an_unsaved_host_uses_the_rules() {
+        let hosts = HostList::from_hosts(Vec::new());
+        let target =
+            launch_target(&hosts, &rules(), &link("sftp://user@relay.example.com:41234"));
+        assert_eq!(target.port, 41234);
+        assert_eq!(target.host_id, None);
+        let found = target.account.unwrap();
+        assert_eq!((found.username.as_str(), found.remote_dir.as_str()), ("user", "/"));
+        assert_eq!(target.suggested.len(), 1);
+    }
+
+    #[test]
+    fn a_path_in_the_link_replaces_the_remote_folder() {
+        let hosts = HostList::from_hosts(Vec::new());
+        let target = launch_target(
+            &hosts,
+            &rules(),
+            &link("sftp://user@relay.example.com:41234/home/user/Music"),
+        );
+        assert_eq!(target.account.unwrap().remote_dir, "/home/user/Music");
+        // An unknown user, and no user at all, still open the path.
+        let target = launch_target(&hosts, &rules(), &link("sftp://x@other.example.com/srv"));
+        let found = target.account.unwrap();
+        assert_eq!((found.username.as_str(), found.remote_dir.as_str()), ("x", "/srv"));
+        assert_eq!(target.port, DEFAULT_SFTP_PORT);
+        let target = launch_target(&hosts, &rules(), &link("sftp://other.example.com/srv"));
+        assert_eq!(target.account.unwrap().remote_dir, "/srv");
     }
 
     #[test]

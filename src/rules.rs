@@ -164,6 +164,25 @@ pub struct RuleAccount {
     pub username: String,
     /// Absolute remote folder to open; empty means `/`.
     pub remote_dir: String,
+    /// Local folder to show next to it, as written in the file (see
+    /// [`expand_home`]); empty keeps the current one.
+    pub local_dir: String,
+}
+
+/// `dir` with a leading `~` replaced by the user's home folder, so one rules
+/// file can serve several people. Unchanged when it has no such prefix or
+/// the home folder is unknown.
+pub fn expand_home(dir: &str) -> String {
+    let rest = match dir.strip_prefix('~') {
+        Some(rest) if rest.is_empty() || rest.starts_with(['/', '\\']) => rest,
+        _ => return dir.to_string(),
+    };
+    let home = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
+        .filter(|home| !home.is_empty());
+    match home {
+        Some(home) => format!("{}{rest}", home.to_string_lossy()),
+        None => dir.to_string(),
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -268,6 +287,8 @@ struct RawAccount {
     username: String,
     #[serde(default)]
     remote_dir: String,
+    #[serde(default)]
+    local_dir: String,
 }
 
 impl Rules {
@@ -438,9 +459,18 @@ fn validate(raw: RawRule) -> Result<Rule, String> {
                     "account \"{username}\": remote_dir \"{remote_dir}\" must start with /"
                 ));
             }
+            let local_dir = account.local_dir.trim().to_string();
+            let in_home =
+                local_dir == "~" || local_dir.starts_with("~/") || local_dir.starts_with("~\\");
+            if !local_dir.is_empty() && !in_home && !Path::new(&local_dir).is_absolute() {
+                return Err(format!(
+                    "account \"{username}\": local_dir \"{local_dir}\" must be a full path or start with ~/"
+                ));
+            }
             Ok(RuleAccount {
                 username,
                 remote_dir,
+                local_dir,
             })
         })
         .collect::<Result<_, String>>()?;
@@ -473,6 +503,38 @@ remote_dir = "/home/technician"
 
     fn example() -> Rules {
         Rules::parse(EXAMPLE).expect("example parses")
+    }
+
+    #[test]
+    fn accounts_may_name_a_local_folder() {
+        let home = if cfg!(windows) { "C:\\Users\\me" } else { "/home/me" };
+        let text = format!(
+            "[[rule]]\nname = \"A\"\nhosts = [\"x.example.com\"]\n\
+             [[rule.account]]\nusername = \"u\"\nlocal_dir = '~/Devices'\n\
+             [[rule.account]]\nusername = \"v\"\nlocal_dir = '{home}'\n\
+             [[rule.account]]\nusername = \"w\"\n"
+        );
+        let rules = Rules::parse(&text).expect("parses");
+        let accounts = &rules.accounts_for("x.example.com", Port::Sftp(22)).unwrap().accounts;
+        assert_eq!(accounts[0].local_dir, "~/Devices");
+        assert_eq!(accounts[1].local_dir, home);
+        assert_eq!(accounts[2].local_dir, "");
+    }
+
+    #[test]
+    fn a_relative_local_folder_is_refused() {
+        let text = "[[rule]]\nname = \"A\"\nhosts = [\"x.example.com\"]\n[[rule.account]]\nusername = \"u\"\nlocal_dir = \"Devices\"\n";
+        let error = Rules::parse(text).unwrap_err();
+        assert!(error.contains("local_dir"), "{error}");
+        let text = text.replace("Devices", "~other/Devices");
+        assert!(Rules::parse(&text).is_err());
+    }
+
+    #[test]
+    fn only_a_leading_tilde_names_the_home_folder() {
+        assert_eq!(expand_home("/srv/~x"), "/srv/~x");
+        assert_eq!(expand_home("~other/x"), "~other/x");
+        assert_eq!(expand_home(""), "");
     }
 
     #[test]

@@ -38,6 +38,7 @@ sftp_port = "4####"
 [[rule.account]]
 username = "user"
 remote_dir = "/"
+local_dir = "~/Documents/Devices"
 
 [[rule.account]]
 username = "technician"
@@ -51,8 +52,8 @@ Each `[[rule]]` has:
   case. `*` matches any run of characters, so `*.relay.example.net`
   matches `eu.relay.example.net` but not `relay.example.net`.
 - `vnc_port` and `sftp_port` (optional): port patterns, see below.
-- `[[rule.account]]` entries (optional): `username` and an optional
-  absolute `remote_dir`.
+- `[[rule.account]]` entries (optional): `username`, an optional absolute
+  `remote_dir` and an optional `local_dir`.
 
 Unknown keys are errors, so a misspelled key is reported instead of being
 ignored.
@@ -88,6 +89,13 @@ matches the host and the VNC port (when that rule has a VNC pattern).
 The first account is filled in; the others appear in the account list,
 marked "from rules", for as long as the form stays on that server and SFTP
 port. Saving such an account stores it on the host.
+
+An account's `remote_dir` is the remote folder opened after connecting
+(blank means `/`) and its `local_dir` the folder shown in the local pane
+(blank keeps the current one). `local_dir` is a full path, or starts with
+`~/` for a folder in your home folder, so one rules file can be shared
+between people. Folders saved with an account on a host take precedence
+over the rule's.
 
 If you type an unsaved server and port in the SFTP form yourself, the
 account list offers the accounts of the first rule that matches the host

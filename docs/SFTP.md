@@ -138,3 +138,29 @@ The [mobile app](../mobile/README.md) provides Local and Remote views. It
 imports picked files into app-owned storage and uses the platform share
 sheet to export downloads. It stores verified fingerprints and opt-in
 passwords in Android or iOS secure storage.
+
+## Starting OptiVNC on a host
+
+OptiVNC can be started directly on a host, by other programs or from a
+link:
+
+    optivnc sftp://technician@relay.example.com:41234/home/technician
+    optivnc vnc://relay.example.com:51234
+    optivnc office.vnc
+
+- `sftp://[user@]host[:port][/folder]` opens the SFTP workspace. Without a
+  port, the SFTP port of the saved host with that name is used, else 22.
+  The user's folders come from the saved host, else from the
+  [rules](RULES.md); a folder in the link replaces the remote folder. Without
+  a user, the host's first account is filled in. OptiVNC connects at once
+  when a password is saved for the account and asks for it otherwise.
+- `vnc://host[:port]` opens the VNC workspace and connects, with the saved
+  password for that host and port when there is one.
+- A `.vnc` file opens the VNC workspace on the host it names.
+
+Links never carry a password; one written as `user:password@` is ignored.
+
+On Windows, **Register links** in the top bar (or `optivnc --register`)
+makes this copy of OptiVNC open `.vnc` files and `vnc://` and `sftp://`
+links for your account, so they can be clicked in a browser, a document or
+the Run box. Each start opens its own window.

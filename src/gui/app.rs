@@ -1673,6 +1673,12 @@ impl OptiVncApp {
         &mut self.hosts
     }
 
+    /// Do not connect to the last used host on the first frame: the program
+    /// was started for something else.
+    pub(crate) fn skip_startup_connect(&mut self) {
+        self.connect_on_first_frame = false;
+    }
+
     /// Offer "Open SFTP to this host" on connected sessions.
     pub(crate) fn enable_sftp_switch(&mut self) {
         self.sftp_switch = true;

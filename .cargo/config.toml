@@ -1,0 +1,4 @@
+# aws-lc-sys (pulled in by russh) otherwise needs NASM installed to build on
+# Windows; its prebuilt objects make a plain `cargo build` work there.
+[env]
+AWS_LC_SYS_PREBUILT_NASM = "1"

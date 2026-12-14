@@ -19,10 +19,19 @@ pub struct InitialSettings {
     pub auto_connect: bool,
 }
 
+/// What the standalone program is started on.
+#[derive(Debug, Clone)]
+pub enum Launch {
+    /// A `.vnc` file or `vnc://` link: the VNC workspace, connecting.
+    Vnc(InitialSettings),
+    /// An `sftp://` link: the SFTP workspace on that host.
+    Sftp(crate::launch::SftpLaunch),
+}
+
 /// eframe app id: names the settings folder (and with it `rules.toml`).
 pub(crate) const APP_ID: &str = "OptiVNC";
 
-pub fn run(initial: Option<InitialSettings>) -> anyhow::Result<()> {
+pub fn run(launch: Option<Launch>) -> anyhow::Result<()> {
     crate::keyring_pins::install();
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
@@ -34,7 +43,7 @@ pub fn run(initial: Option<InitialSettings>) -> anyhow::Result<()> {
     eframe::run_native(
         APP_ID,
         options,
-        Box::new(move |cc| Ok(Box::new(desktop::DesktopApp::new(cc, initial)))),
+        Box::new(move |cc| Ok(Box::new(desktop::DesktopApp::new(cc, launch)))),
     )
     .map_err(|e| anyhow::anyhow!("eframe error: {e}"))
 }
