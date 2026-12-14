@@ -102,6 +102,14 @@ jobs:
           # The codegen lists the trait functions it skips in an unstable
           # order; that comment is not part of the bindings.
           git diff --exit-code -I '^// These function are ignored because'
+          # A generated file that is not committed (new, or deleted from the
+          # tree and written again here) does not show in the diff.
+          untracked=$(git ls-files --others --exclude-standard -- mobile/lib/src/rust crates/optivnc_ffi/src/frb_generated.rs)
+          if [ -n "$untracked" ]; then
+            echo "Generated bindings that are not committed:"
+            echo "$untracked"
+            exit 1
+          fi
 
   android:
     name: Android APK

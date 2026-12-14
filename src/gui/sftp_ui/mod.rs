@@ -413,7 +413,7 @@ struct Tab {
     /// "Open VNC to this host" was clicked; the workspace collects it.
     vnc_request: bool,
     /// Id and nickname of the saved host a delete prompt shows.
-    pending_delete: Option<(u64, String)>,
+    pending_delete: Option<crate::hosts::ShownHost>,
     trust_request: Option<String>,
     /// Saved and presented fingerprints of a server whose key changed.
     key_change: Option<(String, String)>,
@@ -784,7 +784,7 @@ impl Tab {
                     self.activity = None;
                     if let Err(error) = self.remember_password() {
                         self.set_notice(
-                            format!("Connected. Could not store password: {error}"),
+                            format!("Connected. Could not update the saved password: {error}"),
                             true,
                         );
                     } else {
@@ -848,13 +848,20 @@ impl Tab {
         }
     }
 
+    /// Store the password this connection used, or, with "Remember
+    /// password" cleared, remove the one stored for this login earlier.
     fn remember_password(&self) -> Result<(), keyring::Error> {
+        let Some(profile) = &self.profile else {
+            return Ok(());
+        };
+        let entry = profile.credential_entry()?;
         if self.remember {
-            if let Some(profile) = &self.profile {
-                profile.credential_entry()?.set_password(&self.password)?;
-            }
+            return entry.set_password(&self.password);
         }
-        Ok(())
+        match entry.delete_credential() {
+            Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
+            Err(error) => Err(error),
+        }
     }
 
     fn profile_controls(&mut self, ui: &mut Ui, env: &mut Env) {
@@ -924,8 +931,9 @@ impl Tab {
             let selected = self
                 .selected_host
                 .and_then(|id| env.hosts.get_id(id))
-                .map(|host| (host.id, host.nickname.clone()));
-            if let Some((host_id, nickname)) = selected {
+                .map(HostProfile::shown);
+            if let Some(shown) = selected {
+                let (host_id, nickname) = (shown.id, shown.nickname.clone());
                 let has_account = self
                     .selected_record(env.hosts, env.rules)
                     .is_some_and(|host| host.account(self.username.trim()).is_some());
@@ -945,7 +953,7 @@ impl Tab {
                     .on_hover_text("Delete this host from the VNC and SFTP lists")
                     .clicked()
                 {
-                    self.pending_delete = Some((host_id, nickname));
+                    self.pending_delete = Some(shown);
                 }
             }
             if self.connected
@@ -1116,10 +1124,11 @@ impl Tab {
     /// Delete exactly the host the prompt showed, or nothing if it was
     /// replaced, renamed or removed in the meantime.
     fn confirm_delete(&mut self, hosts: &mut HostList) {
-        let Some((host_id, nickname)) = self.pending_delete.take() else {
+        let Some(shown) = self.pending_delete.take() else {
             return;
         };
-        if hosts.remove_exact(host_id, &nickname).is_some() {
+        let (host_id, nickname) = (shown.id, shown.nickname.clone());
+        if hosts.remove_exact(&shown).is_some() {
             self.set_notice(format!("Deleted \"{nickname}\"."), false);
             if self.selected_host == Some(host_id) {
                 self.selected_host = None;
@@ -1503,7 +1512,7 @@ impl Tab {
                 self.confirmation = None;
             }
         }
-        if let Some((_, nickname)) = self.pending_delete.clone() {
+        if let Some(nickname) = self.pending_delete.as_ref().map(|shown| shown.nickname.clone()) {
             let mut delete = false;
             let response = egui::Modal::new(Id::unique(("sftp_delete_host", id))).show(ctx, |ui| {
                 ui.heading("Delete host?");
@@ -1939,10 +1948,10 @@ mod tests {
     #[test]
     fn delete_prompt_removes_only_the_record_it_showed() {
         let mut hosts = HostList::from_hosts(vec![HostProfile::new("A", "a.example.com", 5900)]);
-        let shown = hosts.get("A").unwrap().id;
+        let shown = hosts.get("A").unwrap().shown();
         let mut tab = Tab::new();
-        tab.selected_host = Some(shown);
-        tab.pending_delete = Some((shown, "A".into()));
+        tab.selected_host = Some(shown.id);
+        tab.pending_delete = Some(shown);
         // Replaced meanwhile by another record under the same nickname.
         hosts.remove("A");
         hosts.save_vnc("A", "other.example.com", 5900);
@@ -1950,9 +1959,9 @@ mod tests {
         assert_eq!(hosts.hosts().len(), 1);
         assert!(tab.error && tab.pending_delete.is_none());
         // The record shown is deleted.
-        let current = hosts.get("A").unwrap().id;
-        tab.selected_host = Some(current);
-        tab.pending_delete = Some((current, "A".into()));
+        let current = hosts.get("A").unwrap().shown();
+        tab.selected_host = Some(current.id);
+        tab.pending_delete = Some(current);
         tab.confirm_delete(&mut hosts);
         assert!(hosts.is_empty());
         assert_eq!(tab.selected_host, None);

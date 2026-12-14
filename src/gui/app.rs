@@ -98,7 +98,7 @@ pub struct VncSession {
     pending_save_connection: Option<SaveConnectionPrompt>,
     pending_overwrite: Option<PendingOverwrite>,
     /// Id and nickname of the saved host a delete prompt shows.
-    pending_delete: Option<(u64, String)>,
+    pending_delete: Option<crate::hosts::ShownHost>,
 
     // ── Runtime state ─────────────────────────────────────────────────────────
     conn: ConnState,
@@ -892,7 +892,7 @@ impl OptiVncApp {
                             .selected_connection
                             .as_deref()
                             .and_then(|nickname| self.hosts.get(nickname))
-                            .map(|host| (host.id, host.nickname.clone()))
+                            .map(crate::hosts::HostProfile::shown)
                             && ui
                                 .button("🗑")
                                 .on_hover_text("Delete this host from the VNC and SFTP lists")
@@ -1352,10 +1352,11 @@ impl OptiVncApp {
     /// Delete exactly the host the prompt showed, or nothing (and say so)
     /// if it was replaced, renamed or removed in the meantime.
     fn confirm_delete(&mut self) {
-        let Some((id, nickname)) = self.s.pending_delete.take() else {
+        let Some(shown) = self.s.pending_delete.take() else {
             return;
         };
-        if self.hosts.remove_exact(id, &nickname).is_some() {
+        let nickname = shown.nickname.clone();
+        if self.hosts.remove_exact(&shown).is_some() {
             self.s.status = format!("Deleted \"{nickname}\"");
             if self.s.selected_connection.as_deref() == Some(nickname.as_str()) {
                 self.s.selected_connection = None;
@@ -1372,7 +1373,7 @@ impl OptiVncApp {
     /// `host:port` (or SFTP login) can still be used without a saved host and
     /// a silent credential loss would be worse than a stale entry.
     fn delete_host_dialog(&mut self, ctx: &egui::Context) {
-        let Some((_, nickname)) = self.s.pending_delete.clone() else {
+        let Some(nickname) = self.s.pending_delete.as_ref().map(|shown| shown.nickname.clone()) else {
             return;
         };
         let mut confirmed: Option<bool> = None;
@@ -2593,21 +2594,30 @@ mod session_tests {
     fn delete_prompt_removes_only_the_record_it_showed() {
         let mut app = app();
         app.hosts.save_vnc("A", "a.example", 5900);
-        let shown = app.hosts.get("A").unwrap().id;
+        let shown = app.hosts.get("A").unwrap().shown();
         let id = app.sessions.focused().unwrap();
         // Deleted and saved again under the same nickname meanwhile.
         app.hosts.remove("A");
         app.hosts.save_vnc("A", "other.example", 5900);
         app.with_session(id, |a| {
-            a.s.pending_delete = Some((shown, "A".into()));
+            a.s.pending_delete = Some(shown);
             a.confirm_delete();
             assert!(a.s.status.contains("nothing was deleted"));
             assert!(a.s.pending_delete.is_none());
         });
         assert_eq!(app.hosts.hosts().len(), 1);
-        let current = app.hosts.get("A").unwrap().id;
+        // Overwritten with another endpoint while the prompt was open.
+        let stale = app.hosts.get("A").unwrap().shown();
+        app.hosts.save_vnc("A", "b.example", 5900);
         app.with_session(id, |a| {
-            a.s.pending_delete = Some((current, "A".into()));
+            a.s.pending_delete = Some(stale);
+            a.confirm_delete();
+            assert!(a.s.status.contains("nothing was deleted"));
+        });
+        assert_eq!(app.hosts.hosts().len(), 1);
+        let current = app.hosts.get("A").unwrap().shown();
+        app.with_session(id, |a| {
+            a.s.pending_delete = Some(current);
             a.confirm_delete();
         });
         assert!(app.hosts.is_empty());

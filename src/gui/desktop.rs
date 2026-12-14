@@ -137,7 +137,7 @@ fn load_rules(path: Option<&Path>) -> (Rules, Option<(String, bool)>) {
 /// SFTP port and first account, else what the rules derive, else port 22
 /// and no account.
 fn sftp_target(hosts: &HostList, rules: &Rules, host: &str, port: u16) -> sftp_ui::Target {
-    let profile = hosts.find_vnc(host, port);
+    let profile = hosts.find_vnc_or_guessed(host, port);
     let sftp_port = match profile {
         // Of the address the VNC session is on, not always the main one.
         Some(profile) => profile.sftp_port_at(host, port, rules),
