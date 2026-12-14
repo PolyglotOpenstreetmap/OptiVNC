@@ -870,7 +870,7 @@ impl Tab {
                     ui.label("Server");
                     let host_changed = field(ui, &mut self.host, 154.0, "server.example.com").changed();
                     ui.label("Port");
-                    let port_changed = field(ui, &mut self.port, 46.0, "22").changed();
+                    let port_changed = field(ui, &mut self.port, 62.0, "22").changed();
                     ui.label("Username");
                     let username = field(ui, &mut self.username, 98.0, "");
                     if self.focus == Some(FocusField::Username) {
