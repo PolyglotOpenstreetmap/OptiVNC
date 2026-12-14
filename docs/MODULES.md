@@ -26,6 +26,10 @@ A change takes effect the next time OptiVNC starts.
 
 ```toml
 macros = true
+
+[mcp]
+enabled = true
+view_screens = true
 ```
 
 ## Modules
@@ -39,3 +43,11 @@ session, and the `play` subcommand on the command line. Build with
 
 If the file turns macros on in a build without them, the top bar says so.
 With macros off, `optivnc play …` stops with a message naming the file.
+
+### `[mcp]`
+
+The MCP server, `optivnc mcp`, through which an AI assistant can use
+OptiVNC: see [MCP.md](MCP.md). It is part of every build and needs no
+feature. `enabled` lets the server run and the assistant read the list of
+saved hosts; `view_screens` also lets it look at a saved host's screen. The
+GUI is not affected by these keys.

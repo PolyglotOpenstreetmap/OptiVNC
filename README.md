@@ -22,7 +22,8 @@ The Rust crates are `optivnc`, `optivnc_core`, `optivnc_ssh` and `optivnc_ffi`.
 - [docs/RULES.md](docs/RULES.md): rules for ports and default accounts
 - [docs/HOSTS.md](docs/HOSTS.md): hosts supplied by another program
 - [docs/MULTI_HOST.md](docs/MULTI_HOST.md): several VNC sessions at once
-- [docs/MODULES.md](docs/MODULES.md): optional modules (macros), off by default
+- [docs/MODULES.md](docs/MODULES.md): optional modules (macros, MCP), off by default
+- [docs/MCP.md](docs/MCP.md): the MCP server for AI assistants
 
 ## License
 

@@ -93,12 +93,18 @@ enum CliCommand {
     Click { x: u16, y: u16 },
     /// Type text
     Type { text: String },
+    /// Serve the Model Context Protocol on standard input and output, for
+    /// an AI assistant. Off unless modules.toml has `[mcp] enabled = true`
+    Mcp,
 }
 
 // ── Entry point ───────────────────────────────────────────────────────────────
 
 fn main() -> anyhow::Result<()> {
+    // Logs go to standard error: standard output carries results, and for
+    // `mcp` nothing but protocol messages.
     tracing_subscriber::fmt()
+        .with_writer(std::io::stderr)
         .with_env_filter(
             EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("optivnc=info,optivnc_core=info")),
         )
@@ -140,6 +146,24 @@ fn main() -> anyhow::Result<()> {
                 None => None,
             };
             gui::run(launch, inbox)
+        }
+
+        // ── MCP server for an AI assistant ────────────────────────────────────
+        Some(CliCommand::Mcp) => {
+            let folder = gui::settings_folder()
+                .ok_or_else(|| anyhow::anyhow!("This system has no settings folder."))?;
+            let file = folder.join(optivnc::modules::MODULES_FILE);
+            let modules =
+                optivnc::modules::Modules::load(&file).map_err(|error| anyhow::anyhow!(error))?;
+            if !modules.mcp.enabled {
+                anyhow::bail!(
+                    "The MCP server is off. Turn it on with `enabled = true` under `[mcp]` in {}.",
+                    file.display()
+                );
+            }
+            let server = optivnc::mcp::Server::new(optivnc::mcp::Saved::new(folder)?, modules.mcp);
+            server.serve(std::io::stdin().lock(), std::io::stdout().lock())?;
+            Ok(())
         }
 
         // ── Headless / scripting mode ─────────────────────────────────────────
@@ -213,6 +237,7 @@ async fn run_cli(
             session.type_text(&text).await?;
             println!("Typed");
         }
+        CliCommand::Mcp => unreachable!("handled before connecting"),
     }
     Ok(())
 }

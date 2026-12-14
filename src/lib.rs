@@ -9,6 +9,7 @@ pub mod launch;
 pub mod macro_engine;
 #[cfg(feature = "macros")]
 pub mod ocr;
+pub mod mcp;
 pub mod modules;
 pub mod provided_hosts;
 pub mod rules;

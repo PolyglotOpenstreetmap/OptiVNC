@@ -17,6 +17,25 @@ pub struct Modules {
     /// Macro recording, playback and editing.
     #[serde(default)]
     pub macros: bool,
+    /// The MCP server (`optivnc mcp`), which lets an AI assistant use
+    /// OptiVNC.
+    #[serde(default)]
+    pub mcp: McpSettings,
+}
+
+/// The `[mcp]` table: what an assistant connected through `optivnc mcp`
+/// may do. Everything is off unless the file says so.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct McpSettings {
+    /// Whether `optivnc mcp` runs at all. Alone it only lets the assistant
+    /// read the list of saved hosts.
+    #[serde(default)]
+    pub enabled: bool,
+    /// Let the assistant connect to a saved host with its stored password
+    /// and look at the screen. It cannot send input.
+    #[serde(default)]
+    pub view_screens: bool,
 }
 
 impl Modules {
@@ -72,6 +91,17 @@ mod tests {
         assert_eq!(on.macros_active(), cfg!(feature = "macros"));
         assert_eq!(on.unavailable().is_some(), !cfg!(feature = "macros"));
         assert!(!Modules::parse("macros = false").unwrap().macros_active());
+    }
+
+    #[test]
+    fn mcp_is_off_until_enabled_and_each_permission_is_separate() {
+        assert_eq!(Modules::parse("macros = true").unwrap().mcp, McpSettings::default());
+        let listing = Modules::parse("[mcp]\nenabled = true").unwrap().mcp;
+        assert!(listing.enabled && !listing.view_screens);
+        let viewing = Modules::parse("[mcp]\nenabled = true\nview_screens = true").unwrap();
+        assert!(viewing.mcp.view_screens && !viewing.macros);
+        assert!(Modules::parse("[mcp]\nenabled = true\nsend_input = true").is_err());
+        assert!(Modules::parse("mcp = true").is_err());
     }
 
     #[test]
