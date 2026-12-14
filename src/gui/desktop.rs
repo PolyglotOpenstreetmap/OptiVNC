@@ -79,7 +79,8 @@ fn launch_target(hosts: &HostList, rules: &Rules, launch: &SftpLaunch) -> sftp_u
         port,
         account,
         host_id: profile.map(|profile| profile.id),
-        suggested,
+        source: None,
+        folder: launch.path.clone(),
     }
 }
 
@@ -137,7 +138,7 @@ fn load_rules(path: Option<&Path>) -> (Rules, Option<(String, bool)>) {
 /// SFTP port and first account, else what the rules derive, else port 22
 /// and no account.
 fn sftp_target(hosts: &HostList, rules: &Rules, host: &str, port: u16) -> sftp_ui::Target {
-    let profile = hosts.find_vnc(host, port);
+    let profile = hosts.find_vnc_or_guessed(host, port);
     let sftp_port = match profile {
         // Of the address the VNC session is on, not always the main one.
         Some(profile) => profile.sftp_port_at(host, port, rules),
@@ -156,7 +157,8 @@ fn sftp_target(hosts: &HostList, rules: &Rules, host: &str, port: u16) -> sftp_u
         port: sftp_port,
         account,
         host_id: profile.map(|profile| profile.id),
-        suggested,
+        source: Some(Port::Vnc(port)),
+        folder: None,
     }
 }
 
@@ -328,6 +330,7 @@ impl DesktopApp {
                         &initial.host,
                         initial.port,
                         initial.password,
+                        initial.auto_connect,
                         initial.vnc_file.as_deref(),
                     );
                     if !own_window {
@@ -510,11 +513,14 @@ impl eframe::App for DesktopApp {
         if let Some(target) = self.pending_sftp.take() {
             self.sftp.open(&ctx, target);
         }
-        while let Some(target) = self.inbox.as_ref().and_then(Inbox::try_next) {
-            self.handed_over(&ctx, &target);
-        }
+        // The user flipped the toggle: follow the connected host. Checked
+        // before hand-overs are taken, which pick the workspace themselves
+        // and must not be answered with the host of the other one.
         if self.workspace != before {
             self.switched(&ctx, self.workspace);
+        }
+        while let Some(target) = self.inbox.as_ref().and_then(Inbox::try_next) {
+            self.handed_over(&ctx, &target);
         }
         self.sftp.poll(&ctx);
         let rules = &self.rules;
@@ -611,7 +617,9 @@ remote_dir = "/"
             (found.username.as_str(), found.remote_dir.as_str()),
             ("user", "/")
         );
-        assert_eq!(target.suggested.len(), 1);
+        // An SFTP link is no switch from VNC: the form asks the rules by
+        // its own SFTP endpoint.
+        assert_eq!(target.source, None);
     }
 
     #[test]
@@ -805,11 +813,10 @@ username = "other"
         let target = sftp_target(&HostList::default(), &rules, "relay.example.com", 51234);
         assert_eq!(target.port, 2222);
         assert_eq!(target.account.unwrap().username, "tech");
-        let names: Vec<_> = target
-            .suggested
-            .iter()
-            .map(|a| a.username.as_str())
-            .collect();
+        // The SFTP form asks the rules by the VNC port switched from.
+        assert_eq!(target.source, Some(Port::Vnc(51234)));
+        let offered = rule_accounts(&rules, "relay.example.com", Port::Vnc(51234));
+        let names: Vec<_> = offered.iter().map(|a| a.username.as_str()).collect();
         assert_eq!(names, ["tech", "admin"]);
         assert_eq!(
             rule_accounts(&rules, "relay.example.com", Port::Sftp(2222))[0].username,

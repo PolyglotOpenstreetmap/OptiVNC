@@ -32,6 +32,23 @@ pub enum Launch {
     Sftp(crate::launch::SftpLaunch),
 }
 
+impl Launch {
+    /// What a copy already running is given to open this: the link written
+    /// back from what was parsed (so never with a password), or the `.vnc`
+    /// file's path, which is `target`.
+    pub fn handover_target(&self, target: &str) -> String {
+        match self {
+            Launch::Sftp(link) => link.url(),
+            Launch::Vnc(initial) if initial.vnc_file.is_none() => crate::launch::VncLaunch {
+                host: initial.host.clone(),
+                port: Some(initial.port),
+            }
+            .url(),
+            Launch::Vnc(_) => target.to_string(),
+        }
+    }
+}
+
 /// eframe app id: names the settings folder (and with it `rules.toml`).
 pub(crate) const APP_ID: &str = "OptiVNC";
 
@@ -42,7 +59,10 @@ pub fn launch_for(target: &str) -> Result<Launch, String> {
     match scheme.as_deref() {
         Some("sftp") => crate::launch::parse_sftp_url(target)
             .map(Launch::Sftp)
-            .ok_or_else(|| format!("Not a usable sftp:// link: {target}")),
+            .ok_or_else(|| {
+                let shown = crate::launch::without_password(target);
+                format!("Not a usable sftp:// link: {shown}")
+            }),
         Some("vnc") => crate::launch::parse_vnc_url(target)
             .map(|link| {
                 Launch::Vnc(InitialSettings {
@@ -53,7 +73,10 @@ pub fn launch_for(target: &str) -> Result<Launch, String> {
                     vnc_file: None,
                 })
             })
-            .ok_or_else(|| format!("Not a usable vnc:// link: {target}")),
+            .ok_or_else(|| {
+                let shown = crate::launch::without_password(target);
+                format!("Not a usable vnc:// link: {shown}")
+            }),
         _ => {
             let content = std::fs::read_to_string(target)
                 .map_err(|e| format!("Cannot read {target}: {e}"))?;
@@ -95,4 +118,23 @@ pub fn run(
         Box::new(move |cc| Ok(Box::new(desktop::DesktopApp::new(cc, launch, inbox)))),
     )
     .map_err(|e| anyhow::anyhow!("eframe error: {e}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_link_is_handed_over_and_reported_without_its_password() {
+        let link = "sftp://user:secret@box.example.com:2222/srv";
+        let handed = launch_for(link).unwrap().handover_target(link);
+        assert_eq!(handed, "sftp://user@box.example.com:2222/srv");
+        let link = "vnc://user:secret@box.example.com";
+        let handed = launch_for(link).unwrap().handover_target(link);
+        assert_eq!(handed, "vnc://box.example.com:5900");
+        for broken in ["sftp://user:secret@:22", "vnc://user:secret@"] {
+            let error = launch_for(broken).err().unwrap();
+            assert!(!error.contains("secret"), "{error}");
+        }
+    }
 }
