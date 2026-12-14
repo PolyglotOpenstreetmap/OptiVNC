@@ -513,9 +513,7 @@ impl Tab {
         let port = self.port.trim().parse::<u16>().ok()?;
         self.selected_host
             .and_then(|id| hosts.get_id(id))
-            .filter(|host| {
-                same_host(&host.host, &self.host) && host.effective_sftp_port(rules) == port
-            })
+            .filter(|host| host.sftp_address(&self.host, port, rules).is_some())
     }
 
     /// Whether this tab is connected to, or set up for, `host:port` (and

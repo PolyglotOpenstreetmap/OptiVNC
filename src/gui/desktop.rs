@@ -4,9 +4,10 @@ use egui::RichText;
 
 use super::{APP_ID, Launch, OptiVncApp, sftp_ui};
 use crate::hosts::{
-    DEFAULT_SFTP_PORT, DEFAULT_VNC_PORT, HostList, SftpAccount, rule_accounts, same_host,
+    DEFAULT_SFTP_PORT, DEFAULT_VNC_PORT, HostList, SftpAccount, rule_accounts,
 };
 use crate::launch::SftpLaunch;
+use crate::modules::{MODULES_FILE, Modules};
 use crate::rules::{Port, RULES_FILE, Rules};
 use crate::single_instance::Inbox;
 
@@ -34,6 +35,8 @@ pub(super) struct DesktopApp {
     /// Targets later copies of the program hand over (see
     /// `crate::single_instance`); `None` when this is not the primary.
     inbox: Option<Inbox>,
+    /// When the hosts file that was last merged was written.
+    hosts_file_seen: Option<std::time::SystemTime>,
     /// Outcome of the last "Register links" click, and whether it failed.
     #[cfg(target_os = "windows")]
     register_status: Option<(String, bool)>,
@@ -46,13 +49,7 @@ pub(super) struct DesktopApp {
 fn launch_target(hosts: &HostList, rules: &Rules, launch: &SftpLaunch) -> sftp_ui::Target {
     let port = launch
         .port
-        .or_else(|| {
-            hosts
-                .hosts()
-                .iter()
-                .find(|profile| same_host(&profile.host, &launch.host))
-                .map(|profile| profile.effective_sftp_port(rules))
-        })
+        .or_else(|| hosts.sftp_port_on(&launch.host, rules))
         .unwrap_or(DEFAULT_SFTP_PORT);
     let profile = hosts.find_sftp(&launch.host, port, rules);
     let suggested = rule_accounts(rules, &launch.host, Port::Sftp(port));
@@ -92,6 +89,30 @@ pub fn rules_path() -> Option<PathBuf> {
     eframe::storage_dir(APP_ID).map(|folder| folder.join(RULES_FILE))
 }
 
+/// `modules.toml`, beside the rules file.
+pub fn modules_path() -> Option<PathBuf> {
+    eframe::storage_dir(APP_ID).map(|folder| folder.join(MODULES_FILE))
+}
+
+/// Load the optional modules; any problem leaves all of them off and a
+/// message to show.
+fn load_modules(path: Option<&Path>) -> (Modules, Option<String>) {
+    match path.map(Modules::load) {
+        Some(Ok(modules)) => {
+            let note = modules.unavailable();
+            (modules, note)
+        }
+        Some(Err(error)) => (Modules::default(), Some(format!("Modules not loaded: {error}"))),
+        None => (Modules::default(), None),
+    }
+}
+
+/// `hosts.toml` in the folder eframe keeps OptiVNC's settings in. Public so
+/// a program that manages a site's machines can supply them.
+pub fn hosts_path() -> Option<PathBuf> {
+    eframe::storage_dir(APP_ID).map(|folder| folder.join(crate::provided_hosts::HOSTS_FILE))
+}
+
 /// Load the rules; any problem leaves no rules and a message to show.
 fn load_rules(path: Option<&Path>) -> (Rules, Option<(String, bool)>) {
     let Some(path) = path else {
@@ -118,7 +139,8 @@ fn load_rules(path: Option<&Path>) -> (Rules, Option<(String, bool)>) {
 fn sftp_target(hosts: &HostList, rules: &Rules, host: &str, port: u16) -> sftp_ui::Target {
     let profile = hosts.find_vnc(host, port);
     let sftp_port = match profile {
-        Some(profile) => profile.effective_sftp_port(rules),
+        // Of the address the VNC session is on, not always the main one.
+        Some(profile) => profile.sftp_port_at(host, port, rules),
         None => rules
             .sftp_port_for_vnc(host, port)
             .map_or(DEFAULT_SFTP_PORT, |(port, _)| port),
@@ -147,12 +169,14 @@ fn vnc_endpoint(hosts: &HostList, rules: &Rules, sftp: &sftp_ui::Endpoint) -> (S
     let associated = sftp
         .host_id
         .and_then(|id| hosts.get_id(id))
-        .filter(|profile| {
-            same_host(&profile.host, &sftp.host) && profile.effective_sftp_port(rules) == sftp.port
-        });
+        .filter(|profile| profile.sftp_address(&sftp.host, sftp.port, rules).is_some());
     let profile = associated.or_else(|| hosts.find_sftp(&sftp.host, sftp.port, rules));
-    if let Some(profile) = profile.filter(|profile| profile.vnc_saved) {
-        return (profile.host.clone(), profile.vnc_port);
+    // The VNC endpoint of the same address the SFTP tab is on.
+    if let Some(address) = profile
+        .filter(|profile| profile.vnc_saved)
+        .and_then(|profile| profile.sftp_address(&sftp.host, sftp.port, rules))
+    {
+        return (address.host, address.vnc_port);
     }
     let port = rules
         .vnc_port_for_sftp(&sftp.host, sftp.port)
@@ -172,7 +196,16 @@ impl DesktopApp {
             inbox.set_waker(move || ctx.request_repaint());
         }
         let rules_path = rules_path();
-        let (rules, rules_status) = load_rules(rules_path.as_deref());
+        let (rules, mut rules_status) = load_rules(rules_path.as_deref());
+        let (modules, modules_note) = load_modules(modules_path().as_deref());
+        if let Some(note) = modules_note {
+            // Shown in the top bar with (or instead of) a rules problem.
+            let text = match rules_status.take() {
+                Some((rules_text, _)) => format!("{rules_text}\n{note}"),
+                None => note,
+            };
+            rules_status = Some((text, true));
+        }
         let (initial, sftp_launch) = match launch {
             Some(Launch::Vnc(initial)) => (Some(initial), None),
             Some(Launch::Sftp(launch)) => (None, Some(launch)),
@@ -180,12 +213,16 @@ impl DesktopApp {
         };
         let mut vnc = OptiVncApp::with_rules(cc, initial, &rules);
         vnc.enable_sftp_switch();
+        #[cfg(feature = "macros")]
+        vnc.set_macros_enabled(modules.macros_active());
+        #[cfg(not(feature = "macros"))]
+        let _ = modules;
         let pending_sftp = sftp_launch.map(|launch| launch_target(vnc.hosts(), &rules, &launch));
         if pending_sftp.is_some() {
             // Started for SFTP: leave the VNC host of the last run alone.
             vnc.skip_startup_connect();
         }
-        Self {
+        let mut app = Self {
             sftp: sftp_ui::Workspace::new(cc.storage),
             vnc,
             workspace: if pending_sftp.is_some() {
@@ -199,9 +236,12 @@ impl DesktopApp {
             rules_replace: None,
             pending_sftp,
             inbox,
+            hosts_file_seen: None,
             #[cfg(target_os = "windows")]
             register_status: None,
-        }
+        };
+        app.merge_hosts_file();
+        app
     }
 
     /// "Register links": make this program open `.vnc` files and `vnc://`
@@ -248,15 +288,48 @@ impl DesktopApp {
     /// is already open is brought forward. Otherwise it reuses an idle form
     /// in the main window, or gets a window of its own when that is busy,
     /// so a session being worked in is never replaced.
+    /// Merge the hosts file into the saved hosts, if it changed since it
+    /// was last read. A file that cannot be used is reported and skipped.
+    fn merge_hosts_file(&mut self) {
+        let Some(path) = hosts_path() else {
+            return;
+        };
+        let modified = std::fs::metadata(&path).and_then(|meta| meta.modified()).ok();
+        if modified.is_none() || modified == self.hosts_file_seen {
+            return;
+        }
+        self.hosts_file_seen = modified;
+        match crate::provided_hosts::load(&path) {
+            Ok(provided) => {
+                let (hosts, addresses) = self.vnc.hosts_mut().merge_provided(&provided);
+                if hosts + addresses > 0 && self.rules_status.is_none() {
+                    self.rules_status = Some((
+                        format!(
+                            "Added from {}: {hosts} host(s), {addresses} address(es).",
+                            crate::provided_hosts::HOSTS_FILE
+                        ),
+                        false,
+                    ));
+                }
+            }
+            Err(error) => self.rules_status = Some((format!("Hosts not loaded: {error}"), true)),
+        }
+    }
+
     fn handed_over(&mut self, ctx: &egui::Context, target: &str) {
+        // The program that handed this over may just have supplied hosts.
+        self.merge_hosts_file();
         let in_main_window = if target.is_empty() {
             true
         } else {
             match super::launch_for(target) {
                 Ok(Launch::Vnc(initial)) => {
-                    let own_window =
-                        self.vnc
-                            .show_launched(&initial.host, initial.port, initial.password);
+                    let own_window = self.vnc.show_launched(
+                        &initial.host,
+                        initial.port,
+                        initial.password,
+                        initial.vnc_file.as_deref(),
+                    );
                     if !own_window {
                         self.workspace = Workspace::Vnc;
                     }
@@ -378,6 +451,7 @@ impl DesktopApp {
         match Rules::import(source, destination).and_then(|_| Rules::load(destination)) {
             Ok(rules) => {
                 self.rules_status = Some((format!("Imported {} rule(s).", rules.len()), false));
+                self.vnc.set_rules(&rules);
                 self.rules = rules;
             }
             Err(error) => self.rules_status = Some((format!("Not imported: {error}"), true)),

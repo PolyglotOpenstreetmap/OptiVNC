@@ -35,6 +35,33 @@ pub struct SftpAccount {
     pub local_dir: String,
 }
 
+/// One address of a saved host.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HostAddress {
+    pub host: String,
+    pub vnc_port: u16,
+    /// `None` takes the port from the rules, else [`DEFAULT_SFTP_PORT`].
+    #[serde(default)]
+    pub sftp_port: Option<u16>,
+}
+
+impl HostAddress {
+    /// The SFTP port: the explicit one, else the rules', else 22.
+    pub fn effective_sftp_port(&self, rules: &Rules) -> u16 {
+        self.sftp_port
+            .or_else(|| {
+                rules
+                    .sftp_port_for_vnc(&self.host, self.vnc_port)
+                    .map(|(port, _)| port)
+            })
+            .unwrap_or(DEFAULT_SFTP_PORT)
+    }
+
+    fn is_vnc(&self, host: &str, vnc_port: u16) -> bool {
+        self.vnc_port == vnc_port && same_host(&self.host, host)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HostProfile {
     /// Stable identity, kept through renames and when a host name change
@@ -58,6 +85,12 @@ pub struct HostProfile {
     pub sftp_port: Option<u16>,
     #[serde(default)]
     pub accounts: Vec<SftpAccount>,
+    /// Other addresses the same machine is reached at (another network, a
+    /// relay, a local name). `host`, `vnc_port` and `sftp_port` above are
+    /// its main address; the accounts belong to the machine, whichever
+    /// address is used.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub other_addresses: Vec<HostAddress>,
     /// The `saved_connections` nickname a migrated entry came from, before
     /// any renaming to avoid a clash. Only migration reads it.
     #[serde(skip)]
@@ -90,19 +123,51 @@ impl HostProfile {
             vnc_saved: true,
             sftp_port: None,
             accounts: Vec::new(),
+            other_addresses: Vec::new(),
             legacy_nickname: None,
         }
     }
 
-    /// The SFTP port: the explicit one, else the rules', else 22.
+    /// The main address.
+    pub fn main_address(&self) -> HostAddress {
+        HostAddress {
+            host: self.host.clone(),
+            vnc_port: self.vnc_port,
+            sftp_port: self.sftp_port,
+        }
+    }
+
+    /// Every address of the machine, the main one first.
+    pub fn addresses(&self) -> impl Iterator<Item = HostAddress> + '_ {
+        std::iter::once(self.main_address()).chain(self.other_addresses.iter().cloned())
+    }
+
+    /// The address with this VNC endpoint, if the machine has one.
+    pub fn vnc_address(&self, host: &str, vnc_port: u16) -> Option<HostAddress> {
+        self.addresses()
+            .find(|address| address.is_vnc(host, vnc_port))
+    }
+
+    /// The address whose SFTP port (explicit or from the rules) is this
+    /// endpoint's, if the machine has one.
+    pub fn sftp_address(&self, host: &str, sftp_port: u16, rules: &Rules) -> Option<HostAddress> {
+        self.addresses().find(|address| {
+            same_host(&address.host, host) && address.effective_sftp_port(rules) == sftp_port
+        })
+    }
+
+    /// The SFTP port of the main address: the explicit one, else the
+    /// rules', else 22.
     pub fn effective_sftp_port(&self, rules: &Rules) -> u16 {
-        self.sftp_port
-            .or_else(|| {
-                rules
-                    .sftp_port_for_vnc(&self.host, self.vnc_port)
-                    .map(|(port, _)| port)
-            })
-            .unwrap_or(DEFAULT_SFTP_PORT)
+        self.main_address().effective_sftp_port(rules)
+    }
+
+    /// The SFTP port that goes with the VNC endpoint `host:vnc_port` of
+    /// this machine; the main address's when it has no such endpoint.
+    pub fn sftp_port_at(&self, host: &str, vnc_port: u16, rules: &Rules) -> u16 {
+        self.vnc_address(host, vnc_port)
+            .unwrap_or_else(|| self.main_address())
+            .effective_sftp_port(rules)
     }
 
     pub fn account(&self, username: &str) -> Option<&SftpAccount> {
@@ -326,19 +391,164 @@ impl HostList {
         id
     }
 
-    /// The first host saved for this VNC endpoint.
+    /// The first host saved for this VNC endpoint, at any of its addresses.
     pub fn find_vnc(&self, host: &str, vnc_port: u16) -> Option<&HostProfile> {
         self.hosts
             .iter()
-            .find(|profile| profile.vnc_port == vnc_port && same_host(&profile.host, host))
+            .find(|profile| profile.vnc_address(host, vnc_port).is_some())
     }
 
-    /// The first host whose SFTP port (explicit or from the rules) is this
-    /// endpoint's.
+    /// The first host one of whose addresses has this SFTP endpoint (the
+    /// port explicit or from the rules).
     pub fn find_sftp(&self, host: &str, sftp_port: u16, rules: &Rules) -> Option<&HostProfile> {
-        self.hosts.iter().find(|profile| {
-            same_host(&profile.host, host) && profile.effective_sftp_port(rules) == sftp_port
+        self.hosts
+            .iter()
+            .find(|profile| profile.sftp_address(host, sftp_port, rules).is_some())
+    }
+
+    /// The saved host a `.vnc` file with this name belongs to: the first
+    /// one with an address that a rule's file-name marker points at (see
+    /// [`crate::rules::Rule::vnc_port_for_file`]).
+    pub fn find_for_vnc_file(&self, file_name: &str, rules: &Rules) -> Option<&HostProfile> {
+        rules.vnc_ports_for_file(file_name).find_map(|(rule, port)| {
+            self.hosts.iter().find(|profile| {
+                profile
+                    .addresses()
+                    .any(|address| address.vnc_port == port && rule.matches_host(&address.host))
+            })
         })
+    }
+
+    /// The SFTP port of the first saved address on the host name `host`.
+    pub fn sftp_port_on(&self, host: &str, rules: &Rules) -> Option<u16> {
+        self.hosts
+            .iter()
+            .flat_map(HostProfile::addresses)
+            .find(|address| same_host(&address.host, host))
+            .map(|address| address.effective_sftp_port(rules))
+    }
+
+    /// Record `host:vnc_port` as another address of the machine saved as
+    /// host `id`. Nothing changes when it already is one of its addresses.
+    /// Refused when the endpoint is an address of another saved host: one
+    /// endpoint names one machine.
+    pub fn add_address(
+        &mut self,
+        id: u64,
+        host: &str,
+        vnc_port: u16,
+        sftp_port: Option<u16>,
+    ) -> Result<(), String> {
+        let host = host.trim();
+        if host.is_empty() {
+            return Err("An address needs a host name.".into());
+        }
+        if let Some(owner) = self.find_vnc(host, vnc_port) {
+            return if owner.id == id {
+                Ok(())
+            } else {
+                Err(format!(
+                    "{host}:{vnc_port} is already an address of \"{}\".",
+                    owner.nickname
+                ))
+            };
+        }
+        let Some(profile) = self.hosts.iter_mut().find(|h| h.id == id) else {
+            return Err("That host is no longer in the list.".into());
+        };
+        profile.other_addresses.push(HostAddress {
+            host: host.to_string(),
+            vnc_port,
+            sftp_port,
+        });
+        self.refresh();
+        Ok(())
+    }
+
+    /// Take in hosts another program supplied. A supplied host that shares
+    /// an address with a saved one is that saved host: it keeps its
+    /// nickname and gains the addresses it lacks. One that shares none is
+    /// added under its name (made unique). An address that already belongs
+    /// to a different saved host stays there. Nothing is ever removed or
+    /// renamed, so merging the same hosts again changes nothing. Returns
+    /// how many hosts and how many addresses of existing hosts were added.
+    pub fn merge_provided(&mut self, provided: &[crate::provided_hosts::ProvidedHost]) -> (usize, usize) {
+        let (mut hosts, mut addresses) = (0, 0);
+        for host in provided {
+            let owner = host
+                .addresses
+                .iter()
+                .find_map(|a| self.find_vnc(&a.host, a.vnc_port))
+                .map(|profile| profile.id);
+            let (id, created) = match owner {
+                Some(id) => (id, false),
+                None => {
+                    let Some(first) = host.addresses.first() else {
+                        continue;
+                    };
+                    let nickname = self.unique_nickname(&host.name);
+                    let mut profile = HostProfile::new(nickname, first.host.trim(), first.vnc_port);
+                    profile.sftp_port = first.sftp_port;
+                    let index = self.push_host(profile);
+                    hosts += 1;
+                    (self.hosts[index].id, true)
+                }
+            };
+            for address in &host.addresses {
+                if self.find_vnc(&address.host, address.vnc_port).is_none()
+                    && self
+                        .add_address(id, &address.host, address.vnc_port, address.sftp_port)
+                        .is_ok()
+                    && !created
+                {
+                    addresses += 1;
+                }
+            }
+        }
+        if hosts + addresses > 0 {
+            self.refresh();
+        }
+        (hosts, addresses)
+    }
+
+    /// Forget one of the other addresses of host `id` (never the main one).
+    /// Returns whether it existed.
+    pub fn remove_address(&mut self, id: u64, host: &str, vnc_port: u16) -> bool {
+        let Some(profile) = self.hosts.iter_mut().find(|h| h.id == id) else {
+            return false;
+        };
+        let before = profile.other_addresses.len();
+        profile
+            .other_addresses
+            .retain(|address| !address.is_vnc(host, vnc_port));
+        let removed = profile.other_addresses.len() != before;
+        if removed {
+            self.refresh();
+        }
+        removed
+    }
+
+    /// Make one of the other addresses of host `id` its main address; the
+    /// previous main address becomes one of the others. Returns whether it
+    /// was one of them.
+    pub fn make_main_address(&mut self, id: u64, host: &str, vnc_port: u16) -> bool {
+        let Some(profile) = self.hosts.iter_mut().find(|h| h.id == id) else {
+            return false;
+        };
+        let Some(index) = profile
+            .other_addresses
+            .iter()
+            .position(|address| address.is_vnc(host, vnc_port))
+        else {
+            return false;
+        };
+        let previous = profile.main_address();
+        let chosen = std::mem::replace(&mut profile.other_addresses[index], previous);
+        profile.host = chosen.host;
+        profile.vnc_port = chosen.vnc_port;
+        profile.sftp_port = chosen.sftp_port;
+        self.refresh();
+        true
     }
 
     /// `base`, or `base (2)`, `base (3)`, … if taken.
@@ -369,6 +579,15 @@ impl HostList {
         match self.hosts.iter().position(|h| h.nickname == nickname) {
             Some(index) => {
                 let existing = &self.hosts[index];
+                // One of the machine's other addresses: it is the same
+                // machine, so that address just becomes the main one.
+                if existing.other_addresses.iter().any(|a| a.is_vnc(host, vnc_port)) {
+                    let id = existing.id;
+                    self.make_main_address(id, host, vnc_port);
+                    self.hosts[index].vnc_saved = true;
+                    self.refresh();
+                    return None;
+                }
                 let has_sftp = existing.sftp_port.is_some() || !existing.accounts.is_empty();
                 if has_sftp && !same_host(&existing.host, host) {
                     let mut old = existing.clone();
@@ -379,6 +598,9 @@ impl HostList {
                     existing.id = id;
                     existing.sftp_port = None;
                     existing.accounts.clear();
+                    // The other addresses stay with the machine they were
+                    // recorded for, like its accounts.
+                    existing.other_addresses.clear();
                     split_off = Some(old.nickname.clone());
                     self.hosts.insert(index + 1, old);
                 }
@@ -386,6 +608,10 @@ impl HostList {
                 existing.host = host.to_string();
                 existing.vnc_port = vnc_port;
                 existing.vnc_saved = true;
+                // The new main address is no longer one of the others.
+                existing
+                    .other_addresses
+                    .retain(|address| !address.is_vnc(host, vnc_port));
             }
             None => {
                 self.push_host(HostProfile::new(nickname, host, vnc_port));
@@ -408,8 +634,7 @@ impl HostList {
         account: SftpAccount,
         rules: &Rules,
     ) -> u64 {
-        let reaches =
-            |h: &HostProfile| same_host(&h.host, host) && h.effective_sftp_port(rules) == sftp_port;
+        let reaches = |h: &HostProfile| h.sftp_address(host, sftp_port, rules).is_some();
         let unused = |h: &HostProfile| {
             same_host(&h.host, host) && h.sftp_port.is_none() && h.accounts.is_empty()
         };
@@ -432,7 +657,8 @@ impl HostList {
             self.push_host(created)
         });
         let profile = &mut self.hosts[index];
-        if profile.effective_sftp_port(rules) != sftp_port {
+        // Reached through one of its addresses already: no port changes.
+        if !reaches(profile) {
             profile.sftp_port = Some(sftp_port);
         }
         match profile
@@ -955,6 +1181,175 @@ remote_dir = "/"
         let defaults = list.get("A").unwrap().accounts_or_defaults(&rules);
         assert_eq!(defaults[0].username, "user");
         assert!(rule_accounts(&rules, "relay.example.com", Port::Sftp(22)).is_empty());
+    }
+
+    /// A relay device that is also reached at a private address.
+    fn two_address_list() -> (HostList, u64) {
+        let mut list = HostList::from_hosts(vec![
+            HostProfile::new("Tower", "relay.example.com", 51234),
+            HostProfile::new("Other", "relay.example.com", 52222),
+        ]);
+        let id = list.get("Tower").unwrap().id;
+        list.add_address(id, "10.1.2.3", 5900, None).unwrap();
+        (list, id)
+    }
+
+    #[test]
+    fn any_address_finds_the_one_host_with_its_own_ports() {
+        let rules = relay_rules();
+        let (list, id) = two_address_list();
+        assert_eq!(list.hosts().len(), 2, "an address is not a second host");
+        assert_eq!(list.find_vnc("10.1.2.3", 5900).unwrap().id, id);
+        assert_eq!(list.find_vnc("relay.example.com", 51234).unwrap().id, id);
+        // Each address has its own SFTP port: the relay's from the rules,
+        // the private one's the default.
+        let tower = list.get_id(id).unwrap();
+        assert_eq!(tower.sftp_port_at("relay.example.com", 51234, &rules), 41234);
+        assert_eq!(tower.sftp_port_at("10.1.2.3", 5900, &rules), 22);
+        assert_eq!(list.find_sftp("10.1.2.3", 22, &rules).unwrap().id, id);
+        assert_eq!(list.find_sftp("relay.example.com", 41234, &rules).unwrap().id, id);
+        assert!(list.find_sftp("10.1.2.3", 41234, &rules).is_none());
+        assert_eq!(list.sftp_port_on("10.1.2.3", &rules), Some(22));
+        // Embedders still see one saved connection per host, its main one.
+        assert_eq!(list.saved_connections().len(), 2);
+        assert_eq!(list.saved_connections()[0].host, "relay.example.com");
+    }
+
+    #[test]
+    fn an_endpoint_belongs_to_one_host_only() {
+        let (mut list, id) = two_address_list();
+        let other = list.get("Other").unwrap().id;
+        // Adding it again changes nothing.
+        list.take_dirty();
+        assert_eq!(list.add_address(id, "10.1.2.3", 5900, None), Ok(()));
+        assert!(!list.take_dirty());
+        assert_eq!(list.get_id(id).unwrap().other_addresses.len(), 1);
+        // Another host cannot claim it, nor another host's main address.
+        assert!(list.add_address(other, "10.1.2.3", 5900, None).unwrap_err().contains("Tower"));
+        assert!(list.add_address(id, "relay.example.com", 52222, None).is_err());
+        assert!(list.add_address(id, " ", 5900, None).is_err());
+        assert!(list.add_address(999, "10.9.9.9", 5900, None).is_err());
+    }
+
+    #[test]
+    fn an_account_saved_at_another_address_goes_to_the_same_host() {
+        let rules = relay_rules();
+        let (mut list, id) = two_address_list();
+        let account = SftpAccount {
+            username: "technician".into(),
+            ..Default::default()
+        };
+        assert_eq!(list.save_sftp(None, "10.1.2.3", 22, account, &rules), id);
+        let tower = list.get_id(id).unwrap();
+        assert_eq!(tower.accounts.len(), 1);
+        assert_eq!(tower.sftp_port, None, "the main address keeps its own port");
+        assert_eq!(list.hosts().len(), 2);
+    }
+
+    #[test]
+    fn other_addresses_can_be_promoted_forgotten_and_stored() {
+        let (mut list, id) = two_address_list();
+        assert!(list.make_main_address(id, "10.1.2.3", 5900));
+        let tower = list.get_id(id).unwrap();
+        assert_eq!((tower.host.as_str(), tower.vnc_port), ("10.1.2.3", 5900));
+        assert_eq!(tower.other_addresses[0].host, "relay.example.com");
+        assert_eq!(list.saved_connections()[0].host, "10.1.2.3");
+        assert!(!list.make_main_address(id, "10.1.2.3", 5900), "already the main one");
+
+        // Stored and read back; a host without other addresses is written
+        // exactly as before.
+        let mut storage = Memory::default();
+        list.store(&mut storage);
+        let text = storage.get_string(HOSTS_KEY).unwrap();
+        assert_eq!(text.matches("other_addresses").count(), 1, "{text}");
+        let loaded = HostList::load(Some(&storage), &Rules::default());
+        assert_eq!(loaded.find_vnc("relay.example.com", 51234).unwrap().id, id);
+
+        assert!(list.remove_address(id, "relay.example.com", 51234));
+        assert!(!list.remove_address(id, "relay.example.com", 51234));
+        assert!(!list.remove_address(id, "10.1.2.3", 5900), "never the main address");
+        assert!(list.find_vnc("relay.example.com", 51234).is_none());
+    }
+
+    #[test]
+    fn saving_an_other_address_as_the_vnc_endpoint_does_not_keep_it_twice() {
+        let (mut list, id) = two_address_list();
+        // With accounts, a changed host name normally splits the entry; one
+        // of its own addresses is the same machine and must not.
+        list.save_sftp(Some(id), "relay.example.com", 41234, SftpAccount::default(), &relay_rules());
+        assert_eq!(list.save_vnc("Tower", "10.1.2.3", 5900), None);
+        let tower = list.get_id(id).unwrap();
+        assert_eq!(tower.host, "10.1.2.3");
+        assert_eq!(tower.accounts.len(), 1);
+        assert_eq!(tower.other_addresses.len(), 1);
+        assert_eq!(tower.other_addresses[0].host, "relay.example.com");
+        assert_eq!(list.hosts().len(), 2);
+    }
+
+    #[test]
+    fn a_vnc_file_name_finds_the_saved_host_its_number_points_at() {
+        let rules = Rules::parse(
+            "[[rule]]\nname = \"Relay\"\nhosts = [\"relay.example.com\"]\n\
+             vnc_port = \"5####\"\nvnc_file_marker = \"SN\"\n",
+        )
+        .unwrap();
+        let (mut list, id) = two_address_list();
+        let found = |list: &HostList, name: &str| {
+            list.find_for_vnc_file(name, &rules).map(|host| host.id)
+        };
+        assert_eq!(found(&list, "Tower SN1234.vnc"), Some(id));
+        assert_eq!(found(&list, "SN-9999.vnc"), None, "no such saved host");
+        assert_eq!(found(&list, "Tower.vnc"), None);
+        // The same port on a host the rule does not cover is another machine.
+        list.save_vnc("Elsewhere", "other.example.com", 59999);
+        assert_eq!(found(&list, "SN-9999.vnc"), None);
+        // Still found once the relay address is no longer the main one.
+        list.make_main_address(id, "10.1.2.3", 5900);
+        assert_eq!(found(&list, "Tower SN1234.vnc"), Some(id));
+        assert_eq!(list.find_for_vnc_file("Tower SN1234.vnc", &Rules::default()), None);
+    }
+
+    #[test]
+    fn supplied_hosts_join_the_saved_ones_without_duplicates() {
+        use crate::provided_hosts::ProvidedHost;
+        let address = |host: &str, vnc_port, sftp_port| HostAddress {
+            host: host.into(),
+            vnc_port,
+            sftp_port,
+        };
+        let provided = vec![
+            // Known by its relay address under another nickname.
+            ProvidedHost {
+                name: "Tower (managed)".into(),
+                addresses: vec![
+                    address("relay.example.com", 51234, None),
+                    address("10.1.2.3", 5900, None),
+                    address("tower.local", 5900, Some(2222)),
+                    // Belongs to "Other": stays there.
+                    address("relay.example.com", 52222, None),
+                ],
+            },
+            ProvidedHost {
+                name: "Other".into(),
+                addresses: vec![address("10.7.7.7", 5901, Some(22)), address("new.local", 5900, None)],
+            },
+        ];
+        let (mut list, id) = two_address_list();
+        assert_eq!(list.merge_provided(&provided), (1, 1));
+        let tower = list.get_id(id).unwrap();
+        assert_eq!(tower.nickname, "Tower", "a saved host keeps its nickname");
+        assert_eq!(tower.other_addresses.len(), 2);
+        assert_eq!(tower.sftp_port_at("tower.local", 5900, &Rules::default()), 2222);
+        // The name was taken, so the new host gets a unique one.
+        let added = list.find_vnc("new.local", 5900).unwrap();
+        assert_eq!(added.nickname, "Other (2)");
+        assert_eq!((added.host.as_str(), added.sftp_port), ("10.7.7.7", Some(22)));
+        assert_eq!(list.hosts().len(), 3);
+        assert!(list.take_dirty());
+
+        assert_eq!(list.merge_provided(&provided), (0, 0), "merging again adds nothing");
+        assert!(!list.take_dirty());
+        assert_eq!(list.hosts().len(), 3);
     }
 
     #[test]

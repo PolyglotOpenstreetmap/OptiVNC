@@ -93,12 +93,18 @@ enum CliCommand {
     Click { x: u16, y: u16 },
     /// Type text
     Type { text: String },
+    /// Serve the Model Context Protocol on standard input and output, for
+    /// an AI assistant. Off unless modules.toml has `[mcp] enabled = true`
+    Mcp,
 }
 
 // ── Entry point ───────────────────────────────────────────────────────────────
 
 fn main() -> anyhow::Result<()> {
+    // Logs go to standard error: standard output carries results, and for
+    // `mcp` nothing but protocol messages.
     tracing_subscriber::fmt()
+        .with_writer(std::io::stderr)
         .with_env_filter(
             EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("optivnc=info,optivnc_core=info")),
         )
@@ -142,8 +148,53 @@ fn main() -> anyhow::Result<()> {
             gui::run(launch, inbox)
         }
 
+        // ── MCP server for an AI assistant ────────────────────────────────────
+        Some(CliCommand::Mcp) => {
+            let folder = gui::settings_folder()
+                .ok_or_else(|| anyhow::anyhow!("This system has no settings folder."))?;
+            let file = folder.join(optivnc::modules::MODULES_FILE);
+            let modules =
+                optivnc::modules::Modules::load(&file).map_err(|error| anyhow::anyhow!(error))?;
+            if !modules.mcp.enabled {
+                anyhow::bail!(
+                    "The MCP server is off. Turn it on with `enabled = true` under `[mcp]` in {}.",
+                    file.display()
+                );
+            }
+            // Macros can only be run where the macro module itself is on.
+            let mut allowed = modules.mcp.clone();
+            if allowed.run_macros && !modules.macros_active() {
+                eprintln!(
+                    "run_macros is set, but the macro module is off or not built in: \
+                     macros are not offered."
+                );
+                allowed.run_macros = false;
+            }
+            let server = optivnc::mcp::Server::new(optivnc::mcp::Saved::new(folder)?, allowed);
+            server.serve(std::io::stdin().lock(), std::io::stdout().lock())?;
+            Ok(())
+        }
+
         // ── Headless / scripting mode ─────────────────────────────────────────
         Some(cmd) => {
+            // `play` belongs to the macro module, which is off unless the
+            // user's modules file turns it on.
+            #[cfg(feature = "macros")]
+            if matches!(cmd, CliCommand::Play { .. }) {
+                let path = gui::modules_path();
+                let modules = match &path {
+                    Some(path) => optivnc::modules::Modules::load(path)
+                        .map_err(|error| anyhow::anyhow!(error))?,
+                    None => Default::default(),
+                };
+                if !modules.macros_active() {
+                    let file = path.map_or_else(
+                        || optivnc::modules::MODULES_FILE.to_string(),
+                        |path| path.display().to_string(),
+                    );
+                    anyhow::bail!("Macros are off. Turn them on with `macros = true` in {file}.");
+                }
+            }
             let rt = tokio::runtime::Builder::new_multi_thread()
                 .enable_all()
                 .build()?;
@@ -195,6 +246,7 @@ async fn run_cli(
             session.type_text(&text).await?;
             println!("Typed");
         }
+        CliCommand::Mcp => unreachable!("handled before connecting"),
     }
     Ok(())
 }
