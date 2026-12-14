@@ -35,6 +35,8 @@ pub(super) struct DesktopApp {
     /// Targets later copies of the program hand over (see
     /// `crate::single_instance`); `None` when this is not the primary.
     inbox: Option<Inbox>,
+    /// When the hosts file that was last merged was written.
+    hosts_file_seen: Option<std::time::SystemTime>,
     /// Outcome of the last "Register links" click, and whether it failed.
     #[cfg(target_os = "windows")]
     register_status: Option<(String, bool)>,
@@ -103,6 +105,12 @@ fn load_modules(path: Option<&Path>) -> (Modules, Option<String>) {
         Some(Err(error)) => (Modules::default(), Some(format!("Modules not loaded: {error}"))),
         None => (Modules::default(), None),
     }
+}
+
+/// `hosts.toml` in the folder eframe keeps OptiVNC's settings in. Public so
+/// a program that manages a site's machines can supply them.
+pub fn hosts_path() -> Option<PathBuf> {
+    eframe::storage_dir(APP_ID).map(|folder| folder.join(crate::provided_hosts::HOSTS_FILE))
 }
 
 /// Load the rules; any problem leaves no rules and a message to show.
@@ -214,7 +222,7 @@ impl DesktopApp {
             // Started for SFTP: leave the VNC host of the last run alone.
             vnc.skip_startup_connect();
         }
-        Self {
+        let mut app = Self {
             sftp: sftp_ui::Workspace::new(cc.storage),
             vnc,
             workspace: if pending_sftp.is_some() {
@@ -228,9 +236,12 @@ impl DesktopApp {
             rules_replace: None,
             pending_sftp,
             inbox,
+            hosts_file_seen: None,
             #[cfg(target_os = "windows")]
             register_status: None,
-        }
+        };
+        app.merge_hosts_file();
+        app
     }
 
     /// "Register links": make this program open `.vnc` files and `vnc://`
@@ -277,7 +288,37 @@ impl DesktopApp {
     /// is already open is brought forward. Otherwise it reuses an idle form
     /// in the main window, or gets a window of its own when that is busy,
     /// so a session being worked in is never replaced.
+    /// Merge the hosts file into the saved hosts, if it changed since it
+    /// was last read. A file that cannot be used is reported and skipped.
+    fn merge_hosts_file(&mut self) {
+        let Some(path) = hosts_path() else {
+            return;
+        };
+        let modified = std::fs::metadata(&path).and_then(|meta| meta.modified()).ok();
+        if modified.is_none() || modified == self.hosts_file_seen {
+            return;
+        }
+        self.hosts_file_seen = modified;
+        match crate::provided_hosts::load(&path) {
+            Ok(provided) => {
+                let (hosts, addresses) = self.vnc.hosts_mut().merge_provided(&provided);
+                if hosts + addresses > 0 && self.rules_status.is_none() {
+                    self.rules_status = Some((
+                        format!(
+                            "Added from {}: {hosts} host(s), {addresses} address(es).",
+                            crate::provided_hosts::HOSTS_FILE
+                        ),
+                        false,
+                    ));
+                }
+            }
+            Err(error) => self.rules_status = Some((format!("Hosts not loaded: {error}"), true)),
+        }
+    }
+
     fn handed_over(&mut self, ctx: &egui::Context, target: &str) {
+        // The program that handed this over may just have supplied hosts.
+        self.merge_hosts_file();
         let in_main_window = if target.is_empty() {
             true
         } else {

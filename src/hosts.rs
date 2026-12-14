@@ -465,6 +465,52 @@ impl HostList {
         Ok(())
     }
 
+    /// Take in hosts another program supplied. A supplied host that shares
+    /// an address with a saved one is that saved host: it keeps its
+    /// nickname and gains the addresses it lacks. One that shares none is
+    /// added under its name (made unique). An address that already belongs
+    /// to a different saved host stays there. Nothing is ever removed or
+    /// renamed, so merging the same hosts again changes nothing. Returns
+    /// how many hosts and how many addresses of existing hosts were added.
+    pub fn merge_provided(&mut self, provided: &[crate::provided_hosts::ProvidedHost]) -> (usize, usize) {
+        let (mut hosts, mut addresses) = (0, 0);
+        for host in provided {
+            let owner = host
+                .addresses
+                .iter()
+                .find_map(|a| self.find_vnc(&a.host, a.vnc_port))
+                .map(|profile| profile.id);
+            let (id, created) = match owner {
+                Some(id) => (id, false),
+                None => {
+                    let Some(first) = host.addresses.first() else {
+                        continue;
+                    };
+                    let nickname = self.unique_nickname(&host.name);
+                    let mut profile = HostProfile::new(nickname, first.host.trim(), first.vnc_port);
+                    profile.sftp_port = first.sftp_port;
+                    let index = self.push_host(profile);
+                    hosts += 1;
+                    (self.hosts[index].id, true)
+                }
+            };
+            for address in &host.addresses {
+                if self.find_vnc(&address.host, address.vnc_port).is_none()
+                    && self
+                        .add_address(id, &address.host, address.vnc_port, address.sftp_port)
+                        .is_ok()
+                    && !created
+                {
+                    addresses += 1;
+                }
+            }
+        }
+        if hosts + addresses > 0 {
+            self.refresh();
+        }
+        (hosts, addresses)
+    }
+
     /// Forget one of the other addresses of host `id` (never the main one).
     /// Returns whether it existed.
     pub fn remove_address(&mut self, id: u64, host: &str, vnc_port: u16) -> bool {
@@ -1261,6 +1307,49 @@ remote_dir = "/"
         list.make_main_address(id, "10.1.2.3", 5900);
         assert_eq!(found(&list, "Tower SN1234.vnc"), Some(id));
         assert_eq!(list.find_for_vnc_file("Tower SN1234.vnc", &Rules::default()), None);
+    }
+
+    #[test]
+    fn supplied_hosts_join_the_saved_ones_without_duplicates() {
+        use crate::provided_hosts::ProvidedHost;
+        let address = |host: &str, vnc_port, sftp_port| HostAddress {
+            host: host.into(),
+            vnc_port,
+            sftp_port,
+        };
+        let provided = vec![
+            // Known by its relay address under another nickname.
+            ProvidedHost {
+                name: "Tower (managed)".into(),
+                addresses: vec![
+                    address("relay.example.com", 51234, None),
+                    address("10.1.2.3", 5900, None),
+                    address("tower.local", 5900, Some(2222)),
+                    // Belongs to "Other": stays there.
+                    address("relay.example.com", 52222, None),
+                ],
+            },
+            ProvidedHost {
+                name: "Other".into(),
+                addresses: vec![address("10.7.7.7", 5901, Some(22)), address("new.local", 5900, None)],
+            },
+        ];
+        let (mut list, id) = two_address_list();
+        assert_eq!(list.merge_provided(&provided), (1, 1));
+        let tower = list.get_id(id).unwrap();
+        assert_eq!(tower.nickname, "Tower", "a saved host keeps its nickname");
+        assert_eq!(tower.other_addresses.len(), 2);
+        assert_eq!(tower.sftp_port_at("tower.local", 5900, &Rules::default()), 2222);
+        // The name was taken, so the new host gets a unique one.
+        let added = list.find_vnc("new.local", 5900).unwrap();
+        assert_eq!(added.nickname, "Other (2)");
+        assert_eq!((added.host.as_str(), added.sftp_port), ("10.7.7.7", Some(22)));
+        assert_eq!(list.hosts().len(), 3);
+        assert!(list.take_dirty());
+
+        assert_eq!(list.merge_provided(&provided), (0, 0), "merging again adds nothing");
+        assert!(!list.take_dirty());
+        assert_eq!(list.hosts().len(), 3);
     }
 
     #[test]

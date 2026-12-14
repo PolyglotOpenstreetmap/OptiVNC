@@ -7,7 +7,7 @@ pub mod session_windows;
 mod sftp_ui;
 
 pub use app::OptiVncApp;
-pub use desktop::{modules_path, rules_path};
+pub use desktop::{hosts_path, modules_path, rules_path};
 
 /// Optional connection settings supplied at launch (e.g. from a `.vnc` file).
 #[derive(Debug, Clone)]

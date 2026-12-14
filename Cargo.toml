@@ -19,7 +19,7 @@ path = "src/main.rs"
 [features]
 default = []
 # Macro recording, playback and editing (GUI, `play` subcommand, OCR).
-macros = ["dep:base64", "dep:ocrs", "dep:rten", "dep:serde_json"]
+macros = ["dep:ocrs", "dep:rten"]
 
 [dependencies]
 optivnc_core = { path = "crates/optivnc_core" }
@@ -32,7 +32,8 @@ thiserror = "2"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 serde = { version = "1", features = ["derive"] }
-serde_json = { version = "1", optional = true }
+serde_json = "1"
+ron = "0.12" # reads the saved hosts outside the GUI (mcp)
 clap = { version = "4", features = ["derive"] }
 des = "0.8"
 toml = "1" # user rules file (docs/RULES.md)
@@ -42,7 +43,7 @@ eframe = { version = "0.37", features = ["persistence"] }
 egui = { version = "0.37", features = ["monochrome_emoji_fonts"] } # 0.37 no longer bundles emoji by default
 rfd = "0.15" # same as CommCenterII, so the app builds one rfd
 
-base64 = { version = "0.22", optional = true }
+base64 = "0.22"
 
 # OCR (only the macro verify steps use it)
 ocrs = { version = "0.11", optional = true }
