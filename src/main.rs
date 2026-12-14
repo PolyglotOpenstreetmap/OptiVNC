@@ -136,8 +136,13 @@ fn main() -> anyhow::Result<()> {
             // target and this one ends (see `single_instance`).
             let inbox = match gui::settings_folder().filter(|_| !cli.new_instance) {
                 Some(folder) => {
-                    let handed = launch.as_ref().and(target.as_deref()).unwrap_or("");
-                    match optivnc::single_instance::claim(&folder, handed) {
+                    // A link is written back from what was parsed: a
+                    // password in it is never passed on.
+                    let handed = match (&launch, target.as_deref()) {
+                        (Some(launch), Some(target)) => launch.handover_target(target),
+                        _ => String::new(),
+                    };
+                    match optivnc::single_instance::claim(&folder, &handed) {
                         optivnc::single_instance::Claim::Primary(inbox) => Some(inbox),
                         optivnc::single_instance::Claim::HandedOver => return Ok(()),
                         optivnc::single_instance::Claim::Alone => None,

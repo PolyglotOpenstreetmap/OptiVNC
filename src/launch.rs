@@ -137,6 +137,22 @@ pub fn parse_vnc_url(url: &str) -> Option<VncLaunch> {
     Some(VncLaunch { host, port })
 }
 
+/// `target` without the password of a `scheme://user:password@…` link, for
+/// messages and logs. Text that is no such link is returned as it is. This
+/// cuts at the last `@`, so it errs towards removing too much.
+pub fn without_password(target: &str) -> String {
+    let Some((scheme, rest)) = target.split_once("://") else {
+        return target.to_string();
+    };
+    let Some(at) = rest.rfind('@') else {
+        return target.to_string();
+    };
+    match rest[..at].split_once(':') {
+        Some((user, _)) => format!("{scheme}://{user}{}", &rest[at..]),
+        None => target.to_string(),
+    }
+}
+
 impl SftpLaunch {
     /// The link that [`parse_sftp_url`] reads back as `self`.
     pub fn url(&self) -> String {
@@ -253,6 +269,19 @@ mod tests {
         let launch = sftp("sftp://user:secret@box.example.com/srv");
         assert_eq!(launch.username.as_deref(), Some("user"));
         assert!(!launch.url().contains("secret"));
+    }
+
+    #[test]
+    fn a_password_is_left_out_of_what_is_shown() {
+        for (link, shown) in [
+            ("sftp://user:secret@:22", "sftp://user@:22"),
+            ("vnc://:secret@", "vnc://@"),
+            ("sftp://user:se/cr@et@host/srv", "sftp://user@host/srv"),
+            ("sftp://user@host/srv", "sftp://user@host/srv"),
+            ("device.vnc", "device.vnc"),
+        ] {
+            assert_eq!(without_password(link), shown);
+        }
     }
 
     #[test]
