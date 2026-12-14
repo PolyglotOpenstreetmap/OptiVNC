@@ -1673,6 +1673,12 @@ impl OptiVncApp {
         &mut self.hosts
     }
 
+    /// Do not connect to the last used host on the first frame: the program
+    /// was started for something else.
+    pub(crate) fn skip_startup_connect(&mut self) {
+        self.connect_on_first_frame = false;
+    }
+
     /// Offer "Open SFTP to this host" on connected sessions.
     pub(crate) fn enable_sftp_switch(&mut self) {
         self.sftp_switch = true;
@@ -1694,6 +1700,25 @@ impl OptiVncApp {
     pub(crate) fn show_endpoint(&mut self, host: &str, port: u16) {
         let credential = Self::keyring_lookup(host, &port.to_string());
         self.show_endpoint_with(host, port, credential);
+    }
+
+    /// [`Self::show_endpoint`] for a target another copy of the program
+    /// handed over, with the password of a `.vnc` file if it had one. A
+    /// session that had to be added for it (the focused one was in use)
+    /// gets a window of its own. Returns whether it did.
+    pub(crate) fn show_launched(&mut self, host: &str, port: u16, password: Option<String>) -> bool {
+        let before = self.sessions.ids();
+        let credential = match password {
+            Some(password) => (password, true),
+            None => Self::keyring_lookup(host, &port.to_string()),
+        };
+        self.show_endpoint_with(host, port, credential);
+        let added = self
+            .sessions
+            .ids()
+            .into_iter()
+            .find(|id| !before.contains(id));
+        added.is_some_and(|id| self.sessions.detach(id))
     }
 
     /// [`Self::show_endpoint`] with the keyring's answer for `host:port`

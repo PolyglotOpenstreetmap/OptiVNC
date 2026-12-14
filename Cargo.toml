@@ -48,6 +48,9 @@ base64 = { version = "0.22", optional = true }
 ocrs = { version = "0.11", optional = true }
 rten = { version = "0.22", optional = true }
 
+# Token for the hand-over between copies of the program (single_instance).
+getrandom = "0.3"
+
 [dev-dependencies]
 # The SSH loopback fixtures use russh's server API.
 russh = "0.60.3"

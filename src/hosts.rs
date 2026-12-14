@@ -130,7 +130,7 @@ pub fn rule_accounts(rules: &Rules, host: &str, port: Port) -> Vec<SftpAccount> 
                 .map(|account| SftpAccount {
                     username: account.username.clone(),
                     remote_dir: account.remote_dir.clone(),
-                    local_dir: String::new(),
+                    local_dir: crate::rules::expand_home(&account.local_dir),
                 })
                 .collect()
         })

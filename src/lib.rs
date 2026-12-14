@@ -4,12 +4,14 @@ pub mod connections;
 pub mod gui;
 pub mod hosts;
 pub mod keyring_pins;
+pub mod launch;
 #[cfg(feature = "macros")]
 pub mod macro_engine;
 #[cfg(feature = "macros")]
 pub mod ocr;
 pub mod rules;
 pub mod session_manager;
+pub mod single_instance;
 pub mod vnc_file;
 
 // The headless core lives in `optivnc_core`; re-exported so existing

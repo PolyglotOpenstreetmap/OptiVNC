@@ -5,7 +5,7 @@ use optivnc::automation::VncSession;
 #[cfg(feature = "macros")]
 use optivnc::macro_engine::Macro;
 use optivnc::vnc::TlsPolicy;
-use optivnc::{gui, vnc_file};
+use optivnc::gui;
 
 // ── CLI definition ────────────────────────────────────────────────────────────
 
@@ -37,9 +37,22 @@ struct Cli {
     #[arg(short, long, default_value_t = 3)]
     retries: u32,
 
-    /// Open a `.vnc` configuration file in the GUI (used by file association)
-    #[arg(value_name = "VNC_FILE")]
-    vnc_file: Option<String>,
+    /// Open the GUI on a `.vnc` configuration file, a `vnc://host[:port]`
+    /// link or an `sftp://[user@]host[:port][/folder]` link (used by the
+    /// file and link associations). Links carry no password.
+    #[arg(value_name = "TARGET")]
+    target: Option<String>,
+
+    /// Make this program open `.vnc` files and `vnc://` and `sftp://` links
+    /// for the current user, then exit
+    #[cfg(target_os = "windows")]
+    #[arg(long)]
+    register: bool,
+
+    /// Start a separate copy instead of handing the target to the OptiVNC
+    /// that is already running
+    #[arg(long)]
+    new_instance: bool,
 
     /// Subcommand — omit to launch the GUI
     #[command(subcommand)]
@@ -98,22 +111,35 @@ fn main() -> anyhow::Result<()> {
     match cli.command {
         // ── GUI mode (default) ────────────────────────────────────────────────
         None => {
-            // If a .vnc file was given (e.g. via file-association double-click),
-            // parse it and pass the settings to the GUI so it can pre-fill and
-            // optionally auto-connect.
-            let initial = cli.vnc_file.and_then(|path| {
-                let content = std::fs::read_to_string(&path)
-                    .map_err(|e| eprintln!("Cannot read {path}: {e}"))
-                    .ok()?;
-                let cfg = vnc_file::parse_vnc_file(&content)?;
-                Some(gui::InitialSettings {
-                    host: cfg.host,
-                    port: cfg.port,
-                    password: cfg.password,
-                    auto_connect: true, // open-via-file-association → connect immediately
-                })
+            #[cfg(target_os = "windows")]
+            if cli.register {
+                optivnc::launch::register_associations().map_err(anyhow::Error::msg)?;
+                println!("Registered .vnc files and vnc:// and sftp:// links.");
+                return Ok(());
+            }
+            // A .vnc file or a link (e.g. from a double-click or another
+            // program): start on it. One that cannot be used is reported and
+            // the GUI opens as usual.
+            let target = cli
+                .target
+                .map(|target| optivnc::single_instance::portable_target(&target));
+            let launch = target.as_deref().and_then(|target| {
+                gui::launch_for(target).map_err(|error| eprintln!("{error}")).ok()
             });
-            gui::run(initial)
+            // One process for all windows: a copy already running takes the
+            // target and this one ends (see `single_instance`).
+            let inbox = match gui::settings_folder().filter(|_| !cli.new_instance) {
+                Some(folder) => {
+                    let handed = launch.as_ref().and(target.as_deref()).unwrap_or("");
+                    match optivnc::single_instance::claim(&folder, handed) {
+                        optivnc::single_instance::Claim::Primary(inbox) => Some(inbox),
+                        optivnc::single_instance::Claim::HandedOver => return Ok(()),
+                        optivnc::single_instance::Claim::Alone => None,
+                    }
+                }
+                None => None,
+            };
+            gui::run(launch, inbox)
         }
 
         // ── Headless / scripting mode ─────────────────────────────────────────
