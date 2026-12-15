@@ -70,6 +70,12 @@ pub fn launch_for(target: &str) -> Result<Launch, String> {
     }
 }
 
+/// The window icon (title bar, taskbar, dock).
+fn app_icon() -> egui::IconData {
+    eframe::icon_data::from_png_bytes(include_bytes!("../../assets/icons/PNG/OptiVNC-256.png"))
+        .unwrap_or_default()
+}
+
 /// The folder eframe keeps OptiVNC's settings in.
 pub fn settings_folder() -> Option<std::path::PathBuf> {
     eframe::storage_dir(APP_ID)
@@ -85,6 +91,7 @@ pub fn run(
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("OptiVNC")
+            .with_icon(app_icon())
             .with_inner_size([1280.0, 820.0])
             .with_min_inner_size([640.0, 480.0]),
         ..Default::default()

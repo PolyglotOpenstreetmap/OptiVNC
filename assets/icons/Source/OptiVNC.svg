@@ -1,0 +1,32 @@
+<svg xmlns:xlink="http://www.w3.org/1999/xlink" xmlns="http://www.w3.org/2000/svg" width="1254" height="1254" viewBox="0 0 1254 1254">
+<title>OptiVNC</title>
+<defs>
+<radialGradient id="night"><stop stop-color="#000029"/><stop offset=".41" stop-color="#00002c"/><stop offset=".69" stop-color="#002268"/><stop offset=".84" stop-color="#000d48"/><stop offset="1" stop-color="#00002b"/></radialGradient>
+<linearGradient id="blue" x1="0" y1=".46" x2=".68" y2=".97"><stop stop-color="#004ef9"/><stop offset=".29" stop-color="#007cff"/><stop offset=".64" stop-color="#4c4afa"/><stop offset="1" stop-color="#bd4aff"/></linearGradient>
+<linearGradient id="sea" x1=".60" y1=".10" x2=".23" y2=".78"><stop stop-color="#00f2aa"/><stop offset=".48" stop-color="#00d9f9"/><stop offset="1" stop-color="#009aff"/></linearGradient>
+<radialGradient id="sky" cx="1" cy="1" r=".65"><stop stop-color="#576aff"/><stop offset=".48" stop-color="#258afa"/><stop offset="1" stop-color="#009eee" stop-opacity="0"/></radialGradient>
+<radialGradient id="ice"><stop stop-color="#7cfff9"/><stop offset="1" stop-color="#4cffff" stop-opacity="0"/></radialGradient>
+<radialGradient id="shine"><stop stop-color="#fff"/><stop offset="1" stop-color="#fff" stop-opacity="0"/></radialGradient>
+<linearGradient id="gold" x1=".15" y1=".03" x2=".78" y2="1"><stop stop-color="#ffe836"/><stop offset=".55" stop-color="#ffae00"/><stop offset="1" stop-color="#ff7900"/></linearGradient>
+<path id="loop" d="M1009 796 L867 708 A262.5 267.5 0 1 0 681 877.5 L741.5 1038.5 A432 437 0 1 1 1009 796Z"/>
+<clipPath id="edge"><path d="M1009 796 L867 708 A262.5 267.5 0 1 0 681 877.5 L741.5 1038.5 A432 437 0 1 1 1009 796Z"/></clipPath>
+<path id="fold" d="M187 655 C205 600 332 490 466 402 L560 449 731 644 1060 869 1130 120 150 103Z"/>
+</defs>
+<rect id="background" width="1254" height="1254" fill="url(#night)"/>
+<g id="symbol">
+<g clip-path="url(#edge)">
+<use xlink:href="#loop" fill="url(#blue)"/>
+<ellipse cx="371" cy="509" rx="124" ry="260" fill="url(#ice)" opacity=".48"/>
+<ellipse cx="631" cy="858" rx="250" ry="145" fill="url(#shine)" opacity=".39"/>
+<use xlink:href="#fold" fill="url(#sea)"/>
+<use xlink:href="#fold" fill="url(#sky)"/>
+<ellipse cx="456" cy="359" rx="273" ry="179" fill="url(#ice)" transform="rotate(-32 456 359)"/>
+<ellipse cx="480" cy="232" rx="181" ry="21" fill="url(#shine)" transform="rotate(-20 480 232)"/>
+<ellipse cx="490" cy="226" rx="84" ry="10" fill="url(#shine)" transform="rotate(-20 490 226)"/>
+<ellipse cx="620" cy="619" rx="432" ry="437" fill="none" stroke="#adffff" stroke-width="14" opacity=".27" filter="url(#blur)"/>
+<path d="M187 655 C205 600 332 490 466 402" stroke="#9affff" stroke-width="3" fill="none" opacity=".6"/>
+</g>
+<path id="pointer" d="M625 616.5 967 810.5 858.5 841.5 961 981.5 898 1028 797.5 885.5 745 959.5Z" fill="url(#gold)"/>
+</g>
+<filter id="blur" x="-30%" y="-30%" width="160%" height="160%"><feGaussianBlur stdDeviation="10"/></filter>
+</svg>
