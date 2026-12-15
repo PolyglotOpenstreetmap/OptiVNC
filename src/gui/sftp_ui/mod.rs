@@ -39,8 +39,17 @@ impl Profile {
         format!("{}@{}", self.username, self.endpoint())
     }
 
+    #[cfg(not(test))]
     fn credential_entry(&self) -> Result<keyring::Entry, keyring::Error> {
         keyring::Entry::new("optivnc_sftp", &self.label())
+    }
+
+    /// In tests an entry of its own that holds nothing, so no test can
+    /// read, write or remove a password in the real keyring.
+    #[cfg(test)]
+    fn credential_entry(&self) -> Result<keyring::Entry, keyring::Error> {
+        let credential = keyring::mock::MockCredential::default();
+        Ok(keyring::Entry::new_with_credential(Box::new(credential)))
     }
 }
 
