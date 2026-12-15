@@ -13,10 +13,11 @@
 //! password (see `crate::launch`).
 
 use std::fs::File;
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
 use std::path::Path;
 use std::sync::mpsc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -27,6 +28,8 @@ const MAX_TARGET: u64 = 32 * 1024;
 /// How long a later copy waits for a primary that is still starting.
 const HANDOVER_WAIT: Duration = Duration::from_secs(3);
 const IO_TIMEOUT: Duration = Duration::from_secs(2);
+/// Hand-overs read at once; more than this are dropped, not queued.
+const MAX_CLIENTS: usize = 8;
 
 /// Called from the listener thread when a target arrives, to wake the GUI.
 type Waker = Box<dyn Fn() + Send + Sync>;
@@ -118,7 +121,7 @@ fn listen(dir: &Path, lock: File) -> std::io::Result<Inbox> {
     let token: String = random.iter().map(|byte| format!("{byte:02x}")).collect();
     // Written beside the lock, then renamed, so a reader never sees half.
     let partial = dir.join(format!("{ADDRESS_FILE}.{}", std::process::id()));
-    std::fs::write(&partial, format!("{port}\n{token}\n"))?;
+    write_private(&partial, &format!("{port}\n{token}\n"))?;
     std::fs::rename(&partial, dir.join(ADDRESS_FILE))?;
 
     let (sender, targets) = mpsc::channel();
@@ -127,14 +130,31 @@ fn listen(dir: &Path, lock: File) -> std::io::Result<Inbox> {
     std::thread::Builder::new()
         .name("single-instance".into())
         .spawn(move || {
+            let token: Arc<str> = token.into();
+            let busy = Arc::new(AtomicUsize::new(0));
             for stream in listener.incoming().flatten() {
-                if let Some(target) = receive(stream, &token) {
-                    if sender.send(target).is_err() {
-                        break;
-                    }
-                    if let Some(wake) = wake.get() {
-                        wake();
-                    }
+                // Each hand-over is read on its own thread, so a client that
+                // sends nothing (or sends slowly) holds up no other one.
+                if busy.fetch_add(1, Ordering::SeqCst) >= MAX_CLIENTS {
+                    busy.fetch_sub(1, Ordering::SeqCst);
+                    continue;
+                }
+                let (token, sender, wake, done) =
+                    (token.clone(), sender.clone(), wake.clone(), busy.clone());
+                let reader = std::thread::Builder::new()
+                    .name("single-instance-client".into())
+                    .spawn(move || {
+                        if let Some(target) = receive(stream, &token) {
+                            if sender.send(target).is_ok() {
+                                if let Some(wake) = wake.get() {
+                                    wake();
+                                }
+                            }
+                        }
+                        done.fetch_sub(1, Ordering::SeqCst);
+                    });
+                if reader.is_err() {
+                    busy.fetch_sub(1, Ordering::SeqCst);
                 }
             }
         })?;
@@ -145,24 +165,57 @@ fn listen(dir: &Path, lock: File) -> std::io::Result<Inbox> {
     })
 }
 
+/// Write `text` to a new file at `path` that only this user can read: the
+/// token in it is what lets a process hand a target to the primary.
+fn write_private(path: &Path, text: &str) -> std::io::Result<()> {
+    // A file left by an earlier process with this id may be readable by
+    // others: the mode below only applies to a file created here.
+    match std::fs::remove_file(path) {
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => return Err(error),
+        _ => {}
+    }
+    let mut options = File::options();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    options.open(path)?.write_all(text.as_bytes())
+}
+
 /// Read one hand-over: the token line, then the target line. Anything else
-/// (a wrong token, an oversized or unfinished message) is dropped.
-fn receive(stream: TcpStream, token: &str) -> Option<String> {
-    stream.set_read_timeout(Some(IO_TIMEOUT)).ok()?;
+/// (a wrong token, an oversized or unfinished message, one not complete
+/// within [`IO_TIMEOUT`] in all) is dropped.
+fn receive(mut stream: TcpStream, token: &str) -> Option<String> {
+    let deadline = Instant::now() + IO_TIMEOUT;
     stream.set_write_timeout(Some(IO_TIMEOUT)).ok()?;
-    let mut reader = BufReader::new((&stream).take(MAX_TARGET));
-    let mut given = String::new();
-    reader.read_line(&mut given).ok()?;
-    if given.trim_end_matches(['\r', '\n']) != token {
+    let mut message = Vec::new();
+    let mut chunk = [0u8; 1024];
+    // Two lines: the token, then the target.
+    while message.iter().filter(|&&byte| byte == b'\n').count() < 2 {
+        let left = deadline.checked_duration_since(Instant::now())?;
+        if left.is_zero() || message.len() as u64 >= MAX_TARGET {
+            return None;
+        }
+        stream.set_read_timeout(Some(left)).ok()?;
+        match stream.read(&mut chunk) {
+            Ok(0) | Err(_) => return None,
+            Ok(count) => message.extend_from_slice(&chunk[..count]),
+        }
+    }
+    // The last read may have taken the message past the limit.
+    if message.len() as u64 > MAX_TARGET {
         return None;
     }
-    let mut target = String::new();
-    reader.read_line(&mut target).ok()?;
-    if !target.ends_with('\n') {
+    let message = String::from_utf8(message).ok()?;
+    let (given, rest) = message.split_once('\n')?;
+    if given.trim_end_matches('\r') != token {
         return None;
     }
-    (&stream).write_all(b"ok\n").ok()?;
-    Some(target.trim_end_matches(['\r', '\n']).to_string())
+    let (target, _) = rest.split_once('\n')?;
+    stream.write_all(b"ok\n").ok()?;
+    Some(target.trim_end_matches('\r').to_string())
 }
 
 fn address(dir: &Path) -> Option<(u16, String)> {
@@ -225,17 +278,22 @@ mod tests {
         let Claim::Primary(inbox) = claim(&dir, "") else {
             panic!("the first copy is the primary");
         };
-        let woken = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let woken = Arc::new(AtomicUsize::new(0));
         let count = woken.clone();
         inbox.set_waker(move || {
-            count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            count.fetch_add(1, Ordering::SeqCst);
         });
         assert!(matches!(claim(&dir, "sftp://user@host:40001/backup"), Claim::HandedOver));
         assert_eq!(next(&inbox).as_deref(), Some("sftp://user@host:40001/backup"));
         // No target: only asks for the window.
         assert!(matches!(claim(&dir, ""), Claim::HandedOver));
         assert_eq!(next(&inbox).as_deref(), Some(""));
-        assert_eq!(woken.load(std::sync::atomic::Ordering::SeqCst), 2);
+        // The waker runs after the target is queued: wait for it.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while woken.load(Ordering::SeqCst) < 2 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(woken.load(Ordering::SeqCst), 2);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -267,9 +325,48 @@ mod tests {
         assert_eq!(send("guess\nvnc://evil\n".into()), "");
         assert_eq!(send(format!("{token}\nvnc://cut-off")), "");
         assert!(hand_over(&dir, "vnc://two\nlines").is_err());
+        // Complete, but longer than allowed however it is split into reads;
+        // one that just fits is taken.
+        let fill = |total: u64| "x".repeat(total as usize - token.len() - 2);
+        assert_eq!(send(format!("{token}\n{}\n", fill(MAX_TARGET + 1))), "");
+        assert_eq!(send(format!("{token}\n{}\n", fill(MAX_TARGET + 500))), "");
+        assert_eq!(send(format!("{token}\n{}\n", fill(MAX_TARGET))), "ok\n");
+        assert_eq!(next(&inbox), Some(fill(MAX_TARGET)));
         assert_eq!(send(format!("{token}\nvnc://good\n")), "ok\n");
         assert_eq!(next(&inbox).as_deref(), Some("vnc://good"));
         assert_eq!(inbox.try_next(), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_silent_client_is_dropped_and_holds_up_no_other() {
+        let dir = folder("slow");
+        let Claim::Primary(inbox) = claim(&dir, "") else {
+            panic!("primary");
+        };
+        let (port, token) = address(&dir).unwrap();
+        // Sends half the token, then nothing.
+        let mut slow = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).unwrap();
+        slow.write_all(&token.as_bytes()[..4]).unwrap();
+        let started = Instant::now();
+        assert!(hand_over(&dir, "vnc://prompt").is_ok());
+        assert_eq!(next(&inbox).as_deref(), Some("vnc://prompt"));
+        assert!(started.elapsed() < IO_TIMEOUT, "the slow client was waited for");
+        // The slow one is closed once its time is up, whatever it sent.
+        slow.set_read_timeout(Some(IO_TIMEOUT * 3)).unwrap();
+        let mut answer = String::new();
+        assert_eq!(slow.read_to_string(&mut answer).ok(), Some(0));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn only_the_user_can_read_the_token() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = folder("private");
+        let _primary = claim(&dir, "");
+        let mode = std::fs::metadata(dir.join(ADDRESS_FILE)).unwrap().permissions().mode();
+        assert_eq!(mode & 0o077, 0, "mode {mode:o}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

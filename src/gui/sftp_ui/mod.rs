@@ -80,9 +80,12 @@ pub(super) struct Target {
     pub(super) account: Option<SftpAccount>,
     /// Id of the saved host it came from, if any.
     pub(super) host_id: Option<u64>,
-    /// Rule accounts found for the VNC endpoint, offered in the account
-    /// list while the form stays on this endpoint.
-    pub(super) suggested: Vec<SftpAccount>,
+    /// The VNC port the switch came from: the rules are asked for accounts
+    /// by it, to offer in the account list while the form stays on this
+    /// endpoint.
+    pub(super) source: Option<Port>,
+    /// A folder the link named: opened even in a tab that is reused.
+    pub(super) folder: Option<String>,
 }
 
 pub(super) struct Workspace {
@@ -153,6 +156,9 @@ impl Workspace {
             Some(id) => {
                 if let Some(session) = self.sessions.get_mut(id) {
                     session.state.associate(&target);
+                    if let Some(folder) = &target.folder {
+                        session.state.open_folder(folder);
+                    }
                 }
                 id
             }
@@ -399,12 +405,19 @@ struct Tab {
     port: String,
     password: String,
     remember: bool,
+    /// The user set "Remember password" for this login themself, so a
+    /// saved password that is loaded does not tick it again.
+    remember_chosen: bool,
+    /// A folder asked for while another operation ran; opened after it.
+    pending_folder: Option<String>,
     profile: Option<Profile>,
     /// Id of the saved host the form is associated with (picked, saved to,
     /// or passed by the VNC switch).
     selected_host: Option<u64>,
-    /// Rule accounts the VNC switch found for `host:port`.
-    suggestions: Option<(String, u16, Vec<SftpAccount>)>,
+    /// The SFTP endpoint a VNC switch filled in and the port the rules are
+    /// asked by for its accounts. They are looked up when shown, so they
+    /// follow the rules in use.
+    suggestions: Option<(String, u16, Port)>,
     /// The account's remote folder, opened after connecting.
     start_remote: String,
     /// The account's local folder, shown in the local pane.
@@ -413,7 +426,7 @@ struct Tab {
     /// "Open VNC to this host" was clicked; the workspace collects it.
     vnc_request: bool,
     /// Id and nickname of the saved host a delete prompt shows.
-    pending_delete: Option<(u64, String)>,
+    pending_delete: Option<crate::hosts::ShownHost>,
     trust_request: Option<String>,
     /// Saved and presented fingerprints of a server whose key changed.
     key_change: Option<(String, String)>,
@@ -441,6 +454,8 @@ impl Tab {
             port: "22".into(),
             password: String::new(),
             remember: false,
+            remember_chosen: false,
+            pending_folder: None,
             profile: None,
             selected_host: None,
             suggestions: None,
@@ -503,8 +518,43 @@ impl Tab {
         if target.host_id.is_some() {
             self.selected_host = target.host_id;
         }
-        self.suggestions = (!target.suggested.is_empty())
-            .then(|| (target.host.clone(), target.port, target.suggested.clone()));
+        self.suggestions = target
+            .source
+            .map(|source| (target.host.clone(), target.port, source));
+    }
+
+    /// Show the remote folder a link named: now when connected, else once
+    /// the connection is there.
+    fn open_folder(&mut self, path: &str) {
+        self.start_remote = path.to_string();
+        self.remote_input = remote_start(path);
+        if let Some(profile) = &mut self.profile {
+            profile.remote = folder(path).into();
+        }
+        if self.connected {
+            if self.activity.is_some() {
+                // Busy: asking now would be dropped, and the operation's
+                // own listing would put the old folder back.
+                self.pending_folder = Some(self.remote_input.clone());
+            } else {
+                self.list_remote(self.remote_input.clone());
+            }
+        }
+    }
+
+    /// Forget the "Remember password" choice: the form is on another login.
+    fn reset_remember(&mut self) {
+        self.remember = false;
+        self.remember_chosen = false;
+    }
+
+    /// Use the password the keyring has for this login. It stays saved
+    /// unless the user cleared "Remember password" themself.
+    fn use_saved_password(&mut self, password: String) {
+        self.password = password;
+        if !self.remember_chosen {
+            self.remember = true;
+        }
     }
 
     /// The selected saved host, only while the form is on its SFTP
@@ -542,7 +592,7 @@ impl Tab {
         self.selected_host = target.host_id;
         self.associate(target);
         self.password.clear();
-        self.remember = false;
+        self.reset_remember();
         match &target.account {
             Some(account) => self.apply_account(ctx, account),
             None => {
@@ -558,7 +608,7 @@ impl Tab {
     fn apply_account(&mut self, ctx: &Context, account: &SftpAccount) {
         if self.username != account.username {
             self.password.clear();
-            self.remember = false;
+            self.reset_remember();
         }
         self.username = account.username.clone();
         self.start_remote = account.remote_dir.clone();
@@ -609,8 +659,7 @@ impl Tab {
     fn connect_with_saved(&mut self, ctx: &Context, prefs: &Preferences, saved: Option<String>) {
         match saved {
             Some(password) => {
-                self.password = password;
-                self.remember = true;
+                self.use_saved_password(password);
                 self.connect(ctx, prefs);
             }
             None => {
@@ -663,10 +712,7 @@ impl Tab {
                 .credential_entry()
                 .and_then(|entry| entry.get_password())
             {
-                Ok(password) => {
-                    self.password = password;
-                    self.remember = true;
-                }
+                Ok(password) => self.use_saved_password(password),
                 Err(keyring::Error::NoEntry) => {}
                 Err(error) => {
                     self.set_notice(format!("Could not read saved password: {error}"), true);
@@ -721,6 +767,7 @@ impl Tab {
         self.remote_ready = false;
         self.remote_rows.clear();
         self.remote_selection = Selection::default();
+        self.pending_folder = None;
         self.password.clear();
         self.set_notice("Disconnected.", false);
     }
@@ -784,7 +831,7 @@ impl Tab {
                     self.activity = None;
                     if let Err(error) = self.remember_password() {
                         self.set_notice(
-                            format!("Connected. Could not store password: {error}"),
+                            format!("Connected. Could not update the saved password: {error}"),
                             true,
                         );
                     } else {
@@ -843,18 +890,33 @@ impl Tab {
                         }
                         _ => {}
                     }
+                    // A folder asked for meanwhile, once nothing else runs
+                    // (after the listing just started above, if any).
+                    if self.activity.is_none()
+                        && self.connected
+                        && let Some(path) = self.pending_folder.take()
+                    {
+                        self.list_remote(path);
+                    }
                 }
             }
         }
     }
 
+    /// Store the password this connection used, or, with "Remember
+    /// password" cleared, remove the one stored for this login earlier.
     fn remember_password(&self) -> Result<(), keyring::Error> {
+        let Some(profile) = &self.profile else {
+            return Ok(());
+        };
+        let entry = profile.credential_entry()?;
         if self.remember {
-            if let Some(profile) = &self.profile {
-                profile.credential_entry()?.set_password(&self.password)?;
-            }
+            return entry.set_password(&self.password);
         }
-        Ok(())
+        match entry.delete_credential() {
+            Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
+            Err(error) => Err(error),
+        }
     }
 
     fn profile_controls(&mut self, ui: &mut Ui, env: &mut Env) {
@@ -877,7 +939,7 @@ impl Tab {
                     }
                     if host_changed || port_changed || username.changed() {
                         self.password.clear();
-                        self.remember = false;
+                        self.reset_remember();
                     }
                     ui.label("Password");
                     let password = ui.add_sized(
@@ -909,7 +971,9 @@ impl Tab {
         ui.horizontal_wrapped(|ui| {
             ui.add_enabled_ui(!locked, |ui| {
                 ui.horizontal_wrapped(|ui| {
-                    ui.checkbox(&mut self.remember, "Remember password");
+                    if ui.checkbox(&mut self.remember, "Remember password").changed() {
+                        self.remember_chosen = true;
+                    }
                     self.host_combo(ui, &ctx, env);
                     self.account_combo(ui, &ctx, env);
                 });
@@ -924,8 +988,9 @@ impl Tab {
             let selected = self
                 .selected_host
                 .and_then(|id| env.hosts.get_id(id))
-                .map(|host| (host.id, host.nickname.clone()));
-            if let Some((host_id, nickname)) = selected {
+                .map(HostProfile::shown);
+            if let Some(shown) = selected {
+                let (host_id, nickname) = (shown.id, shown.nickname.clone());
                 let has_account = self
                     .selected_record(env.hosts, env.rules)
                     .is_some_and(|host| host.account(self.username.trim()).is_some());
@@ -945,7 +1010,7 @@ impl Tab {
                     .on_hover_text("Delete this host from the VNC and SFTP lists")
                     .clicked()
                 {
-                    self.pending_delete = Some((host_id, nickname));
+                    self.pending_delete = Some(shown);
                 }
             }
             if self.connected
@@ -1027,7 +1092,7 @@ impl Tab {
             self.port = host.effective_sftp_port(env.rules).to_string();
             self.selected_host = Some(host.id);
             self.password.clear();
-            self.remember = false;
+            self.reset_remember();
             match host.accounts_or_defaults(env.rules).first() {
                 Some(account) => self.apply_account(ctx, account),
                 None => {
@@ -1043,10 +1108,9 @@ impl Tab {
     /// The saved host's accounts, then rule defaults it lacks, then a way to
     /// start a new one.
     fn account_combo(&mut self, ui: &mut Ui, ctx: &Context, env: &mut Env) {
-        let host = self
-            .selected_host
-            .and_then(|id| env.hosts.get_id(id))
-            .filter(|host| same_host(&host.host, &self.host));
+        // Only while the form is on the saved host's SFTP endpoint, port
+        // included: another port is another machine's accounts.
+        let host = self.selected_record(env.hosts, env.rules);
         let saved: Vec<SftpAccount> = host.map(|host| host.accounts.clone()).unwrap_or_default();
         let suggested: Vec<SftpAccount> = self
             .rule_suggestions(host, env.rules)
@@ -1087,7 +1151,7 @@ impl Tab {
         } else if new_account {
             self.username.clear();
             self.password.clear();
-            self.remember = false;
+            self.reset_remember();
             self.start_remote.clear();
             self.start_local.clear();
             self.focus = Some(FocusField::Username);
@@ -1095,31 +1159,35 @@ impl Tab {
         }
     }
 
-    /// Rule accounts to offer: the saved host's (looked up by its VNC
-    /// endpoint), else those the VNC switch found for this endpoint, else the
-    /// first rule matching the form's SFTP endpoint.
+    /// Rule accounts to offer: those the VNC switch found, while the form
+    /// is still on the endpoint it filled in; else the saved host's, looked
+    /// up by the VNC endpoint of the address the form is on (which need not
+    /// be its main one); else the first rule matching the form's SFTP
+    /// endpoint.
     fn rule_suggestions(&self, host: Option<&HostProfile>, rules: &Rules) -> Vec<SftpAccount> {
-        match (host, self.port.trim().parse::<u16>()) {
-            (Some(host), _) => rule_accounts(rules, &host.host, Port::Vnc(host.vnc_port)),
-            (None, Ok(port)) => match &self.suggestions {
-                Some((host, suggested_port, accounts))
-                    if *suggested_port == port && same_host(host, &self.host) =>
-                {
-                    accounts.clone()
-                }
-                _ => rule_accounts(rules, self.host.trim(), Port::Sftp(port)),
-            },
-            (None, Err(_)) => Vec::new(),
+        let Ok(port) = self.port.trim().parse::<u16>() else {
+            return Vec::new();
+        };
+        if let Some((host, suggested_port, source)) = &self.suggestions
+            && *suggested_port == port
+            && same_host(host, &self.host)
+        {
+            return rule_accounts(rules, host, *source);
+        }
+        match host.and_then(|host| host.sftp_address(&self.host, port, rules)) {
+            Some(address) => rule_accounts(rules, &address.host, Port::Vnc(address.vnc_port)),
+            None => rule_accounts(rules, self.host.trim(), Port::Sftp(port)),
         }
     }
 
     /// Delete exactly the host the prompt showed, or nothing if it was
     /// replaced, renamed or removed in the meantime.
     fn confirm_delete(&mut self, hosts: &mut HostList) {
-        let Some((host_id, nickname)) = self.pending_delete.take() else {
+        let Some(shown) = self.pending_delete.take() else {
             return;
         };
-        if hosts.remove_exact(host_id, &nickname).is_some() {
+        let (host_id, nickname) = (shown.id, shown.nickname.clone());
+        if hosts.remove_exact(&shown).is_some() {
             self.set_notice(format!("Deleted \"{nickname}\"."), false);
             if self.selected_host == Some(host_id) {
                 self.selected_host = None;
@@ -1503,7 +1571,7 @@ impl Tab {
                 self.confirmation = None;
             }
         }
-        if let Some((_, nickname)) = self.pending_delete.clone() {
+        if let Some(nickname) = self.pending_delete.as_ref().map(|shown| shown.nickname.clone()) {
             let mut delete = false;
             let response = egui::Modal::new(Id::unique(("sftp_delete_host", id))).show(ctx, |ui| {
                 ui.heading("Delete host?");
@@ -1756,8 +1824,27 @@ mod tests {
             port,
             account: None,
             host_id: None,
-            suggested: Vec::new(),
+            source: None,
+            folder: None,
         }
+    }
+
+    #[test]
+    fn a_link_folder_is_opened_in_a_reused_tab() {
+        let ctx = Context::default();
+        let mut workspace = Workspace::new(None);
+        workspace.open(&ctx, target("box.example.com", 22));
+        let id = workspace.sessions.focused().unwrap();
+        workspace.sessions.get_mut(id).unwrap().state.remote_input = "/alpha".into();
+        let mut again = target("box.example.com", 22);
+        again.folder = Some("/beta".into());
+        workspace.open(&ctx, again);
+        assert_eq!(workspace.sessions.focused(), Some(id));
+        let tab = &workspace.sessions.get(id).unwrap().state;
+        assert_eq!((tab.remote_input.as_str(), tab.start_remote.as_str()), ("/beta", "/beta"));
+        // Without one, the tab stays where it is.
+        workspace.open(&ctx, target("box.example.com", 22));
+        assert_eq!(workspace.sessions.get(id).unwrap().state.remote_input, "/beta");
     }
 
     #[test]
@@ -1878,6 +1965,105 @@ mod tests {
     }
 
     #[test]
+    fn a_loaded_password_does_not_undo_a_cleared_remember_choice() {
+        // Nobody chose: a password that was saved stays saved.
+        let mut tab = Tab::new();
+        tab.use_saved_password("saved".into());
+        assert!(tab.remember && tab.password == "saved");
+        // Cleared by the user, then connected with the saved password: it
+        // is used, and `remember_password` goes on to remove it.
+        tab.remember = false;
+        tab.remember_chosen = true;
+        tab.use_saved_password("saved".into());
+        assert!(!tab.remember && tab.password == "saved");
+        // On another login the choice starts over.
+        tab.reset_remember();
+        tab.use_saved_password("other".into());
+        assert!(tab.remember);
+        // The automatic connection keeps a cleared choice too.
+        let mut tab = Tab::new();
+        tab.remember_chosen = true;
+        tab.connect_with_saved(&Context::default(), &Preferences::default(), Some("saved".into()));
+        assert!(!tab.remember && tab.password == "saved");
+    }
+
+    #[test]
+    fn rule_accounts_are_those_of_the_address_the_form_is_on() {
+        // One rule per network: the relay's accounts are not the LAN's.
+        let rules = Rules::parse(
+            "[[rule]]\nname = \"Relay\"\nhosts = [\"relay.example.com\"]\n\
+             vnc_port = \"5####\"\nsftp_port = \"4####\"\n\
+             [[rule.account]]\nusername = \"relayuser\"\n\
+             [[rule]]\nname = \"LAN\"\nhosts = [\"10.*\"]\n\
+             [[rule.account]]\nusername = \"lanuser\"\n",
+        )
+        .unwrap();
+        let mut hosts = HostList::from_hosts(vec![HostProfile::new("Tower", "relay.example.com", 51234)]);
+        let id = hosts.get("Tower").unwrap().id;
+        hosts.add_address(id, "10.1.2.3", 5900, None).unwrap();
+        let names = |tab: &Tab| -> Vec<String> {
+            tab.rule_suggestions(tab.selected_record(&hosts, &rules), &rules)
+                .into_iter()
+                .map(|account| account.username)
+                .collect()
+        };
+        let mut tab = Tab::new();
+        tab.selected_host = Some(id);
+        // On the host's other address: that address's rule, not the main one's.
+        tab.host = "10.1.2.3".into();
+        tab.port = "22".into();
+        assert_eq!(names(&tab), ["lanuser"]);
+        tab.host = "relay.example.com".into();
+        tab.port = "41234".into();
+        assert_eq!(names(&tab), ["relayuser"]);
+        // The VNC switch's own endpoint is asked while the form stays on it.
+        tab.suggestions = Some(("10.1.2.3".into(), 22, Port::Vnc(5900)));
+        assert_eq!(names(&tab), ["relayuser"], "the form is elsewhere");
+        tab.host = "10.1.2.3".into();
+        tab.port = "22".into();
+        assert_eq!(names(&tab), ["lanuser"]);
+        // Off every address of the host, no record is selected.
+        tab.port = "2222".into();
+        tab.suggestions = None;
+        assert!(tab.selected_record(&hosts, &rules).is_none());
+    }
+
+    #[test]
+    fn a_folder_asked_for_during_an_operation_is_opened_after_it() {
+        let ctx = Context::default();
+        let mut tab = Tab::new();
+        tab.local_initial = false;
+        let (worker, events, mut jobs) = Worker::fake();
+        tab.worker = Some(worker);
+        tab.connected = true;
+        let listing = |path: &str| {
+            Event::Complete(Ok(Output::Listing {
+                path: path.into(),
+                entries: Vec::new(),
+            }))
+        };
+        // Idle: opened at once.
+        tab.open_folder("/alpha");
+        assert!(matches!(jobs.try_recv(), Ok(Job::List(path)) if path == "/alpha"));
+        // Asked for while that listing still runs: kept, not dropped.
+        tab.open_folder("/beta");
+        assert!(jobs.try_recv().is_err());
+        events.send(listing("/alpha")).unwrap();
+        tab.poll(&ctx);
+        assert!(matches!(jobs.try_recv(), Ok(Job::List(path)) if path == "/beta"));
+        events.send(listing("/beta")).unwrap();
+        tab.poll(&ctx);
+        assert_eq!((tab.remote_path.as_str(), tab.remote_input.as_str()), ("/beta", "/beta"));
+        assert!(jobs.try_recv().is_err() && tab.pending_folder.is_none());
+
+        // Not connected yet: only the folder to start in changes.
+        let mut tab = Tab::new();
+        tab.open_folder("/gamma");
+        assert_eq!(tab.start_remote, "/gamma");
+        assert!(tab.pending_folder.is_none());
+    }
+
+    #[test]
     fn reused_tab_takes_the_host_association_and_suggestions() {
         let ctx = Context::default();
         let mut workspace = Workspace::new(None);
@@ -1885,24 +2071,32 @@ mod tests {
         let id = workspace.sessions.focused().unwrap();
         let mut again = target("box.example.com", 22);
         again.host_id = Some(7);
-        again.suggested = vec![SftpAccount {
-            username: "tech".into(),
-            ..Default::default()
-        }];
+        // Switched from VNC on relay port 51234, which the rules map here.
+        again.source = Some(Port::Vnc(51234));
+        let rules = |username: &str| {
+            Rules::parse(&format!(
+                "[[rule]]\nname = \"Relay\"\nhosts = [\"box.example.com\"]\n\
+                 vnc_port = \"5####\"\nsftp_port = 22\n\
+                 [[rule.account]]\nusername = \"{username}\"\n"
+            ))
+            .unwrap()
+        };
         workspace.open(&ctx, again);
         assert_eq!(workspace.sessions.focused(), Some(id));
         let tab = &mut workspace.sessions.get_mut(id).unwrap().state;
         assert_eq!(tab.selected_host, Some(7));
         // The switch's suggestions are offered while the form stays there.
-        let names = |tab: &Tab| -> Vec<String> {
-            tab.rule_suggestions(None, &Rules::default())
+        let names = |tab: &Tab, rules: &Rules| -> Vec<String> {
+            tab.rule_suggestions(None, rules)
                 .into_iter()
                 .map(|a| a.username)
                 .collect()
         };
-        assert_eq!(names(tab), ["tech"]);
+        assert_eq!(names(tab, &rules("tech")), ["tech"]);
+        // Rules imported meanwhile are the ones asked.
+        assert_eq!(names(tab, &rules("admin")), ["admin"]);
         tab.port = "2222".into();
-        assert!(names(tab).is_empty());
+        assert!(names(tab, &rules("tech")).is_empty());
         tab.port = "22".into();
         // The association travels with the connected endpoint.
         tab.connected = true;
@@ -1939,10 +2133,10 @@ mod tests {
     #[test]
     fn delete_prompt_removes_only_the_record_it_showed() {
         let mut hosts = HostList::from_hosts(vec![HostProfile::new("A", "a.example.com", 5900)]);
-        let shown = hosts.get("A").unwrap().id;
+        let shown = hosts.get("A").unwrap().shown();
         let mut tab = Tab::new();
-        tab.selected_host = Some(shown);
-        tab.pending_delete = Some((shown, "A".into()));
+        tab.selected_host = Some(shown.id);
+        tab.pending_delete = Some(shown);
         // Replaced meanwhile by another record under the same nickname.
         hosts.remove("A");
         hosts.save_vnc("A", "other.example.com", 5900);
@@ -1950,9 +2144,9 @@ mod tests {
         assert_eq!(hosts.hosts().len(), 1);
         assert!(tab.error && tab.pending_delete.is_none());
         // The record shown is deleted.
-        let current = hosts.get("A").unwrap().id;
-        tab.selected_host = Some(current);
-        tab.pending_delete = Some((current, "A".into()));
+        let current = hosts.get("A").unwrap().shown();
+        tab.selected_host = Some(current.id);
+        tab.pending_delete = Some(current);
         tab.confirm_delete(&mut hosts);
         assert!(hosts.is_empty());
         assert_eq!(tab.selected_host, None);

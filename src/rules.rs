@@ -450,15 +450,14 @@ impl Rules {
 fn staging_file(destination: &Path) -> std::io::Result<(std::path::PathBuf, std::fs::File)> {
     use std::sync::atomic::{AtomicU64, Ordering};
     static NEXT: AtomicU64 = AtomicU64::new(0);
-    let name = destination
-        .file_name()
-        .map_or_else(|| RULES_FILE.into(), |name| name.to_string_lossy());
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |elapsed| elapsed.subsec_nanos());
     loop {
         let partial = destination.with_file_name(format!(
-            ".{name}.{}-{}-{nanos}.partial",
+            // A fixed, short name: one built from the destination's could be
+            // longer than the filesystem allows when the destination's is not.
+            ".optivnc-rules.{}-{}-{nanos}.partial",
             std::process::id(),
             NEXT.fetch_add(1, Ordering::Relaxed)
         ));
@@ -1018,6 +1017,12 @@ sftp_port = "4###"
         assert_eq!(a.parent(), Some(dir.as_path()));
         std::fs::remove_file(&a).unwrap();
         std::fs::remove_file(&b).unwrap();
+
+        // The longest name a filesystem takes still has room for the stage.
+        let long = dir.join(format!("{}.toml", "r".repeat(250)));
+        let (stage, _) = staging_file(&long).unwrap();
+        assert!(stage.file_name().unwrap().len() < 64);
+        std::fs::remove_file(&stage).unwrap();
 
         let source = dir.join("mine.toml");
         std::fs::write(&source, EXAMPLE).unwrap();

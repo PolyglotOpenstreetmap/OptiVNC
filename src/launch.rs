@@ -91,10 +91,12 @@ fn percent_encode(text: &str, keep_slash: bool) -> String {
     out
 }
 
-/// `host`, in brackets when it is an IPv6 literal.
+/// `host`, in brackets when it is an IPv6 literal. The `%` before a zone
+/// (`fe80::1%12`) is escaped, or reading the link back would take it and
+/// what follows for an escape; the colons stay as they are.
 fn url_host(host: &str) -> String {
     if host.contains(':') {
-        format!("[{host}]")
+        format!("[{}]", host.replace('%', "%25"))
     } else {
         percent_encode(host, false)
     }
@@ -135,6 +137,22 @@ pub fn parse_vnc_url(url: &str) -> Option<VncLaunch> {
     let hostport = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
     let (host, port) = split_host_port(hostport)?;
     Some(VncLaunch { host, port })
+}
+
+/// `target` without the password of a `scheme://user:password@…` link, for
+/// messages and logs. Text that is no such link is returned as it is. This
+/// cuts at the last `@`, so it errs towards removing too much.
+pub fn without_password(target: &str) -> String {
+    let Some((scheme, rest)) = target.split_once("://") else {
+        return target.to_string();
+    };
+    let Some(at) = rest.rfind('@') else {
+        return target.to_string();
+    };
+    match rest[..at].split_once(':') {
+        Some((user, _)) => format!("{scheme}://{user}{}", &rest[at..]),
+        None => target.to_string(),
+    }
 }
 
 impl SftpLaunch {
@@ -256,6 +274,19 @@ mod tests {
     }
 
     #[test]
+    fn a_password_is_left_out_of_what_is_shown() {
+        for (link, shown) in [
+            ("sftp://user:secret@:22", "sftp://user@:22"),
+            ("vnc://:secret@", "vnc://@"),
+            ("sftp://user:se/cr@et@host/srv", "sftp://user@host/srv"),
+            ("sftp://user@host/srv", "sftp://user@host/srv"),
+            ("device.vnc", "device.vnc"),
+        ] {
+            assert_eq!(without_password(link), shown);
+        }
+    }
+
+    #[test]
     fn escapes_are_decoded_and_written_back() {
         let launch = sftp("sftp://a%40b@box.example.com/My%20Music/x");
         assert_eq!(launch.username.as_deref(), Some("a@b"));
@@ -272,6 +303,26 @@ mod tests {
         let vnc = parse_vnc_url("vnc://[::1]").unwrap();
         assert_eq!((vnc.host.as_str(), vnc.port), ("::1", None));
         assert_eq!(vnc.url(), "vnc://[::1]");
+    }
+
+    #[test]
+    fn a_scoped_ipv6_host_survives_being_written_and_read_back() {
+        // "%12" and "%ab" would be read back as escapes if left as they are.
+        for host in ["fe80::1%12", "fe80::1%abc", "fe80::1%eth0"] {
+            let vnc = VncLaunch {
+                host: host.into(),
+                port: Some(5901),
+            };
+            assert!(vnc.url().starts_with("vnc://[fe80::1%25"), "{}", vnc.url());
+            assert_eq!(parse_vnc_url(&vnc.url()), Some(vnc));
+            let sftp = SftpLaunch {
+                username: Some("user".into()),
+                host: host.into(),
+                port: None,
+                path: Some("/srv".into()),
+            };
+            assert_eq!(parse_sftp_url(&sftp.url()), Some(sftp));
+        }
     }
 
     #[test]

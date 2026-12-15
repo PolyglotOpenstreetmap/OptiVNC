@@ -51,6 +51,7 @@ fn strict_addresses<'de, D: serde::Deserializer<'de>>(
             host: address.host,
             vnc_port: address.vnc_port,
             sftp_port: address.sftp_port,
+            vnc_guessed: false,
         })
         .collect())
 }

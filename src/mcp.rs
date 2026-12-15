@@ -14,6 +14,7 @@ use std::io::{BufRead, Write};
 use base64::Engine as _;
 use serde_json::{Value, json};
 
+use crate::mcp_picture::{Area, Change, Format, Frame, changes, encode};
 use crate::modules::McpSettings;
 
 /// The protocol revisions this server answers to, newest first.
@@ -43,7 +44,46 @@ pub struct Screen {
     pub name: String,
     pub width: u16,
     pub height: u16,
-    pub png: Vec<u8>,
+    /// The picture as RGBA, 4 bytes per pixel, row by row.
+    pub rgba: Vec<u8>,
+}
+
+/// How a tool call wants the screen returned.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct ViewOptions {
+    changes_only: bool,
+    format: Format,
+    scale: f32,
+}
+
+impl ViewOptions {
+    /// Read before anything is done on the host, so a bad option cannot
+    /// fail a call whose click already happened.
+    fn parse(arguments: &Value) -> Result<Self, String> {
+        let changes_only = match arguments.get("changes_only") {
+            None => false,
+            Some(Value::Bool(wanted)) => *wanted,
+            Some(_) => return Err("\"changes_only\" must be true or false.".into()),
+        };
+        let format = match arguments.get("format").map(Value::as_str) {
+            None => Format::Png,
+            Some(Some("png")) => Format::Png,
+            Some(Some("jpeg")) => Format::Jpeg,
+            Some(_) => return Err("\"format\" must be \"png\" or \"jpeg\".".into()),
+        };
+        let scale = match arguments.get("scale") {
+            None => 1.0,
+            Some(scale) => scale
+                .as_f64()
+                .filter(|scale| (0.25..=1.0).contains(scale))
+                .ok_or("\"scale\" must be a number from 0.25 to 1.")? as f32,
+        };
+        Ok(Self {
+            changes_only,
+            format,
+            scale,
+        })
+    }
 }
 
 /// Where the server gets its answers; the real one is [`Saved`].
@@ -200,6 +240,8 @@ fn parse_keys(spelled: &str) -> Result<(Vec<u32>, u32), String> {
 pub struct Server<B> {
     backend: B,
     settings: McpSettings,
+    /// The last screen shown of each host address, to tell what changed.
+    shown: std::cell::RefCell<std::collections::HashMap<String, Frame>>,
 }
 
 /// A tool's answer: content blocks, or a message for the assistant.
@@ -211,7 +253,11 @@ fn text(text: impl Into<String>) -> Value {
 
 impl<B: Backend> Server<B> {
     pub fn new(backend: B, settings: McpSettings) -> Self {
-        Self { backend, settings }
+        Self {
+            backend,
+            settings,
+            shown: Default::default(),
+        }
     }
 
     /// Answer messages from `input` on `output` until the input ends.
@@ -332,7 +378,9 @@ impl<B: Backend> Server<B> {
             tools.push(json!({
                 "name": "screenshot",
                 "description": "Connect to a saved host over VNC with its stored password \
-                    and return its screen as a PNG image. Sends no input.",
+                    and return its screen as an image. Sends no input. After a first full \
+                    screenshot, changes_only returns just the areas that changed, which \
+                    costs far less.",
                 "inputSchema": host_arguments,
                 "annotations": read_only,
             }));
@@ -451,7 +499,135 @@ impl<B: Backend> Server<B> {
                 "annotations": acts,
             }));
         }
+        if self.settings.view_screens {
+            // Every tool that returns the screen takes the same options.
+            let options = json!({
+                "changes_only": {
+                    "type": "boolean",
+                    "description": "Return only the areas that changed since the last \
+                        picture of this host (or a note that nothing did), each with its \
+                        position. The whole screen comes back when there is nothing to \
+                        compare with or most of it changed. Default false."
+                },
+                "format": {
+                    "type": "string",
+                    "enum": ["png", "jpeg"],
+                    "description": "png (default, exact) or jpeg (much smaller for \
+                        photographic screens, slightly blurred)."
+                },
+                "scale": {
+                    "type": "number",
+                    "minimum": 0.25,
+                    "maximum": 1,
+                    "description": "Shrink the picture, e.g. 0.5 for half size. Positions \
+                        for click stay in real screen pixels. Default 1."
+                }
+            });
+            for tool in &mut tools {
+                let pictured = matches!(
+                    tool["name"].as_str(),
+                    Some("screenshot" | "click" | "type_text" | "press_key" | "run_macro")
+                );
+                if let (true, Some(properties), Some(options)) = (
+                    pictured,
+                    tool["inputSchema"]["properties"].as_object_mut(),
+                    options.as_object(),
+                ) {
+                    properties.extend(options.clone());
+                }
+            }
+        }
         tools
+    }
+
+    /// The screen `shown` at `at`, as the call asked for it: the whole of
+    /// it, or what changed since the last one shown of that address.
+    fn show(&self, at: &str, shown: &Screen, view: ViewOptions) -> ToolResult {
+        let frame = Frame {
+            width: shown.width,
+            height: shown.height,
+            rgba: shown.rgba.clone(),
+        };
+        let (width, height) = (shown.width, shown.height);
+        let change = if view.changes_only {
+            changes(self.shown.borrow().get(at), &frame)
+        } else {
+            Change::Everything
+        };
+        let image = |area: Option<Area>| -> Result<(Value, u32, u32), String> {
+            let picture = encode(&frame, area, view.scale, view.format)?;
+            Ok((
+                json!({
+                    "type": "image",
+                    "data": base64::engine::general_purpose::STANDARD.encode(&picture.bytes),
+                    "mimeType": view.format.mime(),
+                }),
+                picture.width,
+                picture.height,
+            ))
+        };
+        let scaled = if view.scale < 1.0 {
+            format!(
+                " Pictures are shrunk to {:.0}% of their size; positions for click are in \
+                 real screen pixels.",
+                view.scale * 100.0
+            )
+        } else {
+            String::new()
+        };
+        let content = match &change {
+            Change::Nothing => vec![text(format!(
+                "Nothing on the {width}×{height} screen changed since the last picture."
+            ))],
+            Change::Everything => {
+                let (picture, _, _) = image(None)?;
+                let why = if view.changes_only {
+                    " (there was no earlier picture to compare with, or most of it changed)"
+                } else {
+                    ""
+                };
+                vec![
+                    text(format!("The whole {width}×{height} screen{why}.{scaled}")),
+                    picture,
+                ]
+            }
+            Change::Areas(areas) => {
+                let mut content = vec![text(format!(
+                    "{} area(s) changed since the last picture; the rest of the \
+                     {width}×{height} screen is as it was.{scaled}",
+                    areas.len()
+                ))];
+                for (index, area) in areas.iter().enumerate() {
+                    let (picture, _, _) = image(Some(*area))?;
+                    content.push(text(format!(
+                        "Area {}: left {}, top {}, {}×{} pixels.",
+                        index + 1,
+                        area.x,
+                        area.y,
+                        area.width,
+                        area.height
+                    )));
+                    content.push(picture);
+                }
+                content
+            }
+        };
+        // What the next comparison is made with is what was sent, not what
+        // was seen: a change too small to report must stay visible to later
+        // comparisons, or a slow fade would never be reported at all.
+        let mut sent = self.shown.borrow_mut();
+        match (&change, sent.get_mut(at)) {
+            (Change::Nothing, _) => {}
+            (Change::Areas(areas), Some(sent)) => {
+                for area in areas {
+                    sent.copy_area(&frame, *area);
+                }
+            }
+            _ => {
+                sent.insert(at.to_string(), frame);
+            }
+        }
+        Ok(content)
     }
 
     /// Why a tool is refused, when its permission is off.
@@ -540,10 +716,11 @@ impl<B: Backend> Server<B> {
                 .ok_or_else(|| format!("There is no macro \"{asked}\". Use a name from list_macros."))?;
             action = Action::Macro(found.clone());
         }
+        let view = ViewOptions::parse(arguments)?;
         let (shown, at) = self.screen(arguments, Some(&action))?;
         let mut content = vec![text(format!("{done} on {at}."))];
         if self.settings.view_screens {
-            content.push(picture(&shown));
+            content.extend(self.show(&at, &shown, view)?);
         }
         Ok(content)
     }
@@ -575,14 +752,11 @@ impl<B: Backend> Server<B> {
                     shown.name, shown.width, shown.height
                 ))]
             }),
-            "screenshot" => self.screen(arguments, None).map(|(shown, at)| {
-                vec![
-                    text(format!(
-                        "{at}: desktop \"{}\", {}×{} pixels",
-                        shown.name, shown.width, shown.height
-                    )),
-                    picture(&shown),
-                ]
+            "screenshot" => ViewOptions::parse(arguments).and_then(|view| {
+                let (shown, at) = self.screen(arguments, None)?;
+                let mut content = vec![text(format!("{at}: desktop \"{}\"", shown.name))];
+                content.extend(self.show(&at, &shown, view)?);
+                Ok(content)
             }),
             _ => return Err((-32602, format!("Unknown tool \"{name}\"."))),
         };
@@ -753,14 +927,6 @@ impl<B: Backend> Server<B> {
         })?;
         Ok((host.clone(), address.clone()))
     }
-}
-
-fn picture(shown: &Screen) -> Value {
-    json!({
-        "type": "image",
-        "data": base64::engine::general_purpose::STANDARD.encode(&shown.png),
-        "mimeType": "image/png",
-    })
 }
 
 fn failure(id: Value, code: i64, message: &str) -> Value {
@@ -1166,16 +1332,12 @@ impl Backend for Saved {
                     tokio::time::sleep(SETTLE).await;
                     let _ = session.refresh().await;
                 }
-                let picture = session.screenshot().await.to_image();
-                let mut png = std::io::Cursor::new(Vec::new());
-                picture
-                    .write_to(&mut png, image::ImageFormat::Png)
-                    .map_err(|error| format!("Could not encode the screen: {error}"))?;
+                let picture = session.screenshot().await;
                 Ok(Screen {
                     name: session.name().to_string(),
-                    width: session.width(),
-                    height: session.height(),
-                    png: png.into_inner(),
+                    width: picture.width,
+                    height: picture.height,
+                    rgba: picture.data,
                 })
             };
             tokio::time::timeout(patience, look)
@@ -1196,6 +1358,181 @@ mod tests {
         looked_at: RefCell<Vec<(String, u16)>>,
         done: RefCell<Vec<Action>>,
         file_jobs: RefCell<Vec<(FileTarget, FileJob)>>,
+        /// Areas of the fake screen that are white instead of grey.
+        painted: RefCell<Vec<Area>>,
+        /// How much lighter than usual the grey of the fake screen is.
+        lighter: std::cell::Cell<u8>,
+    }
+
+    impl Fake {
+        /// An 800×480 grey screen with the painted areas in white.
+        fn screen_now(&self) -> Vec<u8> {
+            let mut rgba = vec![100u8 + self.lighter.get(); 800 * 480 * 4];
+            for area in self.painted.borrow().iter() {
+                for y in area.y..area.y + area.height {
+                    for x in area.x..area.x + area.width {
+                        let at = ((y * 800 + x) * 4) as usize;
+                        rgba[at..at + 3].fill(255);
+                    }
+                }
+            }
+            rgba
+        }
+    }
+
+    /// The images in a tool result, decoded, with their MIME types.
+    fn pictures(result: &Value) -> Vec<(image::RgbImage, String)> {
+        result["content"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|block| block["type"] == "image")
+            .map(|block| {
+                let bytes = base64::engine::general_purpose::STANDARD
+                    .decode(block["data"].as_str().unwrap())
+                    .unwrap();
+                (
+                    image::load_from_memory(&bytes).unwrap().to_rgb8(),
+                    block["mimeType"].as_str().unwrap().to_string(),
+                )
+            })
+            .collect()
+    }
+
+    fn texts(result: &Value) -> Vec<&str> {
+        result["content"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|block| block["text"].as_str())
+            .collect()
+    }
+
+    #[test]
+    fn after_a_first_picture_only_the_changed_areas_come_back() {
+        let fake = Fake::default();
+        let server = acting(&fake, true);
+        let ask_for = |extra: Value| {
+            let mut arguments = json!({"host": "Tower"});
+            arguments.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+            call(&server, "screenshot", arguments)
+        };
+        // Nothing to compare with yet: the whole screen, and it says so.
+        let first = ask_for(json!({"changes_only": true}));
+        assert!(texts(&first)[1].contains("whole 800×480 screen (there was no earlier picture"));
+        assert_eq!(pictures(&first)[0].0.dimensions(), (800, 480));
+
+        let same = ask_for(json!({"changes_only": true}));
+        assert_eq!(texts(&same)[1], "Nothing on the 800×480 screen changed since the last picture.");
+        assert!(pictures(&same).is_empty());
+
+        // A dialog appears: one small picture with its position.
+        fake.painted.borrow_mut().push(Area { x: 100, y: 50, width: 200, height: 90 });
+        let dialog = ask_for(json!({"changes_only": true}));
+        assert!(texts(&dialog)[1].starts_with("1 area(s) changed since the last picture"));
+        assert_eq!(texts(&dialog)[2], "Area 1: left 96, top 48, 208×96 pixels.");
+        let shown = pictures(&dialog);
+        assert_eq!(shown.len(), 1);
+        assert_eq!(shown[0].0.dimensions(), (208, 96));
+        assert_eq!(shown[0].0.get_pixel(50, 40).0, [255, 255, 255]);
+
+        // Without the option the whole screen comes back, and that is then
+        // what the next comparison starts from.
+        assert_eq!(pictures(&ask_for(json!({})))[0].0.dimensions(), (800, 480));
+        assert!(pictures(&ask_for(json!({"changes_only": true}))).is_empty());
+
+        // An input tool reports what its own action changed.
+        fake.painted.borrow_mut().push(Area { x: 600, y: 400, width: 10, height: 10 });
+        let clicked = call(
+            &server,
+            "click",
+            json!({"host": "Tower", "x": 605, "y": 405, "changes_only": true}),
+        );
+        assert_eq!(texts(&clicked)[0], "Clicked (605,405) on Tower (relay.example.com:50306).");
+        assert_eq!(texts(&clicked)[2], "Area 1: left 592, top 400, 32×16 pixels.");
+
+        // Each address of a host has its own history.
+        let other = ask_for(json!({"changes_only": true, "address": "10.1.2.3:5900"}));
+        assert_eq!(pictures(&other)[0].0.dimensions(), (800, 480));
+    }
+
+    #[test]
+    fn a_change_too_small_to_report_is_not_forgotten() {
+        let fake = Fake::default();
+        let server = acting(&fake, true);
+        let changed = || {
+            let result = call(
+                &server,
+                "screenshot",
+                json!({"host": "Tower", "changes_only": true}),
+            );
+            pictures(&result)
+                .iter()
+                .map(|(picture, _)| picture.dimensions())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(changed(), [(800, 480)], "the first picture");
+        // The screen fades a little at a time: each step alone is flicker,
+        // but compared with what was sent the second one is a change.
+        fake.lighter.set(4);
+        assert!(changed().is_empty());
+        fake.lighter.set(8);
+        assert_eq!(changed(), [(800, 480)]);
+
+        // Only the areas that were sent are taken over: the rest of a fade
+        // that came with a dialog is still reported once it has grown.
+        fake.lighter.set(12);
+        fake.painted.borrow_mut().push(Area { x: 100, y: 50, width: 200, height: 90 });
+        assert_eq!(changed(), [(208, 96)]);
+        fake.lighter.set(16);
+        assert_eq!(changed(), [(800, 480)]);
+        assert!(changed().is_empty());
+    }
+
+    #[test]
+    fn pictures_can_be_smaller_and_bad_options_stop_a_call_before_it_acts() {
+        let fake = Fake::default();
+        let server = acting(&fake, true);
+        let small = call(
+            &server,
+            "screenshot",
+            json!({"host": "Tower", "format": "jpeg", "scale": 0.5}),
+        );
+        let shown = pictures(&small);
+        assert_eq!(shown[0].0.dimensions(), (400, 240));
+        assert_eq!(shown[0].1, "image/jpeg");
+        assert!(texts(&small)[1].contains("shrunk to 50%"));
+        assert!(texts(&small)[1].contains("real screen pixels"));
+
+        let contacted = fake.looked_at.borrow().len();
+        for options in [
+            json!({"format": "gif"}),
+            json!({"scale": 0.1}),
+            json!({"scale": 2}),
+            json!({"scale": "half"}),
+            json!({"changes_only": "yes"}),
+        ] {
+            let mut arguments = json!({"host": "Tower", "x": 1, "y": 1});
+            arguments.as_object_mut().unwrap().extend(options.as_object().unwrap().clone());
+            assert_eq!(call(&server, "click", arguments.clone())["isError"], true, "{options}");
+            assert_eq!(call(&server, "screenshot", arguments)["isError"], true, "{options}");
+        }
+        assert_eq!(fake.looked_at.borrow().len(), contacted, "no host was contacted");
+        assert!(fake.done.borrow().is_empty(), "and nothing was clicked");
+
+        // The options are offered on every tool that returns a screen, and
+        // not at all when the assistant may not look.
+        let offered = |server: &Server<&Fake>, tool: &str| {
+            let reply = ask(server, json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}));
+            let tools = reply["result"]["tools"].as_array().unwrap().clone();
+            let tool = tools.iter().find(|t| t["name"] == tool).unwrap();
+            tool["inputSchema"]["properties"]["changes_only"].is_object()
+        };
+        for tool in ["screenshot", "click", "type_text", "press_key", "run_macro"] {
+            assert!(offered(&server, tool), "{tool}");
+        }
+        assert!(!offered(&server, "screen_info"));
+        assert!(!offered(&acting(&fake, false), "click"));
     }
 
     fn filing(fake: &Fake, read_files: bool, write_files: bool) -> Server<&Fake> {
@@ -1405,7 +1742,7 @@ mod tests {
                 name: "tower desktop".into(),
                 width: 800,
                 height: 480,
-                png: vec![1, 2, 3],
+                rgba: self.screen_now(),
             })
         }
     }
@@ -1447,7 +1784,7 @@ mod tests {
         let clicked = call(&server, "click", json!({"host": "Tower", "x": 10, "y": 20}));
         assert_eq!(clicked["isError"], false);
         assert_eq!(said(&clicked), "Clicked (10,20) on Tower (relay.example.com:50306).");
-        assert_eq!(clicked["content"][1]["type"], "image", "the screen afterwards");
+        assert_eq!(pictures(&clicked).len(), 1, "the screen afterwards");
         call(&server, "click", json!({"host": "Tower", "x": 1, "y": 2, "button": "double"}));
         let typed = call(&server, "type_text", json!({"host": "Tower", "text": "s3cret"}));
         assert_eq!(said(&typed), "Typed 6 character(s) on Tower (relay.example.com:50306).");
@@ -1673,15 +2010,11 @@ mod tests {
         let server = server(&fake, true);
         let shot = call(&server, "screenshot", json!({"host": "tower"}));
         assert_eq!(shot["isError"], false);
-        assert!(
-            shot["content"][0]["text"]
-                .as_str()
-                .unwrap()
-                .contains("800×480")
-        );
-        assert_eq!(shot["content"][1]["type"], "image");
-        assert_eq!(shot["content"][1]["mimeType"], "image/png");
-        assert_eq!(shot["content"][1]["data"], "AQID");
+        assert!(texts(&shot)[1].contains("800×480"));
+        let shown = pictures(&shot);
+        assert_eq!(shown.len(), 1);
+        assert_eq!(shown[0].0.dimensions(), (800, 480));
+        assert_eq!(shown[0].1, "image/png");
 
         let info = call(
             &server,

@@ -6,7 +6,8 @@ connection compare the SHA-256 fingerprint with the one from your server
 administrator before choosing **Trust and connect**. OptiVNC remembers the
 verified fingerprint for that host and port and refuses a later mismatch.
 To store the password separately in the operating system keyring, select
-**Remember password** before connecting.
+**Remember password** before connecting. Connecting with it cleared removes the
+password stored for that login earlier.
 
 Use the local and remote path fields or double-click a folder to navigate.
 Select files and folders with the mouse (Ctrl/Command and Shift extend the
@@ -202,7 +203,8 @@ the copy already running takes over and the new one ends at once:
 All windows therefore share one host list and one set of settings. The
 first copy holds a lock file (`instance.lock`) in the settings folder and
 listens on a loopback port; later copies read the port and a random token
-from `instance.addr` there. Only the target is passed on, never a password.
+from `instance.addr` there, a file only the user can read. Only the target
+is passed on, never a password: one written into a link is left out.
 
 `optivnc --new-instance …` starts a separate copy anyway. Separate copies
 each keep their own view of the host list, and the one that saves last
