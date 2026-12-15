@@ -59,5 +59,6 @@ saved hosts; `view_screens` also lets it look at a saved host's screen,
 macros in the `macros` folder, and `edit_macros` lets it read, add and
 change them (both need `macros = true` too).
 `read_files` lets it list, read and download files over SFTP and
-`write_files` lets it upload new ones. The GUI is not affected by these
+`write_files` lets it upload new ones. A `[mcp.hosts.<nickname>]` table
+changes these for one saved host, or hides it. The GUI is not affected by these
 keys.

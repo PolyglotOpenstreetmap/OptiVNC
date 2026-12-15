@@ -389,6 +389,9 @@ fn parse_keys(spelled: &str) -> Result<(Vec<u32>, u32), String> {
 
 pub struct Server<B> {
     backend: B,
+    /// What the user allows, with the exceptions for single hosts.
+    allowed: McpSettings,
+    /// What is allowed on at least one host: the tools that are offered.
     settings: McpSettings,
     /// The last screen shown of each host address, to tell what changed.
     shown: std::cell::RefCell<std::collections::HashMap<String, Frame>>,
@@ -405,9 +408,22 @@ impl<B: Backend> Server<B> {
     pub fn new(backend: B, settings: McpSettings) -> Self {
         Self {
             backend,
-            settings,
+            settings: settings.anywhere(),
+            allowed: settings,
             shown: Default::default(),
         }
+    }
+
+    /// Nicknames with a `[mcp.hosts.<nickname>]` table that no saved host
+    /// has. Empty when the hosts cannot be read.
+    pub fn unknown_hosts(&self) -> Vec<String> {
+        let hosts = self.backend.hosts().unwrap_or_default();
+        self.allowed
+            .hosts
+            .keys()
+            .filter(|name| !hosts.iter().any(|host| host.nickname.eq_ignore_ascii_case(name)))
+            .cloned()
+            .collect()
     }
 
     /// Answer messages from `input` on `output` until the input ends.
@@ -839,30 +855,36 @@ impl<B: Backend> Server<B> {
         Ok(content)
     }
 
-    /// Why a tool is refused, when its permission is off.
-    fn refusal(&self, tool: &str) -> Option<String> {
-        let (allowed, what, key) = match tool {
+    /// Whether `settings` allow `tool`, with what the tool does and the
+    /// key that allows it. `None` for a tool that needs no permission.
+    fn permission(settings: &McpSettings, tool: &str) -> Option<(bool, &'static str, &'static str)> {
+        Some(match tool {
             "screen_info" | "screenshot" => {
-                (self.settings.view_screens, "Looking at screens", "view_screens")
+                (settings.view_screens, "Looking at screens", "view_screens")
             }
             "click" | "type_text" | "press_key" => {
-                (self.settings.send_input, "Sending input", "send_input")
+                (settings.send_input, "Sending input", "send_input")
             }
             "list_macros" => (
-                self.settings.run_macros || self.settings.edit_macros,
+                settings.run_macros || settings.edit_macros,
                 "Running macros",
                 "run_macros",
             ),
-            "run_macro" => (self.settings.run_macros, "Running macros", "run_macros"),
+            "run_macro" => (settings.run_macros, "Running macros", "run_macros"),
             "read_macro" | "save_macro" => {
-                (self.settings.edit_macros, "Reading and changing macros", "edit_macros")
+                (settings.edit_macros, "Reading and changing macros", "edit_macros")
             }
             "list_files" | "read_text_file" | "download_file" => {
-                (self.settings.read_files, "Reading files", "read_files")
+                (settings.read_files, "Reading files", "read_files")
             }
-            "upload_file" => (self.settings.write_files, "Sending files", "write_files"),
+            "upload_file" => (settings.write_files, "Sending files", "write_files"),
             _ => return None,
-        };
+        })
+    }
+
+    /// Why a tool is refused, when its permission is off on every host.
+    fn refusal(&self, tool: &str) -> Option<String> {
+        let (allowed, what, key) = Self::permission(&self.settings, tool)?;
         (!allowed).then(|| {
             format!(
                 "{what} is turned off. The user can allow it with `{key} = true` under \
@@ -932,9 +954,9 @@ impl<B: Backend> Server<B> {
             action = Action::Macro(found);
         }
         let view = ViewOptions::parse(arguments)?;
-        let (shown, at) = self.screen(arguments, Some(&action))?;
+        let (shown, at, on) = self.screen(tool, arguments, Some(&action))?;
         let mut content = vec![text(format!("{done} on {at}."))];
-        if self.settings.view_screens {
+        if on.view_screens {
             content.extend(self.show(&at, &shown, view)?);
         }
         Ok(content)
@@ -963,14 +985,14 @@ impl<B: Backend> Server<B> {
                     names.join("\n")
                 })]
             }),
-            "screen_info" => self.screen(arguments, None).map(|(shown, at)| {
+            "screen_info" => self.screen(name, arguments, None).map(|(shown, at, _)| {
                 vec![text(format!(
                     "{at}: desktop \"{}\", {}×{} pixels",
                     shown.name, shown.width, shown.height
                 ))]
             }),
             "screenshot" => ViewOptions::parse(arguments).and_then(|view| {
-                let (shown, at) = self.screen(arguments, None)?;
+                let (shown, at, _) = self.screen(name, arguments, None)?;
                 let mut content = vec![text(format!("{at}: desktop \"{}\"", shown.name))];
                 content.extend(self.show(&at, &shown, view)?);
                 Ok(content)
@@ -1049,14 +1071,15 @@ impl<B: Backend> Server<B> {
     }
 
     fn list_hosts(&self) -> ToolResult {
-        let hosts = self.backend.hosts()?;
+        let mut hosts = self.backend.hosts()?;
+        hosts.retain(|host| !self.allowed.hides(&host.nickname));
         if hosts.is_empty() {
             return Ok(vec![text("No hosts are saved in OptiVNC.")]);
         }
         let listed: Vec<Value> = hosts
             .iter()
             .map(|host| {
-                json!({
+                let mut listed = json!({
                     "nickname": host.nickname,
                     "addresses": host.addresses.iter().map(|a| json!({
                         "host": a.host,
@@ -1064,27 +1087,45 @@ impl<B: Backend> Server<B> {
                         "sftp_port": a.sftp_port,
                     })).collect::<Vec<_>>(),
                     "sftp_accounts": host.accounts,
-                })
+                });
+                // Where hosts differ, each says what may be done on it.
+                if !self.allowed.hosts.is_empty() {
+                    let on = self.allowed.on_host(&host.nickname);
+                    let allowed: Vec<&str> = [
+                        (on.view_screens, "view_screens"),
+                        (on.send_input, "send_input"),
+                        (on.run_macros, "run_macros"),
+                        (on.read_files, "read_files"),
+                        (on.write_files, "write_files"),
+                    ]
+                    .into_iter()
+                    .filter_map(|(allowed, key)| allowed.then_some(key))
+                    .collect();
+                    listed["allowed"] = json!(allowed);
+                }
+                listed
             })
             .collect();
         let pretty = serde_json::to_string_pretty(&listed).map_err(|e| e.to_string())?;
         Ok(vec![text(pretty)])
     }
 
-    /// The screen of the saved host the arguments name, and "nickname
-    /// (host:port)" for the answer.
+    /// The screen of the saved host the arguments name, "nickname
+    /// (host:port)" for the answer, and what is allowed on that host.
     fn screen(
         &self,
+        tool: &str,
         arguments: &Value,
         action: Option<&Action>,
-    ) -> Result<(Screen, String), String> {
-        let (host, address) = self.pick(arguments)?;
+    ) -> Result<(Screen, String, McpSettings), String> {
+        let (host, address) = self.pick(tool, arguments)?;
         let shown = self
             .backend
             .visit(&address.host, address.vnc_port, action)?;
         Ok((
             shown,
             format!("{} ({}:{})", host.nickname, address.host, address.vnc_port),
+            self.allowed.on_host(&host.nickname),
         ))
     }
 
@@ -1109,7 +1150,7 @@ impl<B: Backend> Server<B> {
                 }
             }
         };
-        let (host, address) = self.pick(arguments)?;
+        let (host, address) = self.pick(tool, arguments)?;
         let username = match arguments.get("account").and_then(Value::as_str) {
             None => host.accounts.first(),
             Some(asked) => host.accounts.iter().find(|name| *name == asked.trim()),
@@ -1166,15 +1207,17 @@ impl<B: Backend> Server<B> {
         })])
     }
 
-    /// The saved host and the address of it the arguments name.
-    fn pick(&self, arguments: &Value) -> Result<(HostView, AddressView), String> {
+    /// The saved host and the address of it the arguments name, if `tool`
+    /// is allowed on that host. A hidden host is as good as not saved.
+    fn pick(&self, tool: &str, arguments: &Value) -> Result<(HostView, AddressView), String> {
         let wanted = arguments
             .get("host")
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|host| !host.is_empty())
             .ok_or("Give the nickname of a saved host as \"host\".")?;
-        let hosts = self.backend.hosts()?;
+        let mut hosts = self.backend.hosts()?;
+        hosts.retain(|host| !self.allowed.hides(&host.nickname));
         let host = hosts
             .iter()
             .find(|host| host.nickname == wanted)
@@ -1186,6 +1229,16 @@ impl<B: Backend> Server<B> {
             .ok_or_else(|| {
                 format!("No saved host is called \"{wanted}\". Use a nickname from list_hosts.")
             })?;
+        let on = self.allowed.on_host(&host.nickname);
+        if let Some((false, what, key)) = Self::permission(&on, tool) {
+            return Err(format!(
+                "{what} is turned off for \"{}\". The user can allow it with `{key} = true` \
+                 under `[mcp.hosts.\"{}\"]` in {}.",
+                host.nickname,
+                host.nickname,
+                crate::modules::MODULES_FILE
+            ));
+        }
         let spelled = |a: &AddressView| format!("{}:{}", a.host, a.vnc_port);
         let address = match arguments.get("address").and_then(Value::as_str) {
             None => host.addresses.first(),
@@ -2483,6 +2536,108 @@ mod tests {
         std::fs::write(folder.join("app.ron"), "not ron").unwrap();
         assert!(saved.hosts().unwrap_err().contains("app.ron"));
         let _ = std::fs::remove_dir_all(&folder);
+    }
+
+    /// Looking is allowed everywhere but on Desk; input, macros and files
+    /// only on Tower, where uploads stay off.
+    fn per_host<'a>(fake: &'a Fake, more: &str) -> Server<&'a Fake> {
+        let text = format!(
+            "[mcp]\nenabled = true\nview_screens = true\n\
+             [mcp.hosts.tower]\nsend_input = true\nrun_macros = true\nread_files = true\n\
+             [mcp.hosts.Desk]\nview_screens = false\n{more}"
+        );
+        Server::new(fake, crate::modules::Modules::parse(&text).unwrap().mcp)
+    }
+
+    #[test]
+    fn a_tool_allowed_on_one_host_is_offered_and_refused_on_the_others() {
+        let fake = Fake::default();
+        let server = per_host(&fake, "");
+        let reply = ask(&server, json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}));
+        let names: Vec<&str> = reply["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|tool| tool["name"].as_str().unwrap())
+            .collect();
+        for offered in ["screenshot", "click", "run_macro", "list_files", "download_file"] {
+            assert!(names.contains(&offered), "{offered}");
+        }
+        assert!(!names.contains(&"upload_file"), "allowed nowhere");
+
+        let clicked = call(&server, "click", json!({"host": "Tower", "x": 1, "y": 2}));
+        assert_eq!(clicked["isError"], false);
+        assert_eq!(pictures(&clicked).len(), 1);
+        assert_eq!(call(&server, "list_files", json!({"host": "Tower"}))["isError"], false);
+        assert_eq!(call(&server, "run_macro", json!({"host": "Tower", "macro": "Reboot"}))["isError"], false);
+        let (visits, jobs) = (fake.looked_at.borrow().len(), fake.file_jobs.borrow().len());
+
+        for (tool, arguments, key) in [
+            ("click", json!({"host": "Desk", "x": 1, "y": 2}), "send_input"),
+            ("type_text", json!({"host": "Desk", "text": "x"}), "send_input"),
+            ("run_macro", json!({"host": "Desk", "macro": "Reboot"}), "run_macros"),
+            ("list_files", json!({"host": "Desk"}), "read_files"),
+            ("screenshot", json!({"host": "desk"}), "view_screens"),
+            ("screen_info", json!({"host": "Desk"}), "view_screens"),
+        ] {
+            let refused = call(&server, tool, arguments);
+            assert_eq!(refused["isError"], true, "{tool}");
+            let why = said(&refused);
+            assert!(why.contains(key) && why.contains("[mcp.hosts.\"Desk\"]"), "{tool}: {why}");
+        }
+        let nowhere = call(&server, "upload_file", json!({"host": "Tower", "file": "a", "remote_path": "/a"}));
+        assert!(said(&nowhere).contains("under `[mcp]`"));
+        assert_eq!(fake.looked_at.borrow().len(), visits, "no refused host was contacted");
+        assert_eq!(fake.file_jobs.borrow().len(), jobs);
+    }
+
+    /// Input without looking, on the one host where looking is off.
+    #[test]
+    fn the_screen_comes_back_only_where_looking_is_allowed() {
+        let fake = Fake::default();
+        let server = per_host(&fake, "");
+        let seen = call(&server, "press_key", json!({"host": "Tower", "key": "Enter"}));
+        assert_eq!(pictures(&seen).len(), 1);
+
+        let text = "[mcp]\nenabled = true\nview_screens = true\nsend_input = true\n\
+                    [mcp.hosts.Tower]\nview_screens = false\n";
+        let server = Server::new(&fake, crate::modules::Modules::parse(text).unwrap().mcp);
+        let unseen = call(&server, "press_key", json!({"host": "Tower", "key": "Enter"}));
+        assert_eq!(unseen["isError"], false);
+        assert!(pictures(&unseen).is_empty());
+        assert_eq!(unseen["content"].as_array().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_hidden_host_is_neither_listed_nor_reached() {
+        let fake = Fake::default();
+        let text = "[mcp]\nenabled = true\nview_screens = true\nsend_input = true\n\
+                    read_files = true\n[mcp.hosts.TOWER]\nhidden = true\n";
+        let server = Server::new(&fake, crate::modules::Modules::parse(text).unwrap().mcp);
+        let listed = call(&server, "list_hosts", json!({}));
+        assert!(!listed.to_string().contains("Tower") && said(&listed).contains("Desk"));
+        for (tool, arguments) in [
+            ("screenshot", json!({"host": "Tower"})),
+            ("click", json!({"host": "tower", "x": 1, "y": 1})),
+            ("list_files", json!({"host": "Tower"})),
+        ] {
+            let refused = call(&server, tool, arguments);
+            assert_eq!(refused["isError"], true, "{tool}");
+            assert!(said(&refused).contains("No saved host"), "as if it were not saved");
+        }
+        assert!(fake.looked_at.borrow().is_empty() && fake.file_jobs.borrow().is_empty());
+    }
+
+    #[test]
+    fn hosts_say_what_is_allowed_on_them_once_they_differ() {
+        let fake = Fake::default();
+        let plain = call(&server(&fake, true), "list_hosts", json!({}));
+        assert!(!said(&plain).contains("allowed"));
+        let server = per_host(&fake, "[mcp.hosts.Gone]\nsend_input = true\n");
+        let listed: Value = serde_json::from_str(said(&call(&server, "list_hosts", json!({})))).unwrap();
+        assert_eq!(listed[0]["allowed"], json!(["view_screens", "send_input", "run_macros", "read_files"]));
+        assert_eq!(listed[1]["allowed"], json!([]));
+        assert_eq!(server.unknown_hosts(), ["Gone"]);
     }
 
     fn editing(fake: &Fake) -> Server<&Fake> {

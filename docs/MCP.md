@@ -33,6 +33,9 @@ Then add OptiVNC to your assistant's MCP servers as a command, for example:
 }
 ```
 
+These permissions apply to every saved host, unless you make exceptions
+for single hosts: see [Per host](#per-host).
+
 With the server off, `optivnc mcp` stops with a message naming the file.
 A change to `modules.toml` applies the next time the server is started.
 
@@ -71,6 +74,47 @@ blind and only gets a confirmation. Text given to `type_text` is not repeated in
 No tool deletes or renames a file, on the host or on your computer, and
 none changes a setting. The only file a tool can overwrite is a macro in
 the macros folder, with `edit_macros` (see [Macros](#macros)).
+
+## Per host
+
+A `[mcp.hosts.<nickname>]` table says what is different on one saved host.
+A key you leave out follows `[mcp]`, and a host without a table follows
+`[mcp]` entirely.
+
+```toml
+[mcp]
+enabled = true
+view_screens = true          # looking is allowed on every host ...
+
+[mcp.hosts.Testbox]
+send_input = true            # ... clicking and typing only on Testbox,
+read_files = true            # and reading files only there
+
+[mcp.hosts."Kerk Noord"]     # quotes for a nickname with spaces or dots
+view_screens = false         # this screen stays private
+
+[mcp.hosts.Safe]
+hidden = true                # the assistant never learns this host exists
+```
+
+- The keys are `view_screens`, `send_input`, `run_macros`, `read_files`
+  and `write_files`, each `true` or `false`, and `hidden`. `enabled` and
+  `edit_macros` are not about a host and belong in `[mcp]` only.
+- A table can allow more than `[mcp]` does as well as less. So you can
+  leave everything off in `[mcp]` and allow things on a few hosts, or
+  allow things everywhere and take them away on a few.
+- A hidden host is left out of `list_hosts`, and every tool answers as if
+  it were not saved, whatever else its table says.
+- A tool is offered to the assistant when at least one host allows it. On
+  the other hosts a call is refused before the host is contacted, with a
+  message naming the key. Once there is any host table, `list_hosts` also
+  says for each host what is allowed on it.
+- The nickname is the one shown in OptiVNC; upper and lower case do not
+  matter. A table whose nickname no saved host has applies to nothing, and
+  the server says so on standard error when it starts, because a
+  misspelled nickname leaves its host with the general permissions. If you
+  rename a host, rename its table too.
+- Two hosts saved under the same nickname share one table.
 
 ## Files
 
@@ -183,5 +227,5 @@ Keep in mind what `view_screens` shares: a screenshot goes to the assistant
 and so to its provider. Leave it off for hosts whose screens show things
 that must stay private. `send_input` lets the assistant do on a host
 whatever you could do at its screen, and `read_files` lets it read whatever
-the saved accounts can read. All of them apply to every saved host; there
-is no per-host setting yet.
+the saved accounts can read. All of them apply to every saved host unless
+you [set them per host](#per-host).
