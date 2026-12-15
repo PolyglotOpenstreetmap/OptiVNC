@@ -132,8 +132,9 @@ macro tools are not offered and the server says why on standard error.
 The macro tools work on one folder only: the `.json` files directly inside
 the `macros` folder of the settings folder (next to `modules.toml`). Save a
 macro there from the macro panel, or copy one in. The file name without
-`.json` is the macro's name. The assistant cannot run, read or write a
-macro anywhere else.
+`.json` is the macro's name, whatever name is stored inside the file. A
+link in that folder to a file outside it does not count as a macro. The
+assistant cannot run, read or write a macro anywhere else.
 
 With `run_macros` alone the assistant can run those macros and nothing
 more: it cannot read, add or change one. A macro may run for up to ten

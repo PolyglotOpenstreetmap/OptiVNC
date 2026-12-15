@@ -655,7 +655,8 @@ impl<B: Backend> Server<B> {
             tools.push(json!({
                 "name": "read_macro",
                 "description": "Return a macro from OptiVNC's macros folder as JSON: its \
-                    steps, subroutines and the screen size it was recorded at.",
+                    name as list_macros gives it, its steps, subroutines and the screen \
+                    size it was recorded at.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -676,7 +677,8 @@ impl<B: Backend> Server<B> {
                     "properties": {
                         "name": {
                             "type": "string",
-                            "description": "The macro's name; also its file name."
+                            "description": "The macro's name, which is its file name: to \
+                                change a macro, the name list_macros gives it."
                         },
                         "steps": {
                             "type": "array",
@@ -924,12 +926,10 @@ impl<B: Backend> Server<B> {
         let (mut action, done) = Self::action(tool, arguments)?;
         if let Action::Macro(asked) = &action {
             // Only a macro the folder really holds, under its own spelling.
-            let known = self.backend.macros()?;
-            let found = known
-                .iter()
-                .find(|name| name.eq_ignore_ascii_case(asked))
+            let found = self
+                .known_macro(asked)?
                 .ok_or_else(|| format!("There is no macro \"{asked}\". Use a name from list_macros."))?;
-            action = Action::Macro(found.clone());
+            action = Action::Macro(found);
         }
         let view = ViewOptions::parse(arguments)?;
         let (shown, at) = self.screen(arguments, Some(&action))?;
@@ -985,13 +985,23 @@ impl<B: Backend> Server<B> {
         })
     }
 
-    /// The macro the folder holds under `asked`, in its own spelling.
+    /// The macro the folder holds under `asked`, in its own spelling: the
+    /// one spelled exactly so, or else the only one that differs in case.
+    /// Where several differ only in case, none is guessed.
     fn known_macro(&self, asked: &str) -> Result<Option<String>, String> {
-        Ok(self
-            .backend
-            .macros()?
-            .into_iter()
-            .find(|name| name.eq_ignore_ascii_case(asked)))
+        let mut known = self.backend.macros()?;
+        if known.iter().any(|name| name == asked) {
+            return Ok(Some(asked.to_string()));
+        }
+        known.retain(|name| name.eq_ignore_ascii_case(asked));
+        if known.len() > 1 {
+            return Err(format!(
+                "\"{asked}\" could be any of the macros {}. Spell the name exactly as \
+                 list_macros does.",
+                known.join(", ")
+            ));
+        }
+        Ok(known.pop())
     }
 
     fn read_macro(&self, arguments: &Value) -> ToolResult {
@@ -1003,7 +1013,17 @@ impl<B: Backend> Server<B> {
         let found = self
             .known_macro(asked)?
             .ok_or_else(|| format!("There is no macro \"{asked}\". Use a name from list_macros."))?;
-        Ok(vec![text(self.backend.macro_text(&found)?)])
+        let stored = self.backend.macro_text(&found)?;
+        // A macro is saved under its file's name. The name stored inside
+        // the file may differ, and sent back it would name another file.
+        let shown = match serde_json::from_str::<Value>(&stored) {
+            Ok(Value::Object(mut read)) => {
+                read.insert("name".into(), json!(found));
+                serde_json::to_string_pretty(&read).map_err(|error| error.to_string())?
+            }
+            _ => stored,
+        };
+        Ok(vec![text(shown)])
     }
 
     fn save_macro(&self, arguments: &Value) -> ToolResult {
@@ -1325,6 +1345,8 @@ impl Saved {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
             Err(error) => return Err(format!("Cannot read {}: {error}", folder.display())),
         };
+        // A link that leads out of the folder is not a macro in it.
+        let inside = folder.canonicalize().ok();
         let mut files: Vec<(String, std::path::PathBuf)> = entries
             .flatten()
             .map(|entry| entry.path())
@@ -1333,6 +1355,8 @@ impl Saved {
                     && path
                         .extension()
                         .is_some_and(|extension| extension.eq_ignore_ascii_case("json"))
+                    && path.canonicalize().ok().as_deref().and_then(std::path::Path::parent)
+                        == inside.as_deref()
             })
             .filter_map(|path| Some((path.file_stem()?.to_str()?.to_string(), path)))
             .collect();
@@ -1567,15 +1591,28 @@ impl Backend for Saved {
     }
 
     fn macro_text(&self, name: &str) -> Result<String, String> {
-        let path = self.macro_path(name);
+        use std::io::Read as _;
         let cannot = |error: std::io::Error| format!("Macro \"{name}\" could not be read: {error}");
-        if std::fs::metadata(&path).map_err(cannot)?.len() > MAX_MACRO_BYTES as u64 {
+        // One byte past the limit shows a larger file without reading it all.
+        let mut read = Vec::new();
+        // Only a file the folder lists, never one a link leads out to.
+        let path = self
+            .macro_files()?
+            .into_iter()
+            .find_map(|(known, path)| (known == name).then_some(path))
+            .ok_or_else(|| format!("There is no macro \"{name}\"."))?;
+        std::fs::File::open(path)
+            .map_err(cannot)?
+            .take(MAX_MACRO_BYTES as u64 + 1)
+            .read_to_end(&mut read)
+            .map_err(cannot)?;
+        if read.len() > MAX_MACRO_BYTES {
             return Err(format!(
                 "Macro \"{name}\" is larger than {} KiB.",
                 MAX_MACRO_BYTES / 1024
             ));
         }
-        std::fs::read_to_string(&path).map_err(cannot)
+        String::from_utf8(read).map_err(|_| format!("Macro \"{name}\" is not text."))
     }
 
     fn write_macro(&self, name: &str, text: &str, replace: bool) -> Result<(), String> {
@@ -1584,30 +1621,36 @@ impl Backend for Saved {
         let cannot = |error: std::io::Error| format!("Macro \"{name}\" could not be saved: {error}");
         std::fs::create_dir_all(&folder).map_err(cannot)?;
         let path = self.macro_path(name);
-        if replace {
-            // Written beside the macro and moved over it, so a failure
-            // half-way leaves the old macro whole.
-            let fresh = folder.join(format!(".{name}.saving"));
-            std::fs::write(&fresh, text)
-                .and_then(|()| std::fs::rename(&fresh, &path))
-                .map_err(|error| {
-                    let _ = std::fs::remove_file(&fresh);
-                    cannot(error)
+        // A file this call made, with `text` in it; removed again when the
+        // text could not be written, so no broken file is left behind.
+        let fresh = |at: &std::path::Path| -> std::io::Result<()> {
+            let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(at)?;
+            file.write_all(text.as_bytes())
+                .and_then(|()| file.sync_all())
+                .inspect_err(|_| {
+                    let _ = std::fs::remove_file(at);
                 })
-        } else {
+        };
+        if !replace {
             // Never over a file that appeared since the names were read.
-            let mut file = std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&path)
-                .map_err(|error| match error.kind() {
-                    std::io::ErrorKind::AlreadyExists => {
-                        format!("A macro \"{name}\" already exists and was not changed.")
-                    }
-                    _ => cannot(error),
-                })?;
-            file.write_all(text.as_bytes()).map_err(cannot)
+            return fresh(&path).map_err(|error| match error.kind() {
+                std::io::ErrorKind::AlreadyExists => {
+                    format!("A macro \"{name}\" already exists and was not changed.")
+                }
+                _ => cannot(error),
+            });
         }
+        // Written beside the macro and moved over it, so a failure half-way
+        // leaves the old macro whole. The file is this call's alone: another
+        // server replacing the same macro writes its own.
+        static SAVES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let save = SAVES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let beside = folder.join(format!(".{name}.{}-{save}.saving", std::process::id()));
+        fresh(&beside).map_err(cannot)?;
+        std::fs::rename(&beside, &path).map_err(|error| {
+            let _ = std::fs::remove_file(&beside);
+            cannot(error)
+        })
     }
 
     fn visit(
@@ -1679,6 +1722,8 @@ mod tests {
         looked_at: RefCell<Vec<(String, u16)>>,
         done: RefCell<Vec<Action>>,
         file_jobs: RefCell<Vec<(FileTarget, FileJob)>>,
+        /// Macros in the folder besides "Reboot" and "Set clock".
+        more_macros: RefCell<Vec<String>>,
         /// Macros written: name, text, and whether one was replaced.
         written: RefCell<Vec<(String, String, bool)>>,
         /// Areas of the fake screen that are white instead of grey.
@@ -2019,11 +2064,14 @@ mod tests {
         }
 
         fn macros(&self) -> Result<Vec<String>, String> {
-            Ok(vec!["Reboot".into(), "Set clock".into()])
+            let mut names = vec!["Reboot".to_string(), "Set clock".into()];
+            names.extend(self.more_macros.borrow().iter().cloned());
+            Ok(names)
         }
 
-        fn macro_text(&self, name: &str) -> Result<String, String> {
-            Ok(format!("{{\"name\":\"{name}\",\"steps\":[]}}"))
+        /// Every macro was saved in the GUI under the name "Morning".
+        fn macro_text(&self, _name: &str) -> Result<String, String> {
+            Ok("{\"name\":\"Morning\",\"steps\":[]}".into())
         }
 
         fn write_macro(&self, name: &str, text: &str, replace: bool) -> Result<(), String> {
@@ -2476,7 +2524,8 @@ mod tests {
         let fake = Fake::default();
         let server = editing(&fake);
         let read = call(&server, "read_macro", json!({"name": "set CLOCK"}));
-        assert_eq!(said(&read), "{\"name\":\"Set clock\",\"steps\":[]}");
+        let shown: Value = serde_json::from_str(said(&read)).unwrap();
+        assert_eq!(shown, json!({"name": "Set clock", "steps": []}), "the file's name, not the stored one");
         for name in ["../app", "Format disk", ""] {
             let refused = call(&server, "read_macro", json!({"name": name}));
             assert_eq!(refused["isError"], true, "{name}");
@@ -2517,6 +2566,39 @@ mod tests {
         assert_eq!(said(&replaced), "Replaced macro \"Reboot\" with 0 step(s).");
         assert_eq!(fake.written.borrow()[1].0, "Reboot", "under the spelling it has");
         assert!(fake.written.borrow()[1].2);
+    }
+
+    /// Where macros differ only in case, the exact one is meant and no
+    /// other is guessed.
+    #[test]
+    fn macros_that_differ_in_case_are_told_apart() {
+        let fake = Fake::default();
+        fake.more_macros.borrow_mut().extend(["reboot".to_string(), "REBOOT".into()]);
+        let server = Server::new(
+            &fake,
+            McpSettings {
+                enabled: true,
+                run_macros: true,
+                edit_macros: true,
+                ..Default::default()
+            },
+        );
+        call(&server, "run_macro", json!({"host": "Tower", "macro": "reboot"}));
+        assert_eq!(*fake.done.borrow(), [Action::Macro("reboot".into())]);
+        for tool in ["run_macro", "read_macro", "save_macro"] {
+            let unsure = call(&server, tool, json!({
+                "host": "Tower", "macro": "ReBoot", "name": "ReBoot", "steps": [], "replace": true,
+            }));
+            assert_eq!(unsure["isError"], true, "{tool}");
+            assert!(said(&unsure).contains("Reboot, reboot, REBOOT"), "{tool}");
+        }
+        assert_eq!(fake.done.borrow().len(), 1);
+        assert!(fake.written.borrow().is_empty());
+        #[cfg(feature = "macros")]
+        {
+            call(&server, "save_macro", json!({"name": "REBOOT", "steps": [], "replace": true}));
+            assert_eq!(fake.written.borrow()[0].0, "REBOOT");
+        }
     }
 
     #[cfg(feature = "macros")]
@@ -2578,9 +2660,39 @@ mod tests {
         assert_eq!(saved.macros().unwrap(), ["New", "Old"]);
         assert_eq!(std::fs::read_dir(&macros).unwrap().count(), 2, "nothing left behind");
 
+        std::fs::write(macros.join("Full.json"), vec![b' '; MAX_MACRO_BYTES]).unwrap();
+        assert_eq!(saved.macro_text("Full").unwrap().len(), MAX_MACRO_BYTES);
         std::fs::write(macros.join("Huge.json"), vec![b' '; MAX_MACRO_BYTES + 1]).unwrap();
         assert!(saved.macro_text("Huge").unwrap_err().contains("larger"));
+        std::fs::write(macros.join("Binary.json"), [0xff, 0xfe]).unwrap();
+        assert!(saved.macro_text("Binary").unwrap_err().contains("not text"));
+
+        // A leftover of an interrupted save is neither used nor harmed.
+        std::fs::write(macros.join(".New.saving"), "leftover").unwrap();
+        saved.write_macro("New", "three", true).unwrap();
+        assert_eq!(saved.macro_text("New").unwrap(), "three");
+        assert_eq!(std::fs::read_to_string(macros.join(".New.saving")).unwrap(), "leftover");
         assert!(saved.macro_text("Missing").is_err());
+        let _ = std::fs::remove_dir_all(&folder);
+    }
+
+    /// A link in the macros folder to a file outside it is not a macro.
+    #[cfg(unix)]
+    #[test]
+    fn a_link_out_of_the_macros_folder_is_not_a_macro() {
+        let folder = std::env::temp_dir().join(format!("optivnc_mcp_links_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        let saved = Saved::new(folder.clone()).unwrap();
+        let macros = folder.join(MACROS_FOLDER);
+        std::fs::create_dir_all(&macros).unwrap();
+        std::fs::write(folder.join("secret.json"), "secret").unwrap();
+        std::fs::write(macros.join("Real.json"), "real").unwrap();
+        std::os::unix::fs::symlink(folder.join("secret.json"), macros.join("Out.json")).unwrap();
+        std::os::unix::fs::symlink(macros.join("Real.json"), macros.join("In.json")).unwrap();
+        assert_eq!(saved.macros().unwrap(), ["In", "Real"]);
+        assert!(saved.macro_text("Out").is_err());
+        assert!(saved.write_macro("Out", "x", false).is_err(), "nor written through");
+        assert_eq!(std::fs::read_to_string(folder.join("secret.json")).unwrap(), "secret");
         let _ = std::fs::remove_dir_all(&folder);
     }
 
