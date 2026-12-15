@@ -414,16 +414,83 @@ impl<B: Backend> Server<B> {
         }
     }
 
-    /// Nicknames with a `[mcp.hosts.<nickname>]` table that no saved host
-    /// has. Empty when the hosts cannot be read.
+    /// A saved host's addresses as host tables name them.
+    fn addresses(host: &HostView) -> Vec<String> {
+        host.addresses
+            .iter()
+            .map(|address| format!("{}:{}", address.host, address.vnc_port))
+            .collect()
+    }
+
+    /// What is allowed on a saved host.
+    fn on(&self, host: &HostView) -> McpSettings {
+        self.allowed.on_host(&host.nickname, &Self::addresses(host))
+    }
+
+    /// The saved hosts the assistant may know of.
+    fn visible_hosts(&self) -> Result<Vec<HostView>, String> {
+        let mut hosts = self.backend.hosts()?;
+        hosts.retain(|host| !self.allowed.hides(&host.nickname, &Self::addresses(host)));
+        Ok(hosts)
+    }
+
+    /// Names of the `[mcp.hosts.<name>]` tables that are about no saved
+    /// host: none has the nickname or, for a table with addresses, one of
+    /// those. Empty when the hosts cannot be read, as nothing is known then.
     pub fn unknown_hosts(&self) -> Vec<String> {
-        let hosts = self.backend.hosts().unwrap_or_default();
+        let Ok(hosts) = self.backend.hosts() else {
+            return Vec::new();
+        };
         self.allowed
             .hosts
-            .keys()
-            .filter(|name| !hosts.iter().any(|host| host.nickname.eq_ignore_ascii_case(name)))
-            .cloned()
+            .iter()
+            .filter(|(name, table)| {
+                !hosts.iter().any(|host| {
+                    if table.addresses.is_empty() {
+                        host.nickname.eq_ignore_ascii_case(name)
+                    } else {
+                        table.has_address_of(&Self::addresses(host))
+                    }
+                })
+            })
+            .map(|(name, _)| name.clone())
             .collect()
+    }
+
+    /// Saved hosts that may have lost their table: OptiVNC names a host
+    /// "Tower (2)" when another takes the nickname "Tower", and a table
+    /// that goes by that nickname then no longer covers it. Each is given
+    /// as (the host's nickname, the table's name).
+    pub fn renumbered_hosts(&self) -> Vec<(String, String)> {
+        let Ok(hosts) = self.backend.hosts() else {
+            return Vec::new();
+        };
+        let numbered = |nickname: &str, name: &str| {
+            nickname
+                .get(..name.len())
+                .zip(nickname.get(name.len()..))
+                .is_some_and(|(start, rest)| {
+                    start.eq_ignore_ascii_case(name)
+                        && rest
+                            .strip_prefix(" (")
+                            .and_then(|rest| rest.strip_suffix(')'))
+                            .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+                })
+        };
+        let by_nickname = |name: &str| self.allowed.hosts.keys().any(|table| table.eq_ignore_ascii_case(name));
+        let mut found = Vec::new();
+        for (name, table) in &self.allowed.hosts {
+            if !table.addresses.is_empty() {
+                continue;
+            }
+            for host in &hosts {
+                // A host with a table of its own name was meant to differ.
+                if numbered(&host.nickname, name) && !by_nickname(&host.nickname) {
+                    found.push((host.nickname.clone(), name.clone()));
+                }
+            }
+        }
+        found
     }
 
     /// Answer messages from `input` on `output` until the input ends.
@@ -1071,8 +1138,7 @@ impl<B: Backend> Server<B> {
     }
 
     fn list_hosts(&self) -> ToolResult {
-        let mut hosts = self.backend.hosts()?;
-        hosts.retain(|host| !self.allowed.hides(&host.nickname));
+        let hosts = self.visible_hosts()?;
         if hosts.is_empty() {
             return Ok(vec![text("No hosts are saved in OptiVNC.")]);
         }
@@ -1090,7 +1156,7 @@ impl<B: Backend> Server<B> {
                 });
                 // Where hosts differ, each says what may be done on it.
                 if !self.allowed.hosts.is_empty() {
-                    let on = self.allowed.on_host(&host.nickname);
+                    let on = self.on(host);
                     let allowed: Vec<&str> = [
                         (on.view_screens, "view_screens"),
                         (on.send_input, "send_input"),
@@ -1125,7 +1191,7 @@ impl<B: Backend> Server<B> {
         Ok((
             shown,
             format!("{} ({}:{})", host.nickname, address.host, address.vnc_port),
-            self.allowed.on_host(&host.nickname),
+            self.on(&host),
         ))
     }
 
@@ -1216,8 +1282,7 @@ impl<B: Backend> Server<B> {
             .map(str::trim)
             .filter(|host| !host.is_empty())
             .ok_or("Give the nickname of a saved host as \"host\".")?;
-        let mut hosts = self.backend.hosts()?;
-        hosts.retain(|host| !self.allowed.hides(&host.nickname));
+        let hosts = self.visible_hosts()?;
         let host = hosts
             .iter()
             .find(|host| host.nickname == wanted)
@@ -1229,7 +1294,7 @@ impl<B: Backend> Server<B> {
             .ok_or_else(|| {
                 format!("No saved host is called \"{wanted}\". Use a nickname from list_hosts.")
             })?;
-        let on = self.allowed.on_host(&host.nickname);
+        let on = self.on(host);
         if let Some((false, what, key)) = Self::permission(&on, tool) {
             return Err(format!(
                 "{what} is turned off for \"{}\". The user can allow it with `{key} = true` \
@@ -1775,6 +1840,10 @@ mod tests {
         looked_at: RefCell<Vec<(String, u16)>>,
         done: RefCell<Vec<Action>>,
         file_jobs: RefCell<Vec<(FileTarget, FileJob)>>,
+        /// Nicknames of saved hosts besides Tower and Desk.
+        more_hosts: RefCell<Vec<String>>,
+        /// Whether the saved hosts cannot be read.
+        unreadable: std::cell::Cell<bool>,
         /// Macros in the folder besides "Reboot" and "Set clock".
         more_macros: RefCell<Vec<String>>,
         /// Macros written: name, text, and whether one was replaced.
@@ -2099,7 +2168,10 @@ mod tests {
                 vnc_port,
                 sftp_port,
             };
-            Ok(vec![
+            if self.unreadable.get() {
+                return Err("app.ron cannot be read.".into());
+            }
+            let mut hosts = vec![
                 HostView {
                     nickname: "Tower".into(),
                     addresses: vec![
@@ -2113,7 +2185,15 @@ mod tests {
                     addresses: vec![address("desk.example.com", 5900, 22)],
                     accounts: vec![],
                 },
-            ])
+            ];
+            for (n, nickname) in self.more_hosts.borrow().iter().enumerate() {
+                hosts.push(HostView {
+                    nickname: nickname.clone(),
+                    addresses: vec![address(&format!("more{n}.example.com"), 5900, 22)],
+                    accounts: vec![],
+                });
+            }
+            Ok(hosts)
         }
 
         fn macros(&self) -> Result<Vec<String>, String> {
@@ -2638,6 +2718,57 @@ mod tests {
         assert_eq!(listed[0]["allowed"], json!(["view_screens", "send_input", "run_macros", "read_files"]));
         assert_eq!(listed[1]["allowed"], json!([]));
         assert_eq!(server.unknown_hosts(), ["Gone"]);
+    }
+
+    fn with_tables<'a>(fake: &'a Fake, tables: &str) -> Server<&'a Fake> {
+        let text = format!(
+            "[mcp]\nenabled = true\nview_screens = true\nsend_input = true\nread_files = true\n{tables}"
+        );
+        Server::new(fake, crate::modules::Modules::parse(&text).unwrap().mcp)
+    }
+
+    /// A table with addresses covers the machine under whatever nickname,
+    /// by any of its addresses, and not another host that has the name.
+    #[test]
+    fn a_table_with_addresses_covers_the_machine_not_the_nickname() {
+        let fake = Fake::default();
+        let server = with_tables(
+            &fake,
+            "[mcp.hosts.Safe]\naddresses = [\"10.1.2.3:5900\"]\nhidden = true\n\
+             [mcp.hosts.Tower]\naddresses = [\"elsewhere.example.com\"]\nsend_input = false\n\
+             [mcp.hosts.Office]\naddresses = [\"DESK.example.com\"]\nread_files = false\n",
+        );
+        // Tower is hidden through its second address, under a table of
+        // another name; the table called Tower is about another machine.
+        let listed = call(&server, "list_hosts", json!({}));
+        assert!(!listed.to_string().contains("Tower"));
+        let refused = call(&server, "click", json!({"host": "Tower", "x": 1, "y": 1}));
+        assert!(said(&refused).contains("No saved host"));
+        let files = call(&server, "list_files", json!({"host": "Desk"}));
+        assert!(said(&files).contains("read_files"), "{}", said(&files));
+        assert!(fake.looked_at.borrow().is_empty() && fake.file_jobs.borrow().is_empty());
+        assert_eq!(server.unknown_hosts(), ["Tower"]);
+    }
+
+    /// Tables that go by nickname are checked against the saved hosts, and
+    /// nothing is claimed when those cannot be read.
+    #[test]
+    fn tables_that_may_have_lost_their_host_are_found() {
+        let fake = Fake::default();
+        fake.more_hosts.borrow_mut().extend(["tower (2)", "Tower (two)", "Desk (3)", "Desk (4)"].map(String::from));
+        let server = with_tables(
+            &fake,
+            "[mcp.hosts.Tower]\nhidden = true\n[mcp.hosts.Gone]\nhidden = true\n\
+             [mcp.hosts.\"Desk (4)\"]\nsend_input = false\n\
+             [mcp.hosts.Desk]\naddresses = [\"desk.example.com\"]\nhidden = true\n",
+        );
+        assert_eq!(server.unknown_hosts(), ["Gone"]);
+        assert_eq!(server.renumbered_hosts(), [("tower (2)".to_string(), "Tower".to_string())]);
+
+        fake.unreadable.set(true);
+        assert!(server.unknown_hosts().is_empty() && server.renumbered_hosts().is_empty());
+        let refused = call(&server, "list_hosts", json!({}));
+        assert_eq!(refused["isError"], true);
     }
 
     fn editing(fake: &Fake) -> Server<&Fake> {

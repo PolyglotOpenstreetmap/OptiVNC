@@ -181,8 +181,18 @@ fn main() -> anyhow::Result<()> {
             // permissions, so it is said rather than passed over.
             for name in server.unknown_hosts() {
                 eprintln!(
-                    "{} has [mcp.hosts.\"{name}\"], but no saved host has that nickname: \
-                     the table applies to nothing.",
+                    "{} has [mcp.hosts.\"{name}\"], but no saved host has that nickname or \
+                     one of its addresses: the table applies to nothing.",
+                    file.display()
+                );
+            }
+            // A host OptiVNC renamed when another took its nickname is no
+            // longer covered by a table that goes by that nickname.
+            for (host, name) in server.renumbered_hosts() {
+                eprintln!(
+                    "{} has [mcp.hosts.\"{name}\"], which does not apply to the saved host \
+                     \"{host}\". If that is the machine the table was written for, give \
+                     the table its `addresses`.",
                     file.display()
                 );
             }
