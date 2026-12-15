@@ -29,6 +29,15 @@ impl Area {
         u64::from(self.width) * u64::from(self.height)
     }
 
+    /// Whether the whole of it lies on a screen `whole` (which starts at
+    /// 0,0). An area whose far edge does not fit in a `u32` does not.
+    fn within(&self, whole: &Area) -> bool {
+        let fits = |start: u32, length: u32, limit: u32| {
+            start.checked_add(length).is_some_and(|end| end <= limit)
+        };
+        fits(self.x, self.width, whole.width) && fits(self.y, self.height, whole.height)
+    }
+
     fn union(&self, other: &Area) -> Area {
         let x = self.x.min(other.x);
         let y = self.y.min(other.y);
@@ -86,12 +95,7 @@ impl Frame {
     /// changes when the sizes differ or the area is not on the screen.
     pub fn copy_area(&mut self, from: &Frame, area: Area) {
         let whole = self.area();
-        if from.area() != whole
-            || !self.valid()
-            || !from.valid()
-            || area.x + area.width > whole.width
-            || area.y + area.height > whole.height
-        {
+        if from.area() != whole || !self.valid() || !from.valid() || !area.within(&whole) {
             return;
         }
         for y in area.y..area.y + area.height {
@@ -255,11 +259,7 @@ pub fn encode(
     }
     let whole = frame.area();
     let area = area.unwrap_or(whole);
-    if area.width == 0
-        || area.height == 0
-        || area.x + area.width > whole.width
-        || area.y + area.height > whole.height
-    {
+    if area.width == 0 || area.height == 0 || !area.within(&whole) {
         return Err("That area is not on the screen.".into());
     }
     let mut picture: RgbImage = ImageBuffer::from_fn(area.width, area.height, |x, y| {
@@ -422,6 +422,12 @@ mod tests {
         base.copy_area(&new, area(60, 60, 16, 16));
         base.copy_area(&screen(32, 32, &[]), area(0, 0, 8, 8));
         assert_eq!(base, unchanged);
+        // A far edge past what a number can hold is off the screen too.
+        for huge in [area(u32::MAX, 0, 2, 2), area(0, 8, 2, u32::MAX)] {
+            base.copy_area(&new, huge);
+            assert_eq!(base, unchanged);
+            assert!(encode(&base, Some(huge), 1.0, Format::Png).is_err());
+        }
     }
 
     #[test]

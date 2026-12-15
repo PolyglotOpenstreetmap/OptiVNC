@@ -659,8 +659,7 @@ impl Tab {
     fn connect_with_saved(&mut self, ctx: &Context, prefs: &Preferences, saved: Option<String>) {
         match saved {
             Some(password) => {
-                self.password = password;
-                self.remember = true;
+                self.use_saved_password(password);
                 self.connect(ctx, prefs);
             }
             None => {
@@ -1160,21 +1159,24 @@ impl Tab {
         }
     }
 
-    /// Rule accounts to offer: the saved host's (looked up by its VNC
-    /// endpoint), else those the VNC switch found for this endpoint, else the
-    /// first rule matching the form's SFTP endpoint.
+    /// Rule accounts to offer: those the VNC switch found, while the form
+    /// is still on the endpoint it filled in; else the saved host's, looked
+    /// up by the VNC endpoint of the address the form is on (which need not
+    /// be its main one); else the first rule matching the form's SFTP
+    /// endpoint.
     fn rule_suggestions(&self, host: Option<&HostProfile>, rules: &Rules) -> Vec<SftpAccount> {
-        match (host, self.port.trim().parse::<u16>()) {
-            (Some(host), _) => rule_accounts(rules, &host.host, Port::Vnc(host.vnc_port)),
-            (None, Ok(port)) => match &self.suggestions {
-                Some((host, suggested_port, source))
-                    if *suggested_port == port && same_host(host, &self.host) =>
-                {
-                    rule_accounts(rules, host, *source)
-                }
-                _ => rule_accounts(rules, self.host.trim(), Port::Sftp(port)),
-            },
-            (None, Err(_)) => Vec::new(),
+        let Ok(port) = self.port.trim().parse::<u16>() else {
+            return Vec::new();
+        };
+        if let Some((host, suggested_port, source)) = &self.suggestions
+            && *suggested_port == port
+            && same_host(host, &self.host)
+        {
+            return rule_accounts(rules, host, *source);
+        }
+        match host.and_then(|host| host.sftp_address(&self.host, port, rules)) {
+            Some(address) => rule_accounts(rules, &address.host, Port::Vnc(address.vnc_port)),
+            None => rule_accounts(rules, self.host.trim(), Port::Sftp(port)),
         }
     }
 
@@ -1978,6 +1980,52 @@ mod tests {
         tab.reset_remember();
         tab.use_saved_password("other".into());
         assert!(tab.remember);
+        // The automatic connection keeps a cleared choice too.
+        let mut tab = Tab::new();
+        tab.remember_chosen = true;
+        tab.connect_with_saved(&Context::default(), &Preferences::default(), Some("saved".into()));
+        assert!(!tab.remember && tab.password == "saved");
+    }
+
+    #[test]
+    fn rule_accounts_are_those_of_the_address_the_form_is_on() {
+        // One rule per network: the relay's accounts are not the LAN's.
+        let rules = Rules::parse(
+            "[[rule]]\nname = \"Relay\"\nhosts = [\"relay.example.com\"]\n\
+             vnc_port = \"5####\"\nsftp_port = \"4####\"\n\
+             [[rule.account]]\nusername = \"relayuser\"\n\
+             [[rule]]\nname = \"LAN\"\nhosts = [\"10.*\"]\n\
+             [[rule.account]]\nusername = \"lanuser\"\n",
+        )
+        .unwrap();
+        let mut hosts = HostList::from_hosts(vec![HostProfile::new("Tower", "relay.example.com", 51234)]);
+        let id = hosts.get("Tower").unwrap().id;
+        hosts.add_address(id, "10.1.2.3", 5900, None).unwrap();
+        let names = |tab: &Tab| -> Vec<String> {
+            tab.rule_suggestions(tab.selected_record(&hosts, &rules), &rules)
+                .into_iter()
+                .map(|account| account.username)
+                .collect()
+        };
+        let mut tab = Tab::new();
+        tab.selected_host = Some(id);
+        // On the host's other address: that address's rule, not the main one's.
+        tab.host = "10.1.2.3".into();
+        tab.port = "22".into();
+        assert_eq!(names(&tab), ["lanuser"]);
+        tab.host = "relay.example.com".into();
+        tab.port = "41234".into();
+        assert_eq!(names(&tab), ["relayuser"]);
+        // The VNC switch's own endpoint is asked while the form stays on it.
+        tab.suggestions = Some(("10.1.2.3".into(), 22, Port::Vnc(5900)));
+        assert_eq!(names(&tab), ["relayuser"], "the form is elsewhere");
+        tab.host = "10.1.2.3".into();
+        tab.port = "22".into();
+        assert_eq!(names(&tab), ["lanuser"]);
+        // Off every address of the host, no record is selected.
+        tab.port = "2222".into();
+        tab.suggestions = None;
+        assert!(tab.selected_record(&hosts, &rules).is_none());
     }
 
     #[test]
