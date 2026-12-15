@@ -175,8 +175,8 @@ fn vnc_endpoint(hosts: &HostList, rules: &Rules, sftp: &sftp_ui::Endpoint) -> (S
     let profile = associated.or_else(|| hosts.find_sftp(&sftp.host, sftp.port, rules));
     // The VNC endpoint of the same address the SFTP tab is on.
     if let Some(address) = profile
-        .filter(|profile| profile.vnc_saved)
         .and_then(|profile| profile.sftp_address(&sftp.host, sftp.port, rules))
+        .filter(|address| !address.vnc_guessed)
     {
         return (address.host, address.vnc_port);
     }

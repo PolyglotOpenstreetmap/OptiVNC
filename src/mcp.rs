@@ -575,7 +575,7 @@ impl<B: Backend> Server<B> {
         } else {
             String::new()
         };
-        let content = match change {
+        let content = match &change {
             Change::Nothing => vec![text(format!(
                 "Nothing on the {width}×{height} screen changed since the last picture."
             ))],
@@ -612,7 +612,21 @@ impl<B: Backend> Server<B> {
                 content
             }
         };
-        self.shown.borrow_mut().insert(at.to_string(), frame);
+        // What the next comparison is made with is what was sent, not what
+        // was seen: a change too small to report must stay visible to later
+        // comparisons, or a slow fade would never be reported at all.
+        let mut sent = self.shown.borrow_mut();
+        match (&change, sent.get_mut(at)) {
+            (Change::Nothing, _) => {}
+            (Change::Areas(areas), Some(sent)) => {
+                for area in areas {
+                    sent.copy_area(&frame, *area);
+                }
+            }
+            _ => {
+                sent.insert(at.to_string(), frame);
+            }
+        }
         Ok(content)
     }
 
@@ -1346,12 +1360,14 @@ mod tests {
         file_jobs: RefCell<Vec<(FileTarget, FileJob)>>,
         /// Areas of the fake screen that are white instead of grey.
         painted: RefCell<Vec<Area>>,
+        /// How much lighter than usual the grey of the fake screen is.
+        lighter: std::cell::Cell<u8>,
     }
 
     impl Fake {
         /// An 800×480 grey screen with the painted areas in white.
         fn screen_now(&self) -> Vec<u8> {
-            let mut rgba = vec![100u8; 800 * 480 * 4];
+            let mut rgba = vec![100u8 + self.lighter.get(); 800 * 480 * 4];
             for area in self.painted.borrow().iter() {
                 for y in area.y..area.y + area.height {
                     for x in area.x..area.x + area.width {
@@ -1438,6 +1454,39 @@ mod tests {
         // Each address of a host has its own history.
         let other = ask_for(json!({"changes_only": true, "address": "10.1.2.3:5900"}));
         assert_eq!(pictures(&other)[0].0.dimensions(), (800, 480));
+    }
+
+    #[test]
+    fn a_change_too_small_to_report_is_not_forgotten() {
+        let fake = Fake::default();
+        let server = acting(&fake, true);
+        let changed = || {
+            let result = call(
+                &server,
+                "screenshot",
+                json!({"host": "Tower", "changes_only": true}),
+            );
+            pictures(&result)
+                .iter()
+                .map(|(picture, _)| picture.dimensions())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(changed(), [(800, 480)], "the first picture");
+        // The screen fades a little at a time: each step alone is flicker,
+        // but compared with what was sent the second one is a change.
+        fake.lighter.set(4);
+        assert!(changed().is_empty());
+        fake.lighter.set(8);
+        assert_eq!(changed(), [(800, 480)]);
+
+        // Only the areas that were sent are taken over: the rest of a fade
+        // that came with a dialog is still reported once it has grown.
+        fake.lighter.set(12);
+        fake.painted.borrow_mut().push(Area { x: 100, y: 50, width: 200, height: 90 });
+        assert_eq!(changed(), [(208, 96)]);
+        fake.lighter.set(16);
+        assert_eq!(changed(), [(800, 480)]);
+        assert!(changed().is_empty());
     }
 
     #[test]

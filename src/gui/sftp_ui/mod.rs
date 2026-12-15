@@ -405,6 +405,11 @@ struct Tab {
     port: String,
     password: String,
     remember: bool,
+    /// The user set "Remember password" for this login themself, so a
+    /// saved password that is loaded does not tick it again.
+    remember_chosen: bool,
+    /// A folder asked for while another operation ran; opened after it.
+    pending_folder: Option<String>,
     profile: Option<Profile>,
     /// Id of the saved host the form is associated with (picked, saved to,
     /// or passed by the VNC switch).
@@ -449,6 +454,8 @@ impl Tab {
             port: "22".into(),
             password: String::new(),
             remember: false,
+            remember_chosen: false,
+            pending_folder: None,
             profile: None,
             selected_host: None,
             suggestions: None,
@@ -525,7 +532,28 @@ impl Tab {
             profile.remote = folder(path).into();
         }
         if self.connected {
-            self.list_remote(self.remote_input.clone());
+            if self.activity.is_some() {
+                // Busy: asking now would be dropped, and the operation's
+                // own listing would put the old folder back.
+                self.pending_folder = Some(self.remote_input.clone());
+            } else {
+                self.list_remote(self.remote_input.clone());
+            }
+        }
+    }
+
+    /// Forget the "Remember password" choice: the form is on another login.
+    fn reset_remember(&mut self) {
+        self.remember = false;
+        self.remember_chosen = false;
+    }
+
+    /// Use the password the keyring has for this login. It stays saved
+    /// unless the user cleared "Remember password" themself.
+    fn use_saved_password(&mut self, password: String) {
+        self.password = password;
+        if !self.remember_chosen {
+            self.remember = true;
         }
     }
 
@@ -564,7 +592,7 @@ impl Tab {
         self.selected_host = target.host_id;
         self.associate(target);
         self.password.clear();
-        self.remember = false;
+        self.reset_remember();
         match &target.account {
             Some(account) => self.apply_account(ctx, account),
             None => {
@@ -580,7 +608,7 @@ impl Tab {
     fn apply_account(&mut self, ctx: &Context, account: &SftpAccount) {
         if self.username != account.username {
             self.password.clear();
-            self.remember = false;
+            self.reset_remember();
         }
         self.username = account.username.clone();
         self.start_remote = account.remote_dir.clone();
@@ -685,10 +713,7 @@ impl Tab {
                 .credential_entry()
                 .and_then(|entry| entry.get_password())
             {
-                Ok(password) => {
-                    self.password = password;
-                    self.remember = true;
-                }
+                Ok(password) => self.use_saved_password(password),
                 Err(keyring::Error::NoEntry) => {}
                 Err(error) => {
                     self.set_notice(format!("Could not read saved password: {error}"), true);
@@ -743,6 +768,7 @@ impl Tab {
         self.remote_ready = false;
         self.remote_rows.clear();
         self.remote_selection = Selection::default();
+        self.pending_folder = None;
         self.password.clear();
         self.set_notice("Disconnected.", false);
     }
@@ -865,6 +891,14 @@ impl Tab {
                         }
                         _ => {}
                     }
+                    // A folder asked for meanwhile, once nothing else runs
+                    // (after the listing just started above, if any).
+                    if self.activity.is_none()
+                        && self.connected
+                        && let Some(path) = self.pending_folder.take()
+                    {
+                        self.list_remote(path);
+                    }
                 }
             }
         }
@@ -906,7 +940,7 @@ impl Tab {
                     }
                     if host_changed || port_changed || username.changed() {
                         self.password.clear();
-                        self.remember = false;
+                        self.reset_remember();
                     }
                     ui.label("Password");
                     let password = ui.add_sized(
@@ -938,7 +972,9 @@ impl Tab {
         ui.horizontal_wrapped(|ui| {
             ui.add_enabled_ui(!locked, |ui| {
                 ui.horizontal_wrapped(|ui| {
-                    ui.checkbox(&mut self.remember, "Remember password");
+                    if ui.checkbox(&mut self.remember, "Remember password").changed() {
+                        self.remember_chosen = true;
+                    }
                     self.host_combo(ui, &ctx, env);
                     self.account_combo(ui, &ctx, env);
                 });
@@ -1057,7 +1093,7 @@ impl Tab {
             self.port = host.effective_sftp_port(env.rules).to_string();
             self.selected_host = Some(host.id);
             self.password.clear();
-            self.remember = false;
+            self.reset_remember();
             match host.accounts_or_defaults(env.rules).first() {
                 Some(account) => self.apply_account(ctx, account),
                 None => {
@@ -1116,7 +1152,7 @@ impl Tab {
         } else if new_account {
             self.username.clear();
             self.password.clear();
-            self.remember = false;
+            self.reset_remember();
             self.start_remote.clear();
             self.start_local.clear();
             self.focus = Some(FocusField::Username);
@@ -1924,6 +1960,59 @@ mod tests {
         tab.connect_with_saved(&ctx, &prefs, None);
         assert_eq!(tab.password, "typed");
         assert!(tab.focus == Some(FocusField::Password));
+    }
+
+    #[test]
+    fn a_loaded_password_does_not_undo_a_cleared_remember_choice() {
+        // Nobody chose: a password that was saved stays saved.
+        let mut tab = Tab::new();
+        tab.use_saved_password("saved".into());
+        assert!(tab.remember && tab.password == "saved");
+        // Cleared by the user, then connected with the saved password: it
+        // is used, and `remember_password` goes on to remove it.
+        tab.remember = false;
+        tab.remember_chosen = true;
+        tab.use_saved_password("saved".into());
+        assert!(!tab.remember && tab.password == "saved");
+        // On another login the choice starts over.
+        tab.reset_remember();
+        tab.use_saved_password("other".into());
+        assert!(tab.remember);
+    }
+
+    #[test]
+    fn a_folder_asked_for_during_an_operation_is_opened_after_it() {
+        let ctx = Context::default();
+        let mut tab = Tab::new();
+        tab.local_initial = false;
+        let (worker, events, mut jobs) = Worker::fake();
+        tab.worker = Some(worker);
+        tab.connected = true;
+        let listing = |path: &str| {
+            Event::Complete(Ok(Output::Listing {
+                path: path.into(),
+                entries: Vec::new(),
+            }))
+        };
+        // Idle: opened at once.
+        tab.open_folder("/alpha");
+        assert!(matches!(jobs.try_recv(), Ok(Job::List(path)) if path == "/alpha"));
+        // Asked for while that listing still runs: kept, not dropped.
+        tab.open_folder("/beta");
+        assert!(jobs.try_recv().is_err());
+        events.send(listing("/alpha")).unwrap();
+        tab.poll(&ctx);
+        assert!(matches!(jobs.try_recv(), Ok(Job::List(path)) if path == "/beta"));
+        events.send(listing("/beta")).unwrap();
+        tab.poll(&ctx);
+        assert_eq!((tab.remote_path.as_str(), tab.remote_input.as_str()), ("/beta", "/beta"));
+        assert!(jobs.try_recv().is_err() && tab.pending_folder.is_none());
+
+        // Not connected yet: only the folder to start in changes.
+        let mut tab = Tab::new();
+        tab.open_folder("/gamma");
+        assert_eq!(tab.start_remote, "/gamma");
+        assert!(tab.pending_folder.is_none());
     }
 
     #[test]

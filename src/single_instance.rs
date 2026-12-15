@@ -204,6 +204,10 @@ fn receive(mut stream: TcpStream, token: &str) -> Option<String> {
             Ok(count) => message.extend_from_slice(&chunk[..count]),
         }
     }
+    // The last read may have taken the message past the limit.
+    if message.len() as u64 > MAX_TARGET {
+        return None;
+    }
     let message = String::from_utf8(message).ok()?;
     let (given, rest) = message.split_once('\n')?;
     if given.trim_end_matches('\r') != token {
@@ -321,6 +325,13 @@ mod tests {
         assert_eq!(send("guess\nvnc://evil\n".into()), "");
         assert_eq!(send(format!("{token}\nvnc://cut-off")), "");
         assert!(hand_over(&dir, "vnc://two\nlines").is_err());
+        // Complete, but longer than allowed however it is split into reads;
+        // one that just fits is taken.
+        let fill = |total: u64| "x".repeat(total as usize - token.len() - 2);
+        assert_eq!(send(format!("{token}\n{}\n", fill(MAX_TARGET + 1))), "");
+        assert_eq!(send(format!("{token}\n{}\n", fill(MAX_TARGET + 500))), "");
+        assert_eq!(send(format!("{token}\n{}\n", fill(MAX_TARGET))), "ok\n");
+        assert_eq!(next(&inbox), Some(fill(MAX_TARGET)));
         assert_eq!(send(format!("{token}\nvnc://good\n")), "ok\n");
         assert_eq!(next(&inbox).as_deref(), Some("vnc://good"));
         assert_eq!(inbox.try_next(), None);

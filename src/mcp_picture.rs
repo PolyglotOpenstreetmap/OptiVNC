@@ -65,6 +65,10 @@ const TILE: u32 = 16;
 const TOLERANCE: u8 = 6;
 /// At most this many separate areas are reported; closer ones are joined.
 pub const MAX_AREAS: usize = 4;
+/// More separate pieces than this are not joined (the work grows with the
+/// cube of their number): a screen that changed in so many places is sent
+/// whole.
+const MAX_PIECES: usize = 64;
 
 /// How a screen differs from the one before.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -78,6 +82,25 @@ pub enum Change {
 }
 
 impl Frame {
+    /// Take over `area` from `from`, a screen of the same size. Nothing
+    /// changes when the sizes differ or the area is not on the screen.
+    pub fn copy_area(&mut self, from: &Frame, area: Area) {
+        let whole = self.area();
+        if from.area() != whole
+            || !self.valid()
+            || !from.valid()
+            || area.x + area.width > whole.width
+            || area.y + area.height > whole.height
+        {
+            return;
+        }
+        for y in area.y..area.y + area.height {
+            let start = ((y * whole.width + area.x) * 4) as usize;
+            let end = start + (area.width * 4) as usize;
+            self.rgba[start..end].copy_from_slice(&from.rgba[start..end]);
+        }
+    }
+
     fn valid(&self) -> bool {
         self.rgba.len() == usize::from(self.width) * usize::from(self.height) * 4
     }
@@ -179,6 +202,9 @@ pub fn changes(before: Option<&Frame>, after: &Frame) -> Change {
     }
     if areas.is_empty() {
         return Change::Nothing;
+    }
+    if areas.len() > MAX_PIECES {
+        return Change::Everything;
     }
     // Too many pieces: join the two whose joint rectangle wastes least.
     while areas.len() > MAX_AREAS {
@@ -362,6 +388,40 @@ mod tests {
             Change::Areas(areas) => assert_eq!(areas.len(), MAX_AREAS),
             other => panic!("expected joined areas, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn a_screen_in_very_many_pieces_is_sent_whole() {
+        let before = screen(1920, 1080, &[]);
+        // One changed pixel in every other tile, both ways: no two touch.
+        let dots = |columns: u32, rows: u32| -> Vec<Area> {
+            (0..rows)
+                .flat_map(|row| (0..columns).map(move |column| area(column * 32, row * 32, 1, 1)))
+                .collect()
+        };
+        let scattered = screen(1920, 1080, &dots(60, 34));
+        assert_eq!(changes(Some(&before), &scattered), Change::Everything);
+        // As many pieces as are still joined, and one more.
+        match changes(Some(&before), &screen(1920, 1080, &dots(8, 8))) {
+            Change::Areas(areas) => assert_eq!(areas.len(), MAX_AREAS),
+            other => panic!("expected joined areas, got {other:?}"),
+        }
+        assert_eq!(
+            changes(Some(&before), &screen(1920, 1080, &dots(13, 5))),
+            Change::Everything
+        );
+    }
+
+    #[test]
+    fn only_the_given_area_is_taken_over() {
+        let mut base = screen(64, 64, &[]);
+        let new = screen(64, 64, &[area(0, 0, 64, 64)]);
+        base.copy_area(&new, area(16, 16, 16, 16));
+        assert_eq!(base, screen(64, 64, &[area(16, 16, 16, 16)]));
+        let unchanged = base.clone();
+        base.copy_area(&new, area(60, 60, 16, 16));
+        base.copy_area(&screen(32, 32, &[]), area(0, 0, 8, 8));
+        assert_eq!(base, unchanged);
     }
 
     #[test]

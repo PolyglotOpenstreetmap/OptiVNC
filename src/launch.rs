@@ -91,10 +91,12 @@ fn percent_encode(text: &str, keep_slash: bool) -> String {
     out
 }
 
-/// `host`, in brackets when it is an IPv6 literal.
+/// `host`, in brackets when it is an IPv6 literal. The `%` before a zone
+/// (`fe80::1%12`) is escaped, or reading the link back would take it and
+/// what follows for an escape; the colons stay as they are.
 fn url_host(host: &str) -> String {
     if host.contains(':') {
-        format!("[{host}]")
+        format!("[{}]", host.replace('%', "%25"))
     } else {
         percent_encode(host, false)
     }
@@ -301,6 +303,26 @@ mod tests {
         let vnc = parse_vnc_url("vnc://[::1]").unwrap();
         assert_eq!((vnc.host.as_str(), vnc.port), ("::1", None));
         assert_eq!(vnc.url(), "vnc://[::1]");
+    }
+
+    #[test]
+    fn a_scoped_ipv6_host_survives_being_written_and_read_back() {
+        // "%12" and "%ab" would be read back as escapes if left as they are.
+        for host in ["fe80::1%12", "fe80::1%abc", "fe80::1%eth0"] {
+            let vnc = VncLaunch {
+                host: host.into(),
+                port: Some(5901),
+            };
+            assert!(vnc.url().starts_with("vnc://[fe80::1%25"), "{}", vnc.url());
+            assert_eq!(parse_vnc_url(&vnc.url()), Some(vnc));
+            let sftp = SftpLaunch {
+                username: Some("user".into()),
+                host: host.into(),
+                port: None,
+                path: Some("/srv".into()),
+            };
+            assert_eq!(parse_sftp_url(&sftp.url()), Some(sftp));
+        }
     }
 
     #[test]
