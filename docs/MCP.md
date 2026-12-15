@@ -15,7 +15,8 @@ assistant may do beyond reading your host list is a separate permission.
 enabled = true        # the assistant may read the list of saved hosts
 view_screens = true   # ... and look at a saved host's screen
 send_input = true     # ... and click, type and press keys on it
-run_macros = true     # ... and run the macros you put in the macros folder
+run_macros = true     # ... and run the macros in the macros folder
+edit_macros = true    # ... and read, add and change the macros in that folder
 read_files = true     # ... and list, read and download files over SFTP
 write_files = true    # ... and upload files over SFTP
 ```
@@ -46,8 +47,10 @@ A change to `modules.toml` applies the next time the server is started.
 | `click` | `send_input` | Left, right or double click at a pixel position. |
 | `type_text` | `send_input` | Types text (up to 2000 characters), without pressing Enter. |
 | `press_key` | `send_input` | One key, optionally with modifiers: `Enter`, `F5`, `Ctrl+c`, `Alt+F4`. |
-| `list_macros` | `run_macros` | Names of the macros in the macros folder. |
+| `list_macros` | `run_macros` or `edit_macros` | Names of the macros in the macros folder. |
 | `run_macro` | `run_macros` | Runs one of those macros on a saved host. |
+| `read_macro` | `edit_macros` | Returns one of those macros: its steps and subroutines. |
+| `save_macro` | `edit_macros` | Adds a macro to the macros folder, or replaces one there. |
 | `list_files` | `read_files` | Lists a remote folder: names, sizes, folders, modification times. |
 | `read_text_file` | `read_files` | Returns the text of a remote file of up to 256 KiB. |
 | `download_file` | `read_files` | Copies a remote file into the exchange folder. |
@@ -65,8 +68,9 @@ and possibly destructive, so it can ask you before each use. With
 the action (or only what changed, see below); without it the assistant acts
 blind and only gets a confirmation. Text given to `type_text` is not repeated in the answer.
 
-No tool deletes, renames or overwrites a file, on the host or on your
-computer, and none changes a setting.
+No tool deletes or renames a file, on the host or on your computer, and
+none changes a setting. The only file a tool can overwrite is a macro in
+the macros folder, with `edit_macros` (see [Macros](#macros)).
 
 ## Files
 
@@ -121,16 +125,40 @@ and resets the comparison.
 
 ## Macros
 
-`run_macros` needs the macro module as well: a build with macros and
-`macros = true` (see [MODULES.md](MODULES.md)). Otherwise the macro tools
-are not offered and the server says why on standard error.
+`run_macros` and `edit_macros` need the macro module as well: a build with
+macros and `macros = true` (see [MODULES.md](MODULES.md)). Otherwise the
+macro tools are not offered and the server says why on standard error.
 
-The assistant can only run macros you put there for it: the `.json` files
-directly inside the `macros` folder of the settings folder (next to
-`modules.toml`). Save a macro there from the macro panel, or copy one in.
-The file name without `.json` is the macro's name. The assistant cannot
-read, write or change a macro, and cannot run a file from anywhere else. A
-macro may run for up to ten minutes.
+The macro tools work on one folder only: the `.json` files directly inside
+the `macros` folder of the settings folder (next to `modules.toml`). Save a
+macro there from the macro panel, or copy one in. The file name without
+`.json` is the macro's name. The assistant cannot run, read or write a
+macro anywhere else.
+
+With `run_macros` alone the assistant can run those macros and nothing
+more: it cannot read, add or change one. A macro may run for up to ten
+minutes.
+
+With `edit_macros` the assistant can read those macros and save its own:
+
+- `save_macro` writes a whole macro: a name, the steps, and optionally
+  subroutines and the screen size the positions belong to. To change a
+  macro the assistant reads it, and sends it back changed.
+- A new macro never lands on an existing one. An existing macro is only
+  replaced when the assistant says so explicitly (`replace`), and then the
+  old version is gone: keep a copy elsewhere of macros you care about.
+- No macro can be deleted or renamed.
+- A macro with a screenshot step is refused, because that step writes a
+  file on your computer. So is one that is not a valid macro, or that
+  calls a subroutine or jumps to a label it does not contain.
+- A macro file may be up to 1 MiB.
+
+Two things to keep in mind before turning `edit_macros` on:
+
+- Together with `run_macros` it lets the assistant send any input to a
+  host, even with `send_input` off, since it can write a macro and run it.
+- A macro the assistant wrote or changed sits in the folder like your own.
+  Look at it before you play it yourself.
 
 ## What the assistant cannot do
 
@@ -141,7 +169,8 @@ macro may run for up to ten minutes.
   only, and only addresses saved for that host (including those from a
   [hosts file](HOSTS.md)). An address typed by the assistant is refused.
 - **Change your settings.** The server reads the settings folder and
-  writes nothing to it.
+  writes only to its `exchange` folder (downloads) and, with
+  `edit_macros`, its `macros` folder.
 
 Connections follow the encryption setting you chose in OptiVNC, and each
 tool call makes its own short connection. A host that accepts only one

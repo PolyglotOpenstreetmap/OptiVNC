@@ -166,14 +166,16 @@ fn main() -> anyhow::Result<()> {
                     file.display()
                 );
             }
-            // Macros can only be run where the macro module itself is on.
+            // Macros can only be run or edited where the macro module
+            // itself is on.
             let mut allowed = modules.mcp.clone();
-            if allowed.run_macros && !modules.macros_active() {
+            if (allowed.run_macros || allowed.edit_macros) && !modules.macros_active() {
                 eprintln!(
-                    "run_macros is set, but the macro module is off or not built in: \
-                     macros are not offered."
+                    "run_macros or edit_macros is set, but the macro module is off or not \
+                     built in: macros are not offered."
                 );
                 allowed.run_macros = false;
+                allowed.edit_macros = false;
             }
             let server = optivnc::mcp::Server::new(optivnc::mcp::Saved::new(folder)?, allowed);
             server.serve(std::io::stdin().lock(), std::io::stdout().lock())?;

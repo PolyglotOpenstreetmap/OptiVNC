@@ -96,6 +96,12 @@ pub trait Backend {
     -> Result<Screen, String>;
     /// Names of the macros the user put in the macros folder.
     fn macros(&self) -> Result<Vec<String>, String>;
+    /// The text of the macro file `name`, a name from [`Self::macros`].
+    fn macro_text(&self, name: &str) -> Result<String, String>;
+    /// Write `text` as the macro `name`. With `replace` the macro exists
+    /// and is replaced; without it a file that is already there is kept
+    /// and the call fails.
+    fn write_macro(&self, name: &str, text: &str, replace: bool) -> Result<(), String>;
     /// Log in to `at` over SFTP with its stored password and do `job`.
     fn files(&self, at: &FileTarget, job: &FileJob) -> Result<FileOutcome, String>;
 }
@@ -154,6 +160,150 @@ fn remote_path(arguments: &Value, name: &str) -> Result<String, String> {
         return Err(format!("\"{name}\" must be a full remote path starting with /."));
     }
     Ok(path.to_string())
+}
+
+/// The largest macro file `read_macro` returns and `save_macro` writes.
+pub const MAX_MACRO_BYTES: usize = 1024 * 1024;
+
+/// The longest name `save_macro` gives a new macro.
+const MAX_MACRO_NAME: usize = 80;
+
+/// How `save_macro` wants its steps, told to the assistant.
+const MACRO_FORMAT: &str = "Each step is an object with a \"type\" and that type's fields; \
+    positions are screen pixels and fields marked ? are optional lists of steps. \
+    Input: click, double_click, right_click {x,y}; drag {from_x,from_y,to_x,to_y}; \
+    type_text {text}; key_press {keysym}; key_combo {modifiers:[keysym],key} (X11 keysym \
+    numbers: Enter 65293, Tab 65289, Escape 65307, Ctrl 65507, Shift 65505, Alt 65513; \
+    a printable ASCII character is its code). \
+    Timing: wait_ms {ms}. \
+    Waiting and verifying, which stop the macro on timeout unless on_timeout is given: \
+    wait_for_pixel {x,y,r,g,b,tolerance,timeout_ms,on_timeout?}; \
+    verify_region {x,y,w,h,expected_r,expected_g,expected_b,tolerance,timeout_ms,label,on_timeout?} \
+    (the region's average colour); \
+    verify_region_ocr {x,y,w,h,expected_text,timeout_ms,label,on_timeout?}; \
+    verify_region_image {x,y,w,h,reference_png,tolerance,match_pct,timeout_ms,label,on_timeout?} \
+    (base64 PNG; only OptiVNC's window can play this one, run_macro cannot). \
+    Branches, checked once: if_pixel_match {x,y,r,g,b,tolerance,on_pass?,on_fail?}; \
+    if_region_match {x,y,w,h,expected_r,expected_g,expected_b,tolerance,on_pass?,on_fail?}; \
+    if_ocr_contains {x,y,w,h,expected_text,on_pass?,on_fail?}. \
+    Structure: comment {text}; group {name,steps}; repeat {count,steps}; label {name}; \
+    jump_to {label} (a label among the top-level steps); call_sub {name} (one of subs). \
+    A screenshot step is not accepted.";
+
+/// The name `save_macro` may give a macro: one plain file name.
+fn macro_name(arguments: &Value) -> Result<String, String> {
+    let name = arguments
+        .get("name")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .ok_or("Give the macro's \"name\".")?;
+    if name.chars().count() > MAX_MACRO_NAME || name.starts_with('.') || safe_name(name) != name {
+        return Err(format!(
+            "\"{name}\" cannot be a macro's name: use at most {MAX_MACRO_NAME} characters, \
+             none of / \\ : * ? \" < > |, and no dot at the start or end."
+        ));
+    }
+    Ok(name.to_string())
+}
+
+/// The macro file `save_macro` was asked to write, as text, and its number
+/// of top-level steps. Refused when it is not a macro, when it would write
+/// a file on the user's computer, or when it calls or jumps to something
+/// it does not contain.
+#[cfg(feature = "macros")]
+fn macro_file(name: &str, arguments: &Value) -> Result<(String, usize), String> {
+    use crate::macro_engine::{Macro, MacroStep, Sub};
+
+    /// Every step in `steps`, however deeply nested.
+    fn each<'a>(steps: &'a [MacroStep], visit: &mut dyn FnMut(&'a MacroStep)) {
+        for step in steps {
+            visit(step);
+            match step {
+                MacroStep::Group { steps, .. } | MacroStep::Repeat { steps, .. } => {
+                    each(steps, visit)
+                }
+                MacroStep::WaitForPixel { on_timeout, .. }
+                | MacroStep::VerifyRegion { on_timeout, .. }
+                | MacroStep::VerifyRegionOcr { on_timeout, .. }
+                | MacroStep::VerifyRegionImage { on_timeout, .. } => each(on_timeout, visit),
+                MacroStep::IfPixelMatch { on_pass, on_fail, .. }
+                | MacroStep::IfRegionMatch { on_pass, on_fail, .. }
+                | MacroStep::IfOcrContains { on_pass, on_fail, .. } => {
+                    each(on_pass, visit);
+                    each(on_fail, visit);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    let steps: Vec<MacroStep> = match arguments.get("steps") {
+        Some(steps) if steps.is_array() => serde_json::from_value(steps.clone())
+            .map_err(|error| format!("\"steps\" are not macro steps: {error}"))?,
+        _ => return Err("Give the macro's \"steps\" as a list.".into()),
+    };
+    let subs: Vec<Sub> = match arguments.get("subs") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(subs) => serde_json::from_value(subs.clone())
+            .map_err(|error| format!("\"subs\" are not subroutines: {error}"))?,
+    };
+    let size = |key: &str| match arguments.get(key) {
+        None | Some(Value::Null) => Ok(0),
+        Some(size) => size
+            .as_u64()
+            .and_then(|size| u16::try_from(size).ok())
+            .ok_or_else(|| format!("\"{key}\" must be a number of pixels.")),
+    };
+    let made = Macro {
+        name: name.to_string(),
+        steps,
+        record_w: size("record_w")?,
+        record_h: size("record_h")?,
+        subs,
+    };
+
+    let mut problem = None;
+    let mut check = |step: &MacroStep| {
+        let found = match step {
+            MacroStep::Screenshot { .. } => Some(
+                "A macro saved here cannot have a screenshot step: it writes a file on \
+                 the user's computer."
+                    .to_string(),
+            ),
+            MacroStep::CallSub { name } if !made.subs.iter().any(|sub| sub.name == *name) => {
+                Some(format!("call_sub names \"{name}\", which is not one of \"subs\"."))
+            }
+            MacroStep::JumpTo { label }
+                if !made
+                    .steps
+                    .iter()
+                    .any(|step| matches!(step, MacroStep::Label { name } if name == label)) =>
+            {
+                Some(format!("jump_to names \"{label}\", which is not a label among the top-level steps."))
+            }
+            _ => None,
+        };
+        problem = problem.take().or(found);
+    };
+    each(&made.steps, &mut check);
+    for sub in &made.subs {
+        each(&sub.steps, &mut check);
+    }
+    if let Some(problem) = problem {
+        return Err(problem);
+    }
+
+    let text = serde_json::to_string_pretty(&made).map_err(|error| error.to_string())?;
+    if text.len() > MAX_MACRO_BYTES {
+        return Err(format!("The macro is larger than {} KiB.", MAX_MACRO_BYTES / 1024));
+    }
+    Ok((text, made.steps.len()))
+}
+
+#[cfg(not(feature = "macros"))]
+fn macro_file(_name: &str, _arguments: &Value) -> Result<(String, usize), String> {
+    Err("This copy of OptiVNC was built without macros.".into())
 }
 
 /// Which mouse action a click is.
@@ -482,13 +632,15 @@ impl<B: Backend> Server<B> {
                 "annotations": { "readOnlyHint": false, "destructiveHint": false },
             }));
         }
-        if self.settings.run_macros {
+        if self.settings.run_macros || self.settings.edit_macros {
             tools.push(json!({
                 "name": "list_macros",
-                "description": "List the macros the user made available to run.",
+                "description": "List the macros in OptiVNC's macros folder.",
                 "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false },
                 "annotations": read_only,
             }));
+        }
+        if self.settings.run_macros {
             tools.push(json!({
                 "name": "run_macro",
                 "description": format!("Run one of the user's macros (a recorded sequence \
@@ -496,6 +648,61 @@ impl<B: Backend> Server<B> {
                 "inputSchema": with_host(json!({
                     "macro": { "type": "string", "description": "Name from list_macros." }
                 }), &["macro"]),
+                "annotations": acts,
+            }));
+        }
+        if self.settings.edit_macros {
+            tools.push(json!({
+                "name": "read_macro",
+                "description": "Return a macro from OptiVNC's macros folder as JSON: its \
+                    steps, subroutines and the screen size it was recorded at.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "name": { "type": "string", "description": "Name from list_macros." }
+                    },
+                    "required": ["name"],
+                    "additionalProperties": false
+                },
+                "annotations": read_only,
+            }));
+            tools.push(json!({
+                "name": "save_macro",
+                "description": format!("Create a macro in OptiVNC's macros folder, or with \
+                    replace change one that is there: the whole macro is written, so to edit, \
+                    read it with read_macro and send it back changed. {MACRO_FORMAT}"),
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "name": {
+                            "type": "string",
+                            "description": "The macro's name; also its file name."
+                        },
+                        "steps": {
+                            "type": "array",
+                            "items": { "type": "object" },
+                            "description": "The steps, in order."
+                        },
+                        "subs": {
+                            "type": "array",
+                            "items": { "type": "object" },
+                            "description": "Optional subroutines for call_sub: {name, steps} each."
+                        },
+                        "record_w": {
+                            "type": "integer",
+                            "description": "Optional: width in pixels of the screen the \
+                                positions were taken from, as screen_info reports it."
+                        },
+                        "record_h": { "type": "integer", "description": "Optional: its height." },
+                        "replace": {
+                            "type": "boolean",
+                            "description": "Must be true to change a macro that already \
+                                exists. Default false."
+                        }
+                    },
+                    "required": ["name", "steps"],
+                    "additionalProperties": false
+                },
                 "annotations": acts,
             }));
         }
@@ -639,7 +846,15 @@ impl<B: Backend> Server<B> {
             "click" | "type_text" | "press_key" => {
                 (self.settings.send_input, "Sending input", "send_input")
             }
-            "list_macros" | "run_macro" => (self.settings.run_macros, "Running macros", "run_macros"),
+            "list_macros" => (
+                self.settings.run_macros || self.settings.edit_macros,
+                "Running macros",
+                "run_macros",
+            ),
+            "run_macro" => (self.settings.run_macros, "Running macros", "run_macros"),
+            "read_macro" | "save_macro" => {
+                (self.settings.edit_macros, "Reading and changing macros", "edit_macros")
+            }
             "list_files" | "read_text_file" | "download_file" => {
                 (self.settings.read_files, "Reading files", "read_files")
             }
@@ -739,6 +954,8 @@ impl<B: Backend> Server<B> {
             "list_files" | "read_text_file" | "download_file" | "upload_file" => {
                 self.files(name, arguments)
             }
+            "read_macro" => self.read_macro(arguments),
+            "save_macro" => self.save_macro(arguments),
             "list_macros" => self.backend.macros().map(|names| {
                 vec![text(if names.is_empty() {
                     "The macros folder holds no macros.".to_string()
@@ -766,6 +983,49 @@ impl<B: Backend> Server<B> {
             Ok(content) => json!({ "content": content, "isError": false }),
             Err(message) => json!({ "content": [text(message)], "isError": true }),
         })
+    }
+
+    /// The macro the folder holds under `asked`, in its own spelling.
+    fn known_macro(&self, asked: &str) -> Result<Option<String>, String> {
+        Ok(self
+            .backend
+            .macros()?
+            .into_iter()
+            .find(|name| name.eq_ignore_ascii_case(asked)))
+    }
+
+    fn read_macro(&self, arguments: &Value) -> ToolResult {
+        let asked = arguments
+            .get("name")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or_default();
+        let found = self
+            .known_macro(asked)?
+            .ok_or_else(|| format!("There is no macro \"{asked}\". Use a name from list_macros."))?;
+        Ok(vec![text(self.backend.macro_text(&found)?)])
+    }
+
+    fn save_macro(&self, arguments: &Value) -> ToolResult {
+        let name = macro_name(arguments)?;
+        let replace = match arguments.get("replace") {
+            None => false,
+            Some(Value::Bool(replace)) => *replace,
+            Some(_) => return Err("\"replace\" must be true or false.".into()),
+        };
+        let existing = self.known_macro(&name)?;
+        if existing.is_some() && !replace {
+            return Err(format!(
+                "A macro \"{name}\" already exists and was not changed. To change it, \
+                 call save_macro with \"replace\": true."
+            ));
+        }
+        // An existing macro keeps its file, and so its spelling.
+        let name = existing.clone().unwrap_or(name);
+        let (file, steps) = macro_file(&name, arguments)?;
+        self.backend.write_macro(&name, &file, existing.is_some())?;
+        let done = if existing.is_some() { "Replaced" } else { "Created" };
+        Ok(vec![text(format!("{done} macro \"{name}\" with {steps} step(s)."))])
     }
 
     fn list_hosts(&self) -> ToolResult {
@@ -1057,6 +1317,41 @@ impl Saved {
         self.folder.join(MACROS_FOLDER)
     }
 
+    /// The macros in the macros folder, by name: its `.json` files.
+    fn macro_files(&self) -> Result<Vec<(String, std::path::PathBuf)>, String> {
+        let folder = self.macros_folder();
+        let entries = match std::fs::read_dir(&folder) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(error) => return Err(format!("Cannot read {}: {error}", folder.display())),
+        };
+        let mut files: Vec<(String, std::path::PathBuf)> = entries
+            .flatten()
+            .map(|entry| entry.path())
+            .filter(|path| {
+                path.is_file()
+                    && path
+                        .extension()
+                        .is_some_and(|extension| extension.eq_ignore_ascii_case("json"))
+            })
+            .filter_map(|path| Some((path.file_stem()?.to_str()?.to_string(), path)))
+            .collect();
+        files.sort();
+        Ok(files)
+    }
+
+    /// The file of the macro `name`: the one the folder holds, however its
+    /// extension is spelled, or else where a new one goes.
+    fn macro_path(&self, name: &str) -> std::path::PathBuf {
+        self.macro_files()
+            .ok()
+            .and_then(|files| files.into_iter().find(|(known, _)| known == name))
+            .map_or_else(
+                || self.macros_folder().join(format!("{name}.json")),
+                |(_, path)| path,
+            )
+    }
+
     async fn perform(
         &self,
         session: &mut crate::automation::VncSession,
@@ -1092,7 +1387,7 @@ impl Saved {
         session: &mut crate::automation::VncSession,
         name: &str,
     ) -> Result<(), String> {
-        let path = self.macros_folder().join(format!("{name}.json"));
+        let path = self.macro_path(name);
         let recorded = crate::macro_engine::Macro::load(&path.to_string_lossy())
             .map_err(|error| format!("Macro \"{name}\" could not be read: {error}"))?;
         session
@@ -1268,25 +1563,51 @@ impl Backend for Saved {
     }
 
     fn macros(&self) -> Result<Vec<String>, String> {
+        Ok(self.macro_files()?.into_iter().map(|(name, _)| name).collect())
+    }
+
+    fn macro_text(&self, name: &str) -> Result<String, String> {
+        let path = self.macro_path(name);
+        let cannot = |error: std::io::Error| format!("Macro \"{name}\" could not be read: {error}");
+        if std::fs::metadata(&path).map_err(cannot)?.len() > MAX_MACRO_BYTES as u64 {
+            return Err(format!(
+                "Macro \"{name}\" is larger than {} KiB.",
+                MAX_MACRO_BYTES / 1024
+            ));
+        }
+        std::fs::read_to_string(&path).map_err(cannot)
+    }
+
+    fn write_macro(&self, name: &str, text: &str, replace: bool) -> Result<(), String> {
+        use std::io::Write as _;
         let folder = self.macros_folder();
-        let entries = match std::fs::read_dir(&folder) {
-            Ok(entries) => entries,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-            Err(error) => return Err(format!("Cannot read {}: {error}", folder.display())),
-        };
-        let mut names: Vec<String> = entries
-            .flatten()
-            .map(|entry| entry.path())
-            .filter(|path| {
-                path.is_file()
-                    && path
-                        .extension()
-                        .is_some_and(|extension| extension.eq_ignore_ascii_case("json"))
-            })
-            .filter_map(|path| Some(path.file_stem()?.to_str()?.to_string()))
-            .collect();
-        names.sort();
-        Ok(names)
+        let cannot = |error: std::io::Error| format!("Macro \"{name}\" could not be saved: {error}");
+        std::fs::create_dir_all(&folder).map_err(cannot)?;
+        let path = self.macro_path(name);
+        if replace {
+            // Written beside the macro and moved over it, so a failure
+            // half-way leaves the old macro whole.
+            let fresh = folder.join(format!(".{name}.saving"));
+            std::fs::write(&fresh, text)
+                .and_then(|()| std::fs::rename(&fresh, &path))
+                .map_err(|error| {
+                    let _ = std::fs::remove_file(&fresh);
+                    cannot(error)
+                })
+        } else {
+            // Never over a file that appeared since the names were read.
+            let mut file = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&path)
+                .map_err(|error| match error.kind() {
+                    std::io::ErrorKind::AlreadyExists => {
+                        format!("A macro \"{name}\" already exists and was not changed.")
+                    }
+                    _ => cannot(error),
+                })?;
+            file.write_all(text.as_bytes()).map_err(cannot)
+        }
     }
 
     fn visit(
@@ -1358,6 +1679,8 @@ mod tests {
         looked_at: RefCell<Vec<(String, u16)>>,
         done: RefCell<Vec<Action>>,
         file_jobs: RefCell<Vec<(FileTarget, FileJob)>>,
+        /// Macros written: name, text, and whether one was replaced.
+        written: RefCell<Vec<(String, String, bool)>>,
         /// Areas of the fake screen that are white instead of grey.
         painted: RefCell<Vec<Area>>,
         /// How much lighter than usual the grey of the fake screen is.
@@ -1697,6 +2020,15 @@ mod tests {
 
         fn macros(&self) -> Result<Vec<String>, String> {
             Ok(vec!["Reboot".into(), "Set clock".into()])
+        }
+
+        fn macro_text(&self, name: &str) -> Result<String, String> {
+            Ok(format!("{{\"name\":\"{name}\",\"steps\":[]}}"))
+        }
+
+        fn write_macro(&self, name: &str, text: &str, replace: bool) -> Result<(), String> {
+            self.written.borrow_mut().push((name.into(), text.into(), replace));
+            Ok(())
         }
 
         fn files(&self, at: &FileTarget, job: &FileJob) -> Result<FileOutcome, String> {
@@ -2102,6 +2434,153 @@ mod tests {
 
         std::fs::write(folder.join("app.ron"), "not ron").unwrap();
         assert!(saved.hosts().unwrap_err().contains("app.ron"));
+        let _ = std::fs::remove_dir_all(&folder);
+    }
+
+    fn editing(fake: &Fake) -> Server<&Fake> {
+        Server::new(
+            fake,
+            McpSettings {
+                enabled: true,
+                edit_macros: true,
+                ..Default::default()
+            },
+        )
+    }
+
+    #[test]
+    fn editing_macros_is_its_own_permission() {
+        let fake = Fake::default();
+        let names = |server: &Server<&Fake>| -> Vec<String> {
+            let reply = ask(server, json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}));
+            let tools = reply["result"]["tools"].as_array().unwrap();
+            tools.iter().map(|tool| tool["name"].as_str().unwrap().to_string()).collect()
+        };
+        assert_eq!(names(&editing(&fake)), ["list_hosts", "list_macros", "read_macro", "save_macro"]);
+        assert_eq!(said(&call(&editing(&fake), "list_macros", json!({}))), "Reboot\nSet clock");
+        let ran = call(&editing(&fake), "run_macro", json!({"host": "Tower", "macro": "Reboot"}));
+        assert!(said(&ran).contains("run_macros"), "editing does not allow running");
+
+        let running = acting(&fake, false);
+        assert!(!names(&running).iter().any(|name| name == "save_macro"));
+        for tool in ["read_macro", "save_macro"] {
+            let refused = call(&running, tool, json!({"name": "Reboot", "steps": []}));
+            assert_eq!(refused["isError"], true);
+            assert!(said(&refused).contains("edit_macros"), "{tool}");
+        }
+        assert!(fake.written.borrow().is_empty() && fake.done.borrow().is_empty());
+    }
+
+    #[test]
+    fn a_macro_is_read_by_its_listed_name_only() {
+        let fake = Fake::default();
+        let server = editing(&fake);
+        let read = call(&server, "read_macro", json!({"name": "set CLOCK"}));
+        assert_eq!(said(&read), "{\"name\":\"Set clock\",\"steps\":[]}");
+        for name in ["../app", "Format disk", ""] {
+            let refused = call(&server, "read_macro", json!({"name": name}));
+            assert_eq!(refused["isError"], true, "{name}");
+        }
+    }
+
+    #[cfg(feature = "macros")]
+    #[test]
+    fn a_macro_is_created_and_only_replaced_when_asked() {
+        let fake = Fake::default();
+        let server = editing(&fake);
+        let steps = json!([
+            {"type": "label", "name": "again"},
+            {"type": "click", "x": 10, "y": 20},
+            {"type": "if_pixel_match", "x": 1, "y": 2, "r": 0, "g": 0, "b": 0, "tolerance": 5,
+             "on_fail": [{"type": "call_sub", "name": "wake"}, {"type": "jump_to", "label": "again"}]},
+        ]);
+        let subs = json!([{"name": "wake", "steps": [{"type": "key_press", "keysym": 65293}]}]);
+        let made = call(&server, "save_macro", json!({
+            "name": "Log in", "steps": steps, "subs": subs, "record_w": 800, "record_h": 480,
+        }));
+        assert_eq!(said(&made), "Created macro \"Log in\" with 3 step(s).");
+        {
+            let written = fake.written.borrow();
+            let (name, text, replaced) = &written[0];
+            assert_eq!((name.as_str(), *replaced), ("Log in", false));
+            let saved: crate::macro_engine::Macro = serde_json::from_str(text).unwrap();
+            assert_eq!((saved.name.as_str(), saved.record_w, saved.record_h), ("Log in", 800, 480));
+            assert_eq!(serde_json::to_value(&saved.steps).unwrap(), steps);
+            assert_eq!(saved.subs.len(), 1);
+        }
+
+        let kept = call(&server, "save_macro", json!({"name": "reboot", "steps": []}));
+        assert_eq!(kept["isError"], true);
+        assert!(said(&kept).contains("replace"));
+        assert_eq!(fake.written.borrow().len(), 1, "an existing macro is not touched");
+        let replaced = call(&server, "save_macro", json!({"name": "reboot", "steps": [], "replace": true}));
+        assert_eq!(said(&replaced), "Replaced macro \"Reboot\" with 0 step(s).");
+        assert_eq!(fake.written.borrow()[1].0, "Reboot", "under the spelling it has");
+        assert!(fake.written.borrow()[1].2);
+    }
+
+    #[cfg(feature = "macros")]
+    #[test]
+    fn a_macro_that_is_unsafe_or_broken_is_not_saved() {
+        let fake = Fake::default();
+        let server = editing(&fake);
+        let click = json!({"type": "click", "x": 1, "y": 1});
+        let refused = [
+            json!({"name": "../evil", "steps": [click]}),
+            json!({"name": "a/b", "steps": [click]}),
+            json!({"name": "C:\\x", "steps": [click]}),
+            json!({"name": ".hidden", "steps": [click]}),
+            json!({"name": "x".repeat(81), "steps": [click]}),
+            json!({"name": "  ", "steps": [click]}),
+            json!({"steps": [click]}),
+            json!({"name": "New"}),
+            json!({"name": "New", "steps": "click"}),
+            json!({"name": "New", "steps": [{"type": "format_disk"}]}),
+            json!({"name": "New", "steps": [{"type": "click", "x": 1}]}),
+            json!({"name": "New", "steps": [click], "replace": "yes"}),
+            json!({"name": "New", "steps": [click], "record_w": 70000}),
+            json!({"name": "New", "steps": [{"type": "screenshot", "path": "/home/user/.bashrc"}]}),
+            json!({"name": "New", "steps": [{"type": "repeat", "count": 2, "steps": [
+                {"type": "group", "name": "g", "steps": [{"type": "screenshot", "path": "x.png"}]}]}]}),
+            json!({"name": "New", "steps": [click],
+                   "subs": [{"name": "s", "steps": [{"type": "screenshot", "path": "x.png"}]}]}),
+            json!({"name": "New", "steps": [{"type": "call_sub", "name": "missing"}]}),
+            json!({"name": "New", "steps": [{"type": "jump_to", "label": "missing"}]}),
+            json!({"name": "New", "steps": [{"type": "jump_to", "label": "inner"},
+                {"type": "group", "name": "g", "steps": [{"type": "label", "name": "inner"}]}]}),
+        ];
+        for arguments in refused {
+            let result = call(&server, "save_macro", arguments.clone());
+            assert_eq!(result["isError"], true, "{arguments}");
+        }
+        assert!(fake.written.borrow().is_empty());
+    }
+
+    /// The real folder: a new macro never lands on a file that is there,
+    /// and a replaced one keeps its file.
+    #[test]
+    fn macros_are_written_inside_the_macros_folder() {
+        let folder = std::env::temp_dir().join(format!("optivnc_mcp_write_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        let saved = Saved::new(folder.clone()).unwrap();
+        let macros = folder.join(MACROS_FOLDER);
+
+        saved.write_macro("New", "one", false).unwrap();
+        assert_eq!(std::fs::read_to_string(macros.join("New.json")).unwrap(), "one");
+        assert!(saved.write_macro("New", "two", false).unwrap_err().contains("already exists"));
+        assert_eq!(saved.macro_text("New").unwrap(), "one");
+        saved.write_macro("New", "two", true).unwrap();
+        assert_eq!(saved.macro_text("New").unwrap(), "two");
+
+        std::fs::write(macros.join("Old.JSON"), "old").unwrap();
+        saved.write_macro("Old", "newer", true).unwrap();
+        assert_eq!(std::fs::read_to_string(macros.join("Old.JSON")).unwrap(), "newer");
+        assert_eq!(saved.macros().unwrap(), ["New", "Old"]);
+        assert_eq!(std::fs::read_dir(&macros).unwrap().count(), 2, "nothing left behind");
+
+        std::fs::write(macros.join("Huge.json"), vec![b' '; MAX_MACRO_BYTES + 1]).unwrap();
+        assert!(saved.macro_text("Huge").unwrap_err().contains("larger"));
+        assert!(saved.macro_text("Missing").is_err());
         let _ = std::fs::remove_dir_all(&folder);
     }
 
