@@ -15,7 +15,8 @@ assistant may do beyond reading your host list is a separate permission.
 enabled = true        # the assistant may read the list of saved hosts
 view_screens = true   # ... and look at a saved host's screen
 send_input = true     # ... and click, type and press keys on it
-run_macros = true     # ... and run the macros you put in the macros folder
+run_macros = true     # ... and run the macros in the macros folder
+edit_macros = true    # ... and read, add and change the macros in that folder
 read_files = true     # ... and list, read and download files over SFTP
 write_files = true    # ... and upload files over SFTP
 ```
@@ -32,6 +33,9 @@ Then add OptiVNC to your assistant's MCP servers as a command, for example:
 }
 ```
 
+These permissions apply to every saved host, unless you make exceptions
+for single hosts: see [Per host](#per-host).
+
 With the server off, `optivnc mcp` stops with a message naming the file.
 A change to `modules.toml` applies the next time the server is started.
 
@@ -46,8 +50,10 @@ A change to `modules.toml` applies the next time the server is started.
 | `click` | `send_input` | Left, right or double click at a pixel position. |
 | `type_text` | `send_input` | Types text (up to 2000 characters), without pressing Enter. |
 | `press_key` | `send_input` | One key, optionally with modifiers: `Enter`, `F5`, `Ctrl+c`, `Alt+F4`. |
-| `list_macros` | `run_macros` | Names of the macros in the macros folder. |
+| `list_macros` | `run_macros` or `edit_macros` | Names of the macros in the macros folder. |
 | `run_macro` | `run_macros` | Runs one of those macros on a saved host. |
+| `read_macro` | `edit_macros` | Returns one of those macros: its steps and subroutines. |
+| `save_macro` | `edit_macros` | Adds a macro to the macros folder, or replaces one there. |
 | `list_files` | `read_files` | Lists a remote folder: names, sizes, folders, modification times. |
 | `read_text_file` | `read_files` | Returns the text of a remote file of up to 256 KiB. |
 | `download_file` | `read_files` | Copies a remote file into the exchange folder. |
@@ -65,8 +71,50 @@ and possibly destructive, so it can ask you before each use. With
 the action (or only what changed, see below); without it the assistant acts
 blind and only gets a confirmation. Text given to `type_text` is not repeated in the answer.
 
-No tool deletes, renames or overwrites a file, on the host or on your
-computer, and none changes a setting.
+No tool deletes or renames a file, on the host or on your computer, and
+none changes a setting. The only file a tool can overwrite is a macro in
+the macros folder, with `edit_macros` (see [Macros](#macros)).
+
+## Per host
+
+A `[mcp.hosts.<nickname>]` table says what is different on one saved host.
+A key you leave out follows `[mcp]`, and a host without a table follows
+`[mcp]` entirely.
+
+```toml
+[mcp]
+enabled = true
+view_screens = true          # looking is allowed on every host ...
+
+[mcp.hosts.Testbox]
+send_input = true            # ... clicking and typing only on Testbox,
+read_files = true            # and reading files only there
+
+[mcp.hosts."Kerk Noord"]     # quotes for a nickname with spaces or dots
+view_screens = false         # this screen stays private
+
+[mcp.hosts.Safe]
+hidden = true                # the assistant never learns this host exists
+```
+
+- The keys are `view_screens`, `send_input`, `run_macros`, `read_files`
+  and `write_files`, each `true` or `false`, and `hidden`. `enabled` and
+  `edit_macros` are not about a host and belong in `[mcp]` only.
+- A table can allow more than `[mcp]` does as well as less. So you can
+  leave everything off in `[mcp]` and allow things on a few hosts, or
+  allow things everywhere and take them away on a few.
+- A hidden host is left out of `list_hosts`, and every tool answers as if
+  it were not saved, whatever else its table says.
+- A tool is offered to the assistant when at least one host allows it. On
+  the other hosts a call is refused before the host is contacted, with a
+  message naming the key. Once there is any host table, `list_hosts` also
+  says for each host what is allowed on it.
+- The nickname is the one shown in OptiVNC; upper and lower case do not
+  matter. A table whose nickname no saved host has applies to nothing, and
+  the server says so on standard error when it starts, because a
+  misspelled nickname leaves its host with the general permissions. If you
+  rename a host, rename its table too.
+- Two hosts saved under the same nickname share one table.
 
 ## Files
 
@@ -121,16 +169,41 @@ and resets the comparison.
 
 ## Macros
 
-`run_macros` needs the macro module as well: a build with macros and
-`macros = true` (see [MODULES.md](MODULES.md)). Otherwise the macro tools
-are not offered and the server says why on standard error.
+`run_macros` and `edit_macros` need the macro module as well: a build with
+macros and `macros = true` (see [MODULES.md](MODULES.md)). Otherwise the
+macro tools are not offered and the server says why on standard error.
 
-The assistant can only run macros you put there for it: the `.json` files
-directly inside the `macros` folder of the settings folder (next to
-`modules.toml`). Save a macro there from the macro panel, or copy one in.
-The file name without `.json` is the macro's name. The assistant cannot
-read, write or change a macro, and cannot run a file from anywhere else. A
-macro may run for up to ten minutes.
+The macro tools work on one folder only: the `.json` files directly inside
+the `macros` folder of the settings folder (next to `modules.toml`). Save a
+macro there from the macro panel, or copy one in. The file name without
+`.json` is the macro's name, whatever name is stored inside the file. A
+link in that folder to a file outside it does not count as a macro. The
+assistant cannot run, read or write a macro anywhere else.
+
+With `run_macros` alone the assistant can run those macros and nothing
+more: it cannot read, add or change one. A macro may run for up to ten
+minutes.
+
+With `edit_macros` the assistant can read those macros and save its own:
+
+- `save_macro` writes a whole macro: a name, the steps, and optionally
+  subroutines and the screen size the positions belong to. To change a
+  macro the assistant reads it, and sends it back changed.
+- A new macro never lands on an existing one. An existing macro is only
+  replaced when the assistant says so explicitly (`replace`), and then the
+  old version is gone: keep a copy elsewhere of macros you care about.
+- No macro can be deleted or renamed.
+- A macro with a screenshot step is refused, because that step writes a
+  file on your computer. So is one that is not a valid macro, or that
+  calls a subroutine or jumps to a label it does not contain.
+- A macro file may be up to 1 MiB.
+
+Two things to keep in mind before turning `edit_macros` on:
+
+- Together with `run_macros` it lets the assistant send any input to a
+  host, even with `send_input` off, since it can write a macro and run it.
+- A macro the assistant wrote or changed sits in the folder like your own.
+  Look at it before you play it yourself.
 
 ## What the assistant cannot do
 
@@ -141,7 +214,8 @@ macro may run for up to ten minutes.
   only, and only addresses saved for that host (including those from a
   [hosts file](HOSTS.md)). An address typed by the assistant is refused.
 - **Change your settings.** The server reads the settings folder and
-  writes nothing to it.
+  writes only to its `exchange` folder (downloads) and, with
+  `edit_macros`, its `macros` folder.
 
 Connections follow the encryption setting you chose in OptiVNC, and each
 tool call makes its own short connection. A host that accepts only one
@@ -153,5 +227,5 @@ Keep in mind what `view_screens` shares: a screenshot goes to the assistant
 and so to its provider. Leave it off for hosts whose screens show things
 that must stay private. `send_input` lets the assistant do on a host
 whatever you could do at its screen, and `read_files` lets it read whatever
-the saved accounts can read. All of them apply to every saved host; there
-is no per-host setting yet.
+the saved accounts can read. All of them apply to every saved host unless
+you [set them per host](#per-host).

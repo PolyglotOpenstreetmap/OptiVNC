@@ -43,6 +43,10 @@ pub struct McpSettings {
     /// host. Also needs the macro module (`macros = true`, built in).
     #[serde(default)]
     pub run_macros: bool,
+    /// Let the assistant read the macros in the `macros` folder, add new
+    /// ones and replace existing ones. Also needs the macro module.
+    #[serde(default)]
+    pub edit_macros: bool,
     /// Let the assistant list folders, read text files and download files
     /// from a saved host over SFTP.
     #[serde(default)]
@@ -51,6 +55,90 @@ pub struct McpSettings {
     /// files are never replaced.
     #[serde(default)]
     pub write_files: bool,
+    /// Exceptions for single saved hosts, by nickname: `[mcp.hosts.<name>]`.
+    #[serde(default)]
+    pub hosts: std::collections::BTreeMap<String, HostPermissions>,
+}
+
+/// One `[mcp.hosts.<nickname>]` table: what differs on that host from the
+/// `[mcp]` table. A key that is left out follows `[mcp]`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HostPermissions {
+    /// Keep the host from the assistant altogether: it is not listed and
+    /// no tool reaches it.
+    #[serde(default)]
+    pub hidden: bool,
+    pub view_screens: Option<bool>,
+    pub send_input: Option<bool>,
+    pub run_macros: Option<bool>,
+    pub read_files: Option<bool>,
+    pub write_files: Option<bool>,
+}
+
+impl McpSettings {
+    /// The exceptions for the saved host `nickname`: the table spelled
+    /// exactly so, or else one that differs only in case.
+    fn exceptions(&self, nickname: &str) -> Option<&HostPermissions> {
+        self.hosts.get(nickname).or_else(|| {
+            self.hosts
+                .iter()
+                .find_map(|(name, host)| name.eq_ignore_ascii_case(nickname).then_some(host))
+        })
+    }
+
+    /// Whether the saved host `nickname` is kept from the assistant.
+    pub fn hides(&self, nickname: &str) -> bool {
+        self.exceptions(nickname).is_some_and(|host| host.hidden)
+    }
+
+    /// What the assistant may do on the saved host `nickname`: `[mcp]`
+    /// with that host's exceptions applied.
+    pub fn on_host(&self, nickname: &str) -> Self {
+        let mut on = Self {
+            hosts: Default::default(),
+            ..self.clone()
+        };
+        if let Some(host) = self.exceptions(nickname) {
+            on.view_screens = host.view_screens.unwrap_or(on.view_screens);
+            on.send_input = host.send_input.unwrap_or(on.send_input);
+            on.run_macros = host.run_macros.unwrap_or(on.run_macros);
+            on.read_files = host.read_files.unwrap_or(on.read_files);
+            on.write_files = host.write_files.unwrap_or(on.write_files);
+        }
+        on
+    }
+
+    /// What the assistant may do on at least one host: the tools to offer.
+    /// A host that is hidden allows nothing.
+    pub fn anywhere(&self) -> Self {
+        let mut any = Self {
+            hosts: Default::default(),
+            ..self.clone()
+        };
+        for host in self.hosts.values().filter(|host| !host.hidden) {
+            any.view_screens |= host.view_screens == Some(true);
+            any.send_input |= host.send_input == Some(true);
+            any.run_macros |= host.run_macros == Some(true);
+            any.read_files |= host.read_files == Some(true);
+            any.write_files |= host.write_files == Some(true);
+        }
+        any
+    }
+
+    /// Whether macros are to be run or edited anywhere.
+    pub fn wants_macros(&self) -> bool {
+        self.edit_macros || self.anywhere().run_macros
+    }
+
+    /// Take away everything that needs the macro module.
+    pub fn without_macros(&mut self) {
+        self.run_macros = false;
+        self.edit_macros = false;
+        for host in self.hosts.values_mut() {
+            host.run_macros = None;
+        }
+    }
 }
 
 impl Modules {
@@ -118,11 +206,71 @@ mod tests {
         let acting = Modules::parse("[mcp]\nenabled = true\nsend_input = true").unwrap().mcp;
         assert!(acting.send_input && !acting.view_screens && !acting.run_macros);
         assert!(Modules::parse("[mcp]\nrun_macros = true").unwrap().mcp.run_macros);
+        let editing = Modules::parse("[mcp]\nedit_macros = true").unwrap().mcp;
+        assert!(editing.edit_macros && !editing.run_macros && !editing.send_input);
         let reading = Modules::parse("[mcp]\nread_files = true").unwrap().mcp;
         assert!(reading.read_files && !reading.write_files);
         assert!(Modules::parse("[mcp]\nwrite_files = true").unwrap().mcp.write_files);
         assert!(Modules::parse("[mcp]\nenabled = true\ndelete_files = true").is_err());
         assert!(Modules::parse("mcp = true").is_err());
+    }
+
+    #[test]
+    fn a_host_can_differ_from_the_rest_in_either_direction() {
+        let mcp = Modules::parse(
+            "[mcp]\nenabled = true\nview_screens = true\nsend_input = true\n\
+             [mcp.hosts.Tower]\nsend_input = false\n\
+             [mcp.hosts.\"Kerk Noord\"]\nread_files = true\nview_screens = false\n\
+             [mcp.hosts.Safe]\nhidden = true\nwrite_files = true\n",
+        )
+        .unwrap()
+        .mcp;
+        let tower = mcp.on_host("tower");
+        assert!(tower.view_screens && !tower.send_input && !tower.read_files);
+        let kerk = mcp.on_host("Kerk Noord");
+        assert!(!kerk.view_screens && kerk.send_input && kerk.read_files);
+        let other = mcp.on_host("Desk");
+        assert!(other.view_screens && other.send_input && !other.read_files);
+        assert!(mcp.hides("Safe") && mcp.hides("SAFE") && !mcp.hides("Tower"));
+
+        let any = mcp.anywhere();
+        assert!(any.view_screens && any.send_input && any.read_files);
+        assert!(!any.write_files, "a hidden host allows nothing");
+        assert!(!any.run_macros && !mcp.wants_macros());
+    }
+
+    #[test]
+    fn the_exactly_spelled_host_table_wins() {
+        let mcp = Modules::parse(
+            "[mcp.hosts.tower]\nsend_input = true\n[mcp.hosts.Tower]\nview_screens = true\n",
+        )
+        .unwrap()
+        .mcp;
+        assert!(mcp.on_host("Tower").view_screens && !mcp.on_host("Tower").send_input);
+        assert!(mcp.on_host("tower").send_input && !mcp.on_host("tower").view_screens);
+    }
+
+    #[test]
+    fn a_host_table_takes_only_per_host_keys() {
+        for key in ["enabled", "edit_macros", "view_screen", "macros"] {
+            let text = format!("[mcp.hosts.Tower]\n{key} = true");
+            assert!(Modules::parse(&text).is_err(), "{key}");
+        }
+        assert!(Modules::parse("[mcp.hosts.Tower]\nsend_input = \"no\"").is_err());
+        assert!(Modules::parse("[mcp]\nhosts = [\"Tower\"]").is_err());
+    }
+
+    #[test]
+    fn macros_can_be_taken_away_everywhere() {
+        let mut mcp = Modules::parse(
+            "[mcp]\nedit_macros = true\n[mcp.hosts.Tower]\nrun_macros = true\nsend_input = true",
+        )
+        .unwrap()
+        .mcp;
+        assert!(mcp.wants_macros());
+        mcp.without_macros();
+        assert!(!mcp.wants_macros() && !mcp.on_host("Tower").run_macros);
+        assert!(mcp.on_host("Tower").send_input);
     }
 
     #[test]
