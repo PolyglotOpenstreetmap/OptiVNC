@@ -357,7 +357,147 @@ pub enum Action {
     Key { modifiers: Vec<u32>, key: u32, times: u16 },
     /// A macro from the macros folder, by name.
     Macro(String),
+    /// What a tool of an [`Extension`] asked for, done in order on one
+    /// connection.
+    Inputs(Vec<Input>),
 }
+
+/// One thing a tool of an [`Extension`] does on a host's screen.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Input {
+    Click { x: u16, y: u16, kind: Click },
+    Type(String),
+    /// A key, as an X11 keysym, with the modifier keys held meanwhile.
+    Key { modifiers: Vec<u32>, key: u32 },
+    /// Wait this many milliseconds, for a screen that is slow to follow.
+    Wait(u64),
+}
+
+/// The most inputs one call of an extension's tool may send.
+pub const MAX_INPUTS: usize = 2000;
+
+/// The longest a single [`Input::Wait`] lasts, in milliseconds.
+pub const MAX_WAIT_MS: u64 = 10_000;
+
+/// A tool an [`Extension`] adds to the server.
+#[derive(Clone, Debug)]
+pub struct ExtensionTool {
+    pub name: String,
+    pub description: String,
+    /// The tool's own arguments, as the `properties` of a JSON schema.
+    /// The server adds `host` and `address`, and the picture options
+    /// `changes_only`, `format` and `scale`; a tool that has a property
+    /// by one of those names is left out.
+    pub properties: Value,
+    /// Which of those arguments must be given.
+    pub required: Vec<String>,
+}
+
+/// More tools for the server, from a program built on this library.
+///
+/// A tool of an extension turns its arguments into input for one saved
+/// host. The server does the rest as for its own input tools: it picks
+/// the host, sends the input only where `send_input` allows it, and
+/// answers with the screen afterwards where the assistant may look. An
+/// extension never sees a password or a connection, and a tool with the
+/// name of one of the server's own is left out.
+pub trait Extension {
+    fn tools(&self) -> Vec<ExtensionTool>;
+    /// The input a call of `tool` asks for, and what to say was done
+    /// ("Set output 3"; the server adds the host). `arguments` are all
+    /// the call's arguments.
+    fn inputs(&self, tool: &str, arguments: &Value) -> Result<(Vec<Input>, String), String>;
+}
+
+/// Run the server on standard input and output until the input ends, as
+/// `optivnc mcp` does, with the tools of `extensions` added. It stops with
+/// an error when the user's `modules.toml` does not turn the server on.
+pub fn run(extensions: Vec<Box<dyn Extension>>) -> anyhow::Result<()> {
+    let folder = crate::gui::settings_folder()
+        .ok_or_else(|| anyhow::anyhow!("This system has no settings folder."))?;
+    let file = folder.join(crate::modules::MODULES_FILE);
+    let modules =
+        crate::modules::Modules::load(&file).map_err(|error| anyhow::anyhow!(error))?;
+    if !modules.mcp.enabled {
+        anyhow::bail!(
+            "The MCP server is off. Turn it on with `enabled = true` under `[mcp]` in {}.",
+            file.display()
+        );
+    }
+    // Macros can only be run or edited where the macro module
+    // itself is on.
+    let mut allowed = modules.mcp.clone();
+    if allowed.wants_macros() && !modules.macros_active() {
+        eprintln!(
+            "run_macros or edit_macros is set, but the macro module is off or not \
+             built in: macros are not offered."
+        );
+        allowed.without_macros();
+    }
+    let keep = allowed
+        .keep_connected
+        .map_or(KEEP_CONNECTED, std::time::Duration::from_secs);
+    let mut server = Server::new(Saved::new(folder)?.keeping(keep), allowed);
+    for extension in extensions {
+        server = server.with_extension(extension);
+    }
+    // A misspelled nickname would leave its host with the general
+    // permissions, so it is said rather than passed over.
+    for name in server.unknown_hosts() {
+        eprintln!(
+            "{} has [mcp.hosts.\"{name}\"], but no saved host has that nickname or \
+             one of its addresses: the table applies to nothing.",
+            file.display()
+        );
+    }
+    // A host OptiVNC renamed when another took its nickname is no
+    // longer covered by a table that goes by that nickname.
+    for (host, name) in server.renumbered_hosts() {
+        eprintln!(
+            "{} has [mcp.hosts.\"{name}\"], which does not apply to the saved host \
+             \"{host}\". If that is the machine the table was written for, give \
+             the table its `addresses`.",
+            file.display()
+        );
+    }
+    server.serve(std::io::stdin().lock(), std::io::stdout().lock())?;
+    Ok(())
+}
+
+/// The arguments the server gives every tool of an extension, and reads
+/// itself. A tool with a property of its own by one of these names is
+/// left out: it could not tell its argument from the server's.
+const OWN_ARGUMENTS: &[&str] = &["host", "address", "changes_only", "format", "scale"];
+
+impl ExtensionTool {
+    /// Whether the server takes the tool: its name and its arguments are
+    /// none of the server's own.
+    fn fits(&self) -> bool {
+        let own = |name: &str| OWN_ARGUMENTS.contains(&name);
+        !BUILT_IN.contains(&self.name.as_str())
+            && !self.properties.as_object().is_some_and(|all| all.keys().any(|name| own(name)))
+            && !self.required.iter().any(|name| own(name))
+    }
+}
+
+/// The server's own tools. An extension cannot replace one.
+const BUILT_IN: &[&str] = &[
+    "list_hosts",
+    "screen_info",
+    "screenshot",
+    "click",
+    "type_text",
+    "press_key",
+    "list_macros",
+    "run_macro",
+    "read_macro",
+    "save_macro",
+    "save_recording",
+    "list_files",
+    "read_text_file",
+    "download_file",
+    "upload_file",
+];
 
 /// The longest text one `type_text` call may send.
 const MAX_TYPED: usize = 2000;
@@ -451,6 +591,8 @@ pub struct Server<B> {
     settings: McpSettings,
     /// The last screen shown of each host address, to tell what changed.
     shown: std::cell::RefCell<std::collections::HashMap<String, Frame>>,
+    /// Tools added by the program this server is part of.
+    extensions: Vec<Box<dyn Extension>>,
     /// The input sent to each host address, to save as a macro.
     recorded: std::cell::RefCell<std::collections::HashMap<String, Recording>>,
 }
@@ -493,8 +635,64 @@ impl<B: Backend> Server<B> {
             settings: settings.anywhere(),
             allowed: settings,
             shown: Default::default(),
+            extensions: Vec::new(),
             recorded: Default::default(),
         }
+    }
+
+    /// Offer the tools of `extension` as well.
+    pub fn with_extension(mut self, extension: Box<dyn Extension>) -> Self {
+        self.extensions.push(extension);
+        self
+    }
+
+    /// The extension whose tool `tool` is. None for the server's own
+    /// tools, whatever an extension calls its tools.
+    fn extension(&self, tool: &str) -> Option<&dyn Extension> {
+        if BUILT_IN.contains(&tool) {
+            return None;
+        }
+        self.extensions
+            .iter()
+            .find(|extension| {
+                extension.tools().iter().any(|offered| offered.name == tool && offered.fits())
+            })
+            .map(|extension| &**extension)
+    }
+
+    /// [`Self::permission`], with the tools of extensions: those send
+    /// input, so they go by `send_input`.
+    fn needs(&self, settings: &McpSettings, tool: &str) -> Option<(bool, &'static str, &'static str)> {
+        Self::permission(settings, tool).or_else(|| {
+            self.extension(tool)
+                .map(|_| (settings.send_input, "Sending input", "send_input"))
+        })
+    }
+
+    /// Do what a tool of an extension asks, and answer as the server's
+    /// own input tools do.
+    fn extend(&self, tool: &str, arguments: &Value) -> ToolResult {
+        let extension = self
+            .extension(tool)
+            .ok_or_else(|| format!("Unknown tool \"{tool}\"."))?;
+        // The host is checked first, so a call that is not allowed is
+        // refused for that and not for its other arguments.
+        self.pick(tool, arguments)?;
+        let (inputs, done) = extension.inputs(tool, arguments)?;
+        if inputs.len() > MAX_INPUTS {
+            return Err(format!(
+                "\"{tool}\" asked for {} inputs; at most {MAX_INPUTS} go in one call.",
+                inputs.len()
+            ));
+        }
+        let action = Action::Inputs(inputs);
+        let view = ViewOptions::parse(arguments)?;
+        let (shown, at, on) = self.screen(tool, arguments, Some(&action))?;
+        let mut content = vec![text(format!("{done} on {at}."))];
+        if on.view_screens {
+            content.extend(self.show(&at, &shown, view)?);
+        }
+        Ok(content)
     }
 
     /// A saved host's addresses as host tables go by them.
@@ -929,6 +1127,24 @@ impl<B: Backend> Server<B> {
                 "annotations": acts,
             }));
         }
+        // The tools of extensions send input, so they are offered with it.
+        if self.settings.send_input {
+            let offered = self.extensions.iter().flat_map(|extension| extension.tools());
+            for tool in offered {
+                let taken = !tool.fits()
+                    || tools.iter().any(|known| known["name"] == tool.name.as_str());
+                if taken {
+                    continue;
+                }
+                let required: Vec<&str> = tool.required.iter().map(String::as_str).collect();
+                tools.push(json!({
+                    "name": tool.name,
+                    "description": format!("{}{after}", tool.description),
+                    "inputSchema": with_host(tool.properties, &required),
+                    "annotations": acts,
+                }));
+            }
+        }
         if self.settings.view_screens {
             // Every tool that returns the screen takes the same options.
             let options = json!({
@@ -957,7 +1173,9 @@ impl<B: Backend> Server<B> {
                 let pictured = matches!(
                     tool["name"].as_str(),
                     Some("screenshot" | "click" | "type_text" | "press_key" | "run_macro")
-                );
+                ) || tool["name"]
+                    .as_str()
+                    .is_some_and(|name| self.extension(name).is_some());
                 if let (true, Some(properties), Some(options)) = (
                     pictured,
                     tool["inputSchema"]["properties"].as_object_mut(),
@@ -1089,7 +1307,7 @@ impl<B: Backend> Server<B> {
 
     /// Why a tool is refused, when its permission is off on every host.
     fn refusal(&self, tool: &str) -> Option<String> {
-        let (allowed, what, key) = Self::permission(&self.settings, tool)?;
+        let (allowed, what, key) = self.needs(&self.settings, tool)?;
         (!allowed).then(|| {
             format!(
                 "{what} is turned off. The user can allow it with `{key} = true` under \
@@ -1252,6 +1470,7 @@ impl<B: Backend> Server<B> {
         let outcome: ToolResult = match name {
             "list_hosts" => self.list_hosts(),
             tool if self.refusal(tool).is_some() => Err(self.refusal(tool).unwrap_or_default()),
+            tool if self.extension(tool).is_some() => self.extend(tool, arguments),
             "click" | "type_text" | "press_key" | "run_macro" => self.act(name, arguments),
             "list_files" | "read_text_file" | "download_file" | "upload_file" => {
                 self.files(name, arguments)
@@ -1334,9 +1553,12 @@ impl<B: Backend> Server<B> {
     /// may see it (`visible`), a click first checks that its spot looks
     /// the same.
     fn record(&self, at: &str, action: &Action, before: Option<&Screen>, visible: bool) {
-        // A macro that was run is not input of the assistant's own, and
-        // leaves what was recorded as it is.
-        let (false, Some(before)) = (matches!(action, Action::Macro(_)), before) else {
+        // A macro that was run, or what a tool of an extension sent, is
+        // not input of the assistant's own, and leaves what was recorded
+        // as it is.
+        let (false, Some(before)) =
+            (matches!(action, Action::Macro(_) | Action::Inputs(_)), before)
+        else {
             return;
         };
         let mut recorded = self.recorded.borrow_mut();
@@ -1401,7 +1623,7 @@ impl<B: Backend> Server<B> {
                     steps.push(press);
                 }
             }
-            Action::Macro(_) => return,
+            Action::Macro(_) | Action::Inputs(_) => return,
         }
         // As long as the server itself gives a host to react.
         steps.push(json!({ "type": "wait_ms", "ms": 600 }));
@@ -1654,7 +1876,7 @@ impl<B: Backend> Server<B> {
                 format!("No saved host is called \"{wanted}\". Use a nickname from list_hosts.")
             })?;
         let on = self.on(host);
-        if let Some((false, what, key)) = Self::permission(&on, tool) {
+        if let Some((false, what, key)) = self.needs(&on, tool) {
             return Err(format!(
                 "{what} is turned off for \"{}\". The user can allow it with `{key} = true` \
                  under `[mcp.hosts.\"{}\"]` in {}.",
@@ -2005,6 +2227,40 @@ impl Saved {
                 sent
             }
             Action::Macro(name) => return Ok(self.play(session, name).await?),
+            Action::Inputs(inputs) => {
+                for input in inputs {
+                    let action = match input {
+                        Input::Wait(ms) => {
+                            let ms = (*ms).min(MAX_WAIT_MS);
+                            tokio::time::sleep(std::time::Duration::from_millis(ms)).await;
+                            // A host only says that its screen has another
+                            // size when it is asked, and answers for certain
+                            // only when asked for the whole screen. So the
+                            // next click is checked against the screen as
+                            // it is by now.
+                            if !Self::current(session).await {
+                                return Err(
+                                    "The host did not send its screen after a wait.".into()
+                                );
+                            }
+                            continue;
+                        }
+                        Input::Click { x, y, kind } => Action::Click {
+                            x: *x,
+                            y: *y,
+                            kind: *kind,
+                        },
+                        Input::Type(typed) => Action::Type(typed.clone()),
+                        Input::Key { modifiers, key } => Action::Key {
+                            modifiers: modifiers.clone(),
+                            key: *key,
+                            times: 1,
+                        },
+                    };
+                    Box::pin(self.perform(session, &action)).await?;
+                }
+                return Ok(());
+            }
         };
         sent.map_err(|error| error.to_string().into())
     }
@@ -2278,7 +2534,7 @@ impl Backend for Saved {
         let policy = eframe::get_value(&self.settings()?, "tls_policy").unwrap_or_default();
         // A macro may wait for things on screen; anything else is quick.
         let patience = match action {
-            Some(Action::Macro(_)) => MACRO_TIMEOUT,
+            Some(Action::Macro(_) | Action::Inputs(_)) => MACRO_TIMEOUT,
             _ => SCREEN_TIMEOUT,
         };
         let kept = self.kept(&at, policy);
@@ -3773,5 +4029,126 @@ mod tests {
         let lines: Vec<&str> = std::str::from_utf8(&output).unwrap().lines().collect();
         assert_eq!(lines.len(), 2);
         assert!(lines[0].contains(r#""id":1"#) && lines[1].contains("list_hosts"));
+    }
+    /// An extension with one tool of its own, and one named like the
+    /// server's `click`.
+    struct Knocker;
+
+    /// An extension whose tools take arguments the server reads itself.
+    struct Greedy;
+
+    impl Extension for Greedy {
+        fn tools(&self) -> Vec<ExtensionTool> {
+            ["host", "address", "scale", "format", "changes_only"]
+                .into_iter()
+                .map(|argument| ExtensionTool {
+                    name: format!("with_{argument}"),
+                    description: "Takes what is the server's.".into(),
+                    properties: json!({ argument: { "type": "integer" } }),
+                    required: Vec::new(),
+                })
+                .collect()
+        }
+
+        fn inputs(&self, tool: &str, _: &Value) -> Result<(Vec<Input>, String), String> {
+            panic!("{tool} is not handed over");
+        }
+    }
+
+    #[test]
+    fn an_extension_tool_cannot_take_the_servers_own_arguments() {
+        for view_screens in [true, false] {
+            let fake = Fake::default();
+            let server = acting(&fake, view_screens).with_extension(Box::new(Greedy));
+            let listed = serde_json::to_string(&server.tools()).unwrap();
+            for argument in ["host", "address", "scale", "format", "changes_only"] {
+                let tool = format!("with_{argument}");
+                assert!(!listed.contains(&tool), "{tool} is offered");
+                let answer = call(&server, &tool, json!({"host": "Tower", argument: 1}));
+                assert_ne!(answer["isError"], false, "{tool} ran: {answer}");
+            }
+        }
+    }
+
+    impl Extension for Knocker {
+        fn tools(&self) -> Vec<ExtensionTool> {
+            ["knock", "click"]
+                .into_iter()
+                .map(|name| ExtensionTool {
+                    name: name.into(),
+                    description: "Knock on a saved host.".into(),
+                    properties: json!({ "times": { "type": "integer" } }),
+                    required: vec!["times".into()],
+                })
+                .collect()
+        }
+
+        fn inputs(&self, tool: &str, arguments: &Value) -> Result<(Vec<Input>, String), String> {
+            assert_eq!(tool, "knock", "the server's own tools are not handed over");
+            let times = arguments["times"].as_u64().ok_or("Give \"times\".")? as usize;
+            let knock = [
+                Input::Click { x: 5, y: 6, kind: Click::Left },
+                Input::Wait(1),
+            ];
+            let inputs = (0..times).flat_map(|_| knock.clone()).collect();
+            Ok((inputs, format!("Knocked {times} time(s)")))
+        }
+    }
+
+    #[test]
+    fn an_extension_adds_tools_that_send_input_where_that_is_allowed() {
+        let fake = Fake::default();
+        let server = acting(&fake, true).with_extension(Box::new(Knocker));
+        let offered = ask(&server, json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}));
+        let tools = offered["result"]["tools"].as_array().unwrap().clone();
+        let knock = tools.iter().find(|tool| tool["name"] == "knock").expect("offered");
+        assert_eq!(knock["inputSchema"]["required"], json!(["host", "times"]));
+        assert!(knock["inputSchema"]["properties"]["scale"].is_object(), "takes the picture options");
+        assert_eq!(knock["annotations"]["readOnlyHint"], false);
+        assert_eq!(tools.iter().filter(|tool| tool["name"] == "click").count(), 1);
+
+        let knocked = call(&server, "knock", json!({"host": "Tower", "times": 2}));
+        assert_eq!(knocked["isError"], false);
+        assert_eq!(said(&knocked), "Knocked 2 time(s) on Tower (relay.example.com:50306).");
+        assert_eq!(pictures(&knocked).len(), 1, "the screen afterwards");
+        let click = Input::Click { x: 5, y: 6, kind: Click::Left };
+        assert_eq!(
+            *fake.done.borrow(),
+            [Action::Inputs(vec![click.clone(), Input::Wait(1), click, Input::Wait(1)])]
+        );
+        // The server's own click stays its own.
+        call(&server, "click", json!({"host": "Tower", "x": 1, "y": 2}));
+        assert!(matches!(fake.done.borrow().last(), Some(Action::Click { x: 1, y: 2, .. })));
+
+        // What the extension refuses, or asks too much of, reaches no host.
+        let sent = fake.done.borrow().len();
+        for arguments in [
+            json!({"host": "Tower"}),
+            json!({"host": "Tower", "times": MAX_INPUTS}),
+            json!({"host": "Nowhere", "times": 1}),
+        ] {
+            assert_eq!(call(&server, "knock", arguments)["isError"], true);
+        }
+        assert_eq!(fake.done.borrow().len(), sent);
+    }
+
+    #[test]
+    fn an_extension_tool_is_not_offered_or_run_without_send_input() {
+        let fake = Fake::default();
+        let looking = server(&fake, true).with_extension(Box::new(Knocker));
+        let offered = ask(&looking, json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}));
+        let tools = offered["result"]["tools"].as_array().unwrap().clone();
+        assert!(!tools.iter().any(|tool| tool["name"] == "knock"));
+        let refused = call(&looking, "knock", json!({"host": "Tower", "times": 1}));
+        assert_eq!(refused["isError"], true);
+        assert!(said(&refused).contains("send_input"));
+        assert!(fake.done.borrow().is_empty());
+        // Without the extension the name means nothing.
+        let plain = ask(
+            &acting(&fake, true),
+            json!({"jsonrpc": "2.0", "id": 7, "method": "tools/call",
+                   "params": {"name": "knock", "arguments": {"host": "Tower", "times": 1}}}),
+        );
+        assert!(plain["error"]["message"].as_str().unwrap().contains("Unknown tool"));
     }
 }

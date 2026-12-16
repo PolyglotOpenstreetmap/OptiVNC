@@ -309,3 +309,42 @@ that must stay private. `send_input` lets the assistant do on a host
 whatever you could do at its screen, and `read_files` lets it read whatever
 the saved accounts can read. All of them apply to every saved host unless
 you [set them per host](#per-host).
+
+## Extensions
+
+A program built on the OptiVNC library can add tools of its own to this
+server: it implements `optivnc::mcp::Extension` and starts the server with
+`optivnc::mcp::run(vec![Box::new(its_extension)])` in place of `optivnc mcp`.
+`optivnc mcp` itself has no extensions.
+
+A tool of an extension turns its arguments into a list of clicks, typed
+text, key presses and waits for one saved host. The server does the rest as
+for its own input tools:
+
+- it adds `host` and `address` to the tool's arguments, and the picture
+  options where the assistant may look. Those names are the server's:
+  a tool with a property called `host`, `address`, `changes_only`, `format`
+  or `scale` is left out;
+- it offers the tool only with `send_input`, and refuses a call for a host
+  where `send_input` is off;
+- it sends the inputs on one connection, at most 2000 of them, with a wait
+  of at most ten seconds each. After every wait it fetches the host's
+  whole screen, which adds the time that takes, so that a click after it
+  is checked against the screen size of that moment. It answers with what
+  was done and, where `view_screens` is on for that host, the screen
+  afterwards;
+- it gives one call ten minutes (600 seconds) in all. A call that runs out of time, or
+  whose input fails halfway, ends with an error; the inputs before that
+  have reached the host and the later ones have not, so a tool should say
+  on which screen it starts and be safe to look at again before retrying.
+
+What a tool of an extension sends is not remembered for `save_recording`,
+just as a macro that was run is not: a saved recording holds only the
+assistant's own clicks, text and keys.
+
+The interface passes an extension only its tool's arguments; the server
+keeps passwords, connections and screens out of the call. That is not a
+barrier against the extension itself: its code runs inside the server's
+process with all that process may do, so build in only extensions you
+trust. An extension cannot replace one of the server's own tools: a tool
+with such a name is left out.
