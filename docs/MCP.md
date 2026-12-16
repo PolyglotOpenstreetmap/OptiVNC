@@ -328,8 +328,21 @@ for its own input tools:
 - it offers the tool only with `send_input`, and refuses a call for a host
   where `send_input` is off;
 - it sends the inputs on one connection, at most 2000 of them, with a wait
-  of at most ten seconds each, and answers with the screen afterwards.
+  of at most ten seconds each (a wait shorter than 0.3 seconds can last
+  that long, while the server asks the host for its screen), and answers
+  with the screen afterwards where `view_screens` is on for that host;
+- it gives one call ten minutes in all. A call that runs out of time, or
+  whose input fails halfway, ends with an error; the inputs before that
+  have reached the host and the later ones have not, so a tool should say
+  on which screen it starts and be safe to look at again before retrying.
 
-An extension never sees a password or a connection and cannot look at a
-screen, and it cannot replace one of the server's own tools: a tool with
-such a name is left out.
+What a tool of an extension sends is not remembered for `save_recording`,
+just as a macro that was run is not: a saved recording holds only the
+assistant's own clicks, text and keys.
+
+The interface passes an extension only its tool's arguments; the server
+keeps passwords, connections and screens out of the call. That is not a
+barrier against the extension itself: its code runs inside the server's
+process with all that process may do, so build in only extensions you
+trust. An extension cannot replace one of the server's own tools: a tool
+with such a name is left out.
