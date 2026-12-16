@@ -425,7 +425,33 @@ pub struct Server<B> {
     settings: McpSettings,
     /// The last screen shown of each host address, to tell what changed.
     shown: std::cell::RefCell<std::collections::HashMap<String, Frame>>,
+    /// The input sent to each host address, to save as a macro.
+    recorded: std::cell::RefCell<std::collections::HashMap<String, Recording>>,
 }
+
+/// The input sent to one host address since it was last saved as a macro.
+#[derive(Default)]
+struct Recording {
+    width: u16,
+    height: u16,
+    actions: Vec<Recorded>,
+}
+
+/// One tool call's input as macro steps.
+struct Recorded {
+    steps: Vec<Value>,
+    /// The length of typed text: it may be a secret and is left out of a
+    /// saved macro unless asked for.
+    typed: Option<usize>,
+}
+
+/// The most actions remembered per host; older ones are forgotten.
+const MAX_RECORDED: usize = 200;
+/// The size of the area around a click that a recorded macro checks
+/// before it clicks there again.
+const CHECKED: (u32, u32) = (64, 40);
+/// How long a recorded macro waits for that area to look as it did.
+const CHECK_TIMEOUT_MS: u64 = 5000;
 
 /// A tool's answer: content blocks, or a message for the assistant.
 type ToolResult = Result<Vec<Value>, String>;
@@ -441,6 +467,7 @@ impl<B: Backend> Server<B> {
             settings: settings.anywhere(),
             allowed: settings,
             shown: Default::default(),
+            recorded: Default::default(),
         }
     }
 
@@ -791,6 +818,34 @@ impl<B: Backend> Server<B> {
                 "annotations": acts,
             }));
         }
+        if self.settings.edit_macros && self.settings.send_input {
+            tools.push(json!({
+                "name": "save_recording",
+                "description": "Save the clicks and keys you sent to a saved host in this \
+                    session as a macro, so the same route is one run_macro call next time. \
+                    Where you may see the screen, each click first checks that its spot \
+                    still looks as it did and the macro stops if not. Typed text is left out \
+                    unless asked for. What was saved is forgotten afterwards.",
+                "inputSchema": with_host(json!({
+                    "name": { "type": "string", "description": "The new macro's name." },
+                    "last": {
+                        "type": "integer", "minimum": 1,
+                        "description": "Only this many of the latest actions. Default: all \
+                            since the server started or the last save."
+                    },
+                    "with_typed_text": {
+                        "type": "boolean",
+                        "description": "Store text sent with type_text in the macro file. \
+                            Never for a password. Default false."
+                    },
+                    "replace": {
+                        "type": "boolean",
+                        "description": "Must be true to change a macro that already exists."
+                    }
+                }), &["name"]),
+                "annotations": { "readOnlyHint": false, "destructiveHint": false },
+            }));
+        }
         if self.settings.edit_macros {
             tools.push(json!({
                 "name": "read_macro",
@@ -995,7 +1050,7 @@ impl<B: Backend> Server<B> {
                 "run_macros",
             ),
             "run_macro" => (settings.run_macros, "Running macros", "run_macros"),
-            "read_macro" | "save_macro" => {
+            "read_macro" | "save_macro" | "save_recording" => {
                 (settings.edit_macros, "Reading and changing macros", "edit_macros")
             }
             "list_files" | "read_text_file" | "download_file" => {
@@ -1127,6 +1182,9 @@ impl<B: Backend> Server<B> {
         let shown =
             self.backend
                 .visit(&address.host, address.vnc_port, Some(&action), &mut before)?;
+        if self.settings.edit_macros {
+            self.record(&at, &action, was.as_deref().filter(|_| on.view_screens), &shown);
+        }
         // Said in words, so a look at the picture is not needed to know
         // that a press did nothing.
         let unchanged = on.view_screens && was.is_some_and(|was| differing(&was, &shown.rgba) == 0.0);
@@ -1154,6 +1212,7 @@ impl<B: Backend> Server<B> {
             }
             "read_macro" => self.read_macro(arguments),
             "save_macro" => self.save_macro(arguments),
+            "save_recording" => self.save_recording(arguments),
             "list_macros" => self.backend.macros().map(|names| {
                 vec![text(if names.is_empty() {
                     "The macros folder holds no macros.".to_string()
@@ -1222,6 +1281,128 @@ impl<B: Backend> Server<B> {
             _ => stored,
         };
         Ok(vec![text(shown)])
+    }
+
+    /// Remember input that was sent, as the macro steps that repeat it.
+    /// `before` is the screen as it was, when the assistant may see it:
+    /// a click then first checks that its spot looks the same.
+    fn record(&self, at: &str, action: &Action, before: Option<&[u8]>, after: &Screen) {
+        let mut recorded = self.recorded.borrow_mut();
+        let recording = recorded.entry(at.to_string()).or_default();
+        // Positions on another screen size are not the same route.
+        if (recording.width, recording.height) != (after.width, after.height) {
+            *recording = Recording { width: after.width, height: after.height, actions: Vec::new() };
+        }
+        let mut typed = None;
+        let mut steps = Vec::new();
+        match action {
+            Action::Click { x, y, kind } => {
+                let (width, height) = (after.width as u32, after.height as u32);
+                let area = Area {
+                    x: (*x as u32).saturating_sub(CHECKED.0 / 2).min(width.saturating_sub(CHECKED.0)),
+                    y: (*y as u32).saturating_sub(CHECKED.1 / 2).min(height.saturating_sub(CHECKED.1)),
+                    width: CHECKED.0.min(width),
+                    height: CHECKED.1.min(height),
+                };
+                let cut = before
+                    .filter(|rgba| rgba.len() == (width * height * 4) as usize)
+                    .and_then(|rgba| {
+                        let frame = Frame { width: after.width, height: after.height, rgba: rgba.to_vec() };
+                        encode(&frame, Some(area), 1.0, Format::Png).ok()
+                    });
+                if let Some(cut) = cut {
+                    steps.push(json!({
+                        "type": "verify_region_image",
+                        "x": area.x, "y": area.y, "w": area.width, "h": area.height,
+                        "reference_png": base64::engine::general_purpose::STANDARD.encode(&cut.bytes),
+                        "tolerance": 48, "match_pct": 0.9, "timeout_ms": CHECK_TIMEOUT_MS,
+                        "label": format!("before the click at ({x},{y})"),
+                    }));
+                }
+                let kind = match kind {
+                    Click::Left => "click",
+                    Click::Right => "right_click",
+                    Click::Double => "double_click",
+                };
+                steps.push(json!({ "type": kind, "x": x, "y": y }));
+            }
+            Action::Type(text) => {
+                typed = Some(text.chars().count());
+                steps.push(json!({ "type": "type_text", "text": text }));
+            }
+            Action::Key { modifiers, key, times } => {
+                let press = if modifiers.is_empty() {
+                    json!({ "type": "key_press", "keysym": key })
+                } else {
+                    json!({ "type": "key_combo", "modifiers": modifiers, "key": key })
+                };
+                if *times > 1 {
+                    steps.push(json!({
+                        "type": "repeat", "count": times,
+                        "steps": [press, { "type": "wait_ms", "ms": 120 }],
+                    }));
+                } else {
+                    steps.push(press);
+                }
+            }
+            // A macro that was run is not input of the assistant's own.
+            Action::Macro(_) => return,
+        }
+        // As long as the server itself gives a host to react.
+        steps.push(json!({ "type": "wait_ms", "ms": 600 }));
+        recording.actions.push(Recorded { steps, typed });
+        if recording.actions.len() > MAX_RECORDED {
+            recording.actions.remove(0);
+        }
+    }
+
+    /// Save the input sent to a host in this session as a macro.
+    fn save_recording(&self, arguments: &Value) -> ToolResult {
+        let flag = |name: &str| match arguments.get(name) {
+            None => Ok(false),
+            Some(Value::Bool(wanted)) => Ok(*wanted),
+            Some(_) => Err(format!("\"{name}\" must be true or false.")),
+        };
+        let with_text = flag("with_typed_text")?;
+        let (host, address) = self.pick("save_recording", arguments)?;
+        let at = format!("{} ({}:{})", host.nickname, address.host, address.vnc_port);
+        let (steps, width, height, count) = {
+            let recorded = self.recorded.borrow();
+            let recording = recorded.get(&at).filter(|recording| !recording.actions.is_empty()).ok_or(
+                "No input was sent to this host since the server started or since the last \
+                 recording was saved. Nothing was saved.",
+            )?;
+            let have = recording.actions.len();
+            let count = match arguments.get("last") {
+                None => have,
+                Some(last) => last
+                    .as_u64()
+                    .filter(|last| (1..=have as u64).contains(last))
+                    .ok_or_else(|| format!("\"last\" must be from 1 to {have}, the number of actions remembered."))?
+                    as usize,
+            };
+            let mut steps = Vec::new();
+            for action in &recording.actions[have - count..] {
+                match action.typed {
+                    Some(length) if !with_text => steps.push(json!({
+                        "type": "comment",
+                        "text": format!("Here {length} character(s) were typed; the text was left out."),
+                    })),
+                    _ => steps.extend(action.steps.iter().cloned()),
+                }
+            }
+            (steps, recording.width, recording.height, count)
+        };
+        let mut file = json!({ "name": arguments.get("name"), "steps": steps, "record_w": width, "record_h": height });
+        if let Some(replace) = arguments.get("replace") {
+            file["replace"] = replace.clone();
+        }
+        let mut saved = self.save_macro(&file)?;
+        self.recorded.borrow_mut().remove(&at);
+        saved.push(text(format!(
+            "It holds the last {count} action(s) on {at}, recorded on a {width}×{height} screen."
+        )));
+        Ok(saved)
     }
 
     fn save_macro(&self, arguments: &Value) -> ToolResult {
@@ -3091,6 +3272,79 @@ mod tests {
                 ..Default::default()
             },
         )
+    }
+
+    #[cfg(feature = "macros")]
+    #[test]
+    fn input_that_was_sent_can_be_saved_as_a_macro() {
+        let fake = Fake::default();
+        let all = |view_screens| {
+            Server::new(
+                &fake,
+                McpSettings {
+                    enabled: true,
+                    view_screens,
+                    send_input: true,
+                    edit_macros: true,
+                    ..Default::default()
+                },
+            )
+        };
+        let server = all(true);
+        let nothing = call(&server, "save_recording", json!({"host": "Tower", "name": "Route"}));
+        assert_eq!(nothing["isError"], true, "nothing was sent yet");
+        call(&server, "click", json!({"host": "Tower", "x": 400, "y": 240}));
+        call(&server, "type_text", json!({"host": "Tower", "text": "s3cret"}));
+        call(&server, "press_key", json!({"host": "Tower", "key": "Up", "times": 3}));
+        call(&server, "click", json!({"host": "Tower", "x": 2, "y": 479, "button": "double"}));
+        let saved = call(&server, "save_recording", json!({"host": "Tower", "name": "Route"}));
+        assert_eq!(saved["isError"], false, "{saved}");
+        let (name, file, replaced) = fake.written.borrow()[0].clone();
+        assert_eq!((name.as_str(), replaced), ("Route", false));
+        assert!(!file.contains("s3cret"), "typed text stays out of the file");
+        let stored: Value = serde_json::from_str(&file).unwrap();
+        assert_eq!((&stored["record_w"], &stored["record_h"]), (&json!(800), &json!(480)));
+        let kinds: Vec<&str> =
+            stored["steps"].as_array().unwrap().iter().map(|step| step["type"].as_str().unwrap()).collect();
+        assert_eq!(
+            kinds,
+            [
+                "verify_region_image", "click", "wait_ms", "comment", "repeat", "wait_ms",
+                "verify_region_image", "double_click", "wait_ms"
+            ]
+        );
+        // The checked spot is around the click and stays on the screen.
+        let spot = |step: &Value| ["x", "y", "w", "h"].map(|key| step[key].as_u64().unwrap());
+        assert_eq!(spot(&stored["steps"][0]), [368, 220, 64, 40]);
+        assert_eq!(spot(&stored["steps"][6]), [0, 440, 64, 40]);
+        assert!(stored["steps"][0]["reference_png"].as_str().unwrap().len() > 50);
+        // What was saved is not saved twice.
+        let again = call(&server, "save_recording", json!({"host": "Tower", "name": "Twice"}));
+        assert_eq!(again["isError"], true);
+
+        // Only the latest actions, and with the text when asked for.
+        call(&server, "press_key", json!({"host": "Tower", "key": "a"}));
+        call(&server, "type_text", json!({"host": "Tower", "text": "hello"}));
+        let too_many = json!({"host": "Tower", "name": "Tail", "last": 3});
+        assert_eq!(call(&server, "save_recording", too_many)["isError"], true);
+        let tail = json!({"host": "Tower", "name": "Tail", "last": 1, "with_typed_text": true});
+        assert_eq!(call(&server, "save_recording", tail)["isError"], false);
+        let stored: Value = serde_json::from_str(&fake.written.borrow()[1].1).unwrap();
+        assert_eq!(stored["steps"][0], json!({"type": "type_text", "text": "hello"}));
+        assert_eq!(stored["steps"].as_array().unwrap().len(), 2);
+
+        // Without leave to look, no picture of the screen gets into a macro.
+        let blind = all(false);
+        call(&blind, "click", json!({"host": "Tower", "x": 400, "y": 240}));
+        call(&blind, "save_recording", json!({"host": "Tower", "name": "Blind"}));
+        assert!(!fake.written.borrow()[2].1.contains("reference_png"));
+
+        // Recording is part of editing macros.
+        let plain = acting(&fake, true);
+        call(&plain, "click", json!({"host": "Tower", "x": 1, "y": 1}));
+        let refused = call(&plain, "save_recording", json!({"host": "Tower", "name": "No"}));
+        assert_eq!(refused["isError"], true);
+        assert_eq!(fake.written.borrow().len(), 3);
     }
 
     #[test]

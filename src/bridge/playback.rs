@@ -1079,7 +1079,7 @@ fn extract_fb_region(
 
 /// Compare a framebuffer region against a reference RGBA image.
 /// Returns true when the fraction of matching pixels ≥ `match_pct`.
-fn region_image_matches(
+pub(crate) fn region_image_matches(
     fb: &[u8],
     fw: u16,
     fh: u16,

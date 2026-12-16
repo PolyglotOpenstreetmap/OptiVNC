@@ -54,6 +54,7 @@ A change to `modules.toml` applies the next time the server is started.
 | `run_macro` | `run_macros` | Runs one of those macros on a saved host. |
 | `read_macro` | `edit_macros` | Returns one of those macros: its steps and subroutines. |
 | `save_macro` | `edit_macros` | Adds a macro to the macros folder, or replaces one there. |
+| `save_recording` | `edit_macros` and `send_input` | Saves the input sent to a host in this session as a macro. |
 | `list_files` | `read_files` | Lists a remote folder: names, sizes, folders, modification times. |
 | `read_text_file` | `read_files` | Returns the text of a remote file of up to 256 KiB. |
 | `download_file` | `read_files` | Copies a remote file into the exchange folder. |
@@ -261,6 +262,28 @@ Two things to keep in mind before turning `edit_macros` on:
   host, even with `send_input` off, since it can write a macro and run it.
 - A macro the assistant wrote or changed sits in the folder like your own.
   Look at it before you play it yourself.
+
+### From what was done to a macro
+
+With `edit_macros` on, the server remembers the clicks and keys the
+assistant sends to each host (the latest 200). `save_recording` writes
+them as a macro, so a route that was found once, call by call, is one
+`run_macro` call the next time.
+
+- Where the assistant may see the screen, each recorded click is preceded
+  by a check that the spot around it (64×40 pixels) still looks as it did.
+  If it does not within five seconds, the macro stops there instead of
+  clicking something else.
+- Text sent with `type_text` is left out and a comment marks its place,
+  since it may be a password. `with_typed_text: true` stores it.
+- `last` saves only the latest actions. Saving forgets what was saved;
+  macros run in between are not part of a recording.
+
+A macro that says which screen size it was recorded at, as recordings do,
+is fitted to the screen it is played on: positions and checked areas are
+scaled, also by `optivnc play`. The pictures of image checks are compared
+after resizing, which may fail between sizes where text is drawn
+differently; such a check then needs a new picture at that size.
 
 ## What the assistant cannot do
 

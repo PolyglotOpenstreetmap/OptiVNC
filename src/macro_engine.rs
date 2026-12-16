@@ -207,6 +207,64 @@ impl Macro {
         }
     }
 
+    /// The macro with its positions and areas moved to a `width`×`height`
+    /// screen, when it says which size it was recorded at and that is
+    /// another one. Reference pictures stay as they are: they are
+    /// resized when compared.
+    pub fn fitted(&self, width: u16, height: u16) -> Self {
+        if self.record_w == 0
+            || self.record_h == 0
+            || (self.record_w, self.record_h) == (width, height)
+        {
+            return self.clone();
+        }
+        let across = width as f64 / self.record_w as f64;
+        let down = height as f64 / self.record_h as f64;
+        fn fit(value: &mut serde_json::Value, across: f64, down: f64) {
+            match value {
+                serde_json::Value::Array(items) => {
+                    items.iter_mut().for_each(|item| fit(item, across, down))
+                }
+                serde_json::Value::Object(fields) => {
+                    for (key, field) in fields.iter_mut() {
+                        let (by, least) = match key.as_str() {
+                            "x" | "from_x" | "to_x" => (across, 0.0),
+                            "y" | "from_y" | "to_y" => (down, 0.0),
+                            "w" => (across, 1.0),
+                            "h" => (down, 1.0),
+                            _ => {
+                                fit(field, across, down);
+                                continue;
+                            }
+                        };
+                        if let Some(was) = field.as_u64() {
+                            let now = (was as f64 * by).round().clamp(least, u16::MAX as f64);
+                            *field = serde_json::json!(now as u16);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        let moved = |steps: &Vec<MacroStep>| -> Vec<MacroStep> {
+            let mut value = serde_json::to_value(steps).unwrap_or_default();
+            fit(&mut value, across, down);
+            // The same steps with other numbers; they read back as steps.
+            serde_json::from_value(value).unwrap_or_else(|_| steps.clone())
+        };
+        Self {
+            name: self.name.clone(),
+            steps: moved(&self.steps),
+            record_w: width,
+            record_h: height,
+            subs: self
+                .subs
+                .iter()
+                .map(|sub| Sub { name: sub.name.clone(), steps: moved(&sub.steps) })
+                .collect(),
+        }
+    }
+
     pub fn add(&mut self, step: MacroStep) {
         self.steps.push(step);
     }
@@ -263,5 +321,41 @@ impl MacroRecorder {
 impl Default for MacroRecorder {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+#[cfg(test)]
+mod fitting_tests {
+    use super::*;
+
+    #[test]
+    fn a_macro_is_fitted_to_another_screen_size() {
+        let text = r#"{"name": "m", "record_w": 1024, "record_h": 600, "steps": [
+            {"type": "click", "x": 512, "y": 300},
+            {"type": "key_combo", "modifiers": [65507], "key": 99},
+            {"type": "verify_region", "x": 100, "y": 50, "w": 1, "h": 1, "expected_r": 1,
+             "expected_g": 2, "expected_b": 3, "tolerance": 4, "timeout_ms": 5, "label": "l",
+             "on_timeout": [{"type": "drag", "from_x": 0, "from_y": 0, "to_x": 1023, "to_y": 599}]},
+            {"type": "repeat", "count": 2, "steps": [{"type": "call_sub", "name": "s"}]}],
+            "subs": [{"name": "s", "steps": [{"type": "right_click", "x": 1000, "y": 590}]}]}"#;
+        let recorded: Macro = serde_json::from_str(text).unwrap();
+        let fitted = serde_json::to_value(recorded.fitted(800, 480)).unwrap();
+        assert_eq!(fitted["steps"][0], serde_json::json!({"type": "click", "x": 400, "y": 240}));
+        assert_eq!(fitted["steps"][1]["key"], 99, "keys are not positions");
+        let check = &fitted["steps"][2];
+        assert_eq!((&check["x"], &check["y"]), (&serde_json::json!(78), &serde_json::json!(40)));
+        assert_eq!((&check["w"], &check["h"]), (&serde_json::json!(1), &serde_json::json!(1)));
+        assert_eq!(check["tolerance"], 4);
+        assert_eq!(check["on_timeout"][0]["to_x"], 799);
+        assert_eq!(check["on_timeout"][0]["to_y"], 479);
+        assert_eq!(fitted["subs"][0]["steps"][0]["x"], 781);
+        assert_eq!((&fitted["record_w"], &fitted["record_h"]), (&serde_json::json!(800), &serde_json::json!(480)));
+
+        // The size it was recorded at, or none known: nothing moves.
+        let same = serde_json::to_value(recorded.fitted(1024, 600)).unwrap();
+        assert_eq!(same, serde_json::to_value(&recorded).unwrap());
+        let mut unknown = recorded.clone();
+        unknown.record_w = 0;
+        assert_eq!(serde_json::to_value(unknown.fitted(800, 480)).unwrap()["steps"][0]["x"], 512);
     }
 }

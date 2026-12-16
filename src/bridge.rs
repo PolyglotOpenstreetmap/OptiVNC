@@ -9,7 +9,7 @@ pub use crate::vnc::client::TlsPolicy;
 use crate::vnc::client::VncClient;
 
 #[cfg(feature = "macros")]
-mod playback;
+pub(crate) mod playback;
 
 // ── Commands: UI → VNC thread ────────────────────────────────────────────────
 
