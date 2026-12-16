@@ -100,7 +100,7 @@ pub trait Backend {
         vnc_port: u16,
         action: Option<&Action>,
         before: &mut dyn FnMut(&Screen) -> Result<(), String>,
-    ) -> Result<Screen, String>;
+    ) -> Result<Screen, Failed>;
     /// Names of the macros the user put in the macros folder.
     fn macros(&self) -> Result<Vec<String>, String>;
     /// The text of the macro file `name`, a name from [`Self::macros`].
@@ -111,6 +111,32 @@ pub trait Backend {
     fn write_macro(&self, name: &str, text: &str, replace: bool) -> Result<(), String>;
     /// Log in to `at` over SFTP with its stored password and do `job`.
     fn files(&self, at: &FileTarget, job: &FileJob) -> Result<FileOutcome, String>;
+}
+
+/// Why a visit failed, and what of its action reached the host before.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Failed {
+    pub message: String,
+    /// The part of the action that was sent, when that is known.
+    pub sent: Option<Action>,
+}
+
+impl From<String> for Failed {
+    fn from(message: String) -> Self {
+        Self { message, sent: None }
+    }
+}
+
+impl From<&str> for Failed {
+    fn from(message: &str) -> Self {
+        message.to_string().into()
+    }
+}
+
+impl From<Failed> for String {
+    fn from(failed: Failed) -> Self {
+        failed.message
+    }
 }
 
 /// An SFTP login on a saved host.
@@ -1160,7 +1186,7 @@ impl<B: Backend> Server<B> {
                 host.nickname
             ));
         }
-        let mut was: Option<Vec<u8>> = None;
+        let mut was: Option<Screen> = None;
         let mut before = |now: &Screen| -> Result<(), String> {
             if guarded {
                 let shown = self.shown.borrow();
@@ -1168,7 +1194,11 @@ impl<B: Backend> Server<B> {
                     "No picture of this screen was shown yet. Take a screenshot first; \
                      nothing was done.",
                 )?;
-                if differing(&last.rgba, &now.rgba) > SAME_SCREEN {
+                // A screen of another size is another screen, whatever
+                // its bytes compare as.
+                if (last.width, last.height) != (now.width, now.height)
+                    || differing(&last.rgba, &now.rgba) > SAME_SCREEN
+                {
                     return Err(
                         "The screen is no longer as in the last picture. Nothing was done; \
                          take a screenshot and decide again."
@@ -1176,18 +1206,34 @@ impl<B: Backend> Server<B> {
                     );
                 }
             }
-            was = Some(now.rgba.clone());
+            was = Some(now.clone());
             Ok(())
         };
-        let shown =
+        let visited =
             self.backend
-                .visit(&address.host, address.vnc_port, Some(&action), &mut before)?;
-        if self.settings.edit_macros {
-            self.record(&at, &action, was.as_deref().filter(|_| on.view_screens), &shown);
-        }
+                .visit(&address.host, address.vnc_port, Some(&action), &mut before);
+        let shown = match visited {
+            Ok(shown) => {
+                if self.settings.edit_macros {
+                    self.record(&at, &action, was.as_ref(), on.view_screens);
+                }
+                shown
+            }
+            Err(failed) => {
+                // What reached the host happened, though the call failed.
+                if let (true, Some(sent)) = (self.settings.edit_macros, &failed.sent) {
+                    self.record(&at, sent, was.as_ref(), on.view_screens);
+                }
+                return Err(failed.message);
+            }
+        };
         // Said in words, so a look at the picture is not needed to know
         // that a press did nothing.
-        let unchanged = on.view_screens && was.is_some_and(|was| differing(&was, &shown.rgba) == 0.0);
+        let unchanged = on.view_screens
+            && was.is_some_and(|was| {
+                (was.width, was.height) == (shown.width, shown.height)
+                    && differing(&was.rgba, &shown.rgba) == 0.0
+            });
         let dead = if unchanged { " The screen did not change." } else { "" };
         let mut content = vec![text(format!("{done} on {at}.{dead}"))];
         if on.view_screens {
@@ -1284,32 +1330,42 @@ impl<B: Backend> Server<B> {
     }
 
     /// Remember input that was sent, as the macro steps that repeat it.
-    /// `before` is the screen as it was, when the assistant may see it:
-    /// a click then first checks that its spot looks the same.
-    fn record(&self, at: &str, action: &Action, before: Option<&[u8]>, after: &Screen) {
+    /// `before` is the screen the input was sent to; where the assistant
+    /// may see it (`visible`), a click first checks that its spot looks
+    /// the same.
+    fn record(&self, at: &str, action: &Action, before: Option<&Screen>, visible: bool) {
+        // A macro that was run is not input of the assistant's own, and
+        // leaves what was recorded as it is.
+        let (false, Some(before)) = (matches!(action, Action::Macro(_)), before) else {
+            return;
+        };
         let mut recorded = self.recorded.borrow_mut();
         let recording = recorded.entry(at.to_string()).or_default();
         // Positions on another screen size are not the same route.
-        if (recording.width, recording.height) != (after.width, after.height) {
-            *recording = Recording { width: after.width, height: after.height, actions: Vec::new() };
+        if (recording.width, recording.height) != (before.width, before.height) {
+            *recording = Recording { width: before.width, height: before.height, actions: Vec::new() };
         }
         let mut typed = None;
         let mut steps = Vec::new();
         match action {
             Action::Click { x, y, kind } => {
-                let (width, height) = (after.width as u32, after.height as u32);
+                let (width, height) = (before.width as u32, before.height as u32);
                 let area = Area {
                     x: (*x as u32).saturating_sub(CHECKED.0 / 2).min(width.saturating_sub(CHECKED.0)),
                     y: (*y as u32).saturating_sub(CHECKED.1 / 2).min(height.saturating_sub(CHECKED.1)),
                     width: CHECKED.0.min(width),
                     height: CHECKED.1.min(height),
                 };
-                let cut = before
-                    .filter(|rgba| rgba.len() == (width * height * 4) as usize)
-                    .and_then(|rgba| {
-                        let frame = Frame { width: after.width, height: after.height, rgba: rgba.to_vec() };
+                let cut = visible
+                    .then(|| {
+                        let frame = Frame {
+                            width: before.width,
+                            height: before.height,
+                            rgba: before.rgba.clone(),
+                        };
                         encode(&frame, Some(area), 1.0, Format::Png).ok()
-                    });
+                    })
+                    .flatten();
                 if let Some(cut) = cut {
                     steps.push(json!({
                         "type": "verify_region_image",
@@ -1345,7 +1401,6 @@ impl<B: Backend> Server<B> {
                     steps.push(press);
                 }
             }
-            // A macro that was run is not input of the assistant's own.
             Action::Macro(_) => return,
         }
         // As long as the server itself gives a host to react.
@@ -1365,6 +1420,16 @@ impl<B: Backend> Server<B> {
         };
         let with_text = flag("with_typed_text")?;
         let (host, address) = self.pick("save_recording", arguments)?;
+        // A recording is input to this host: it takes leave to send that.
+        if let Some((false, what, key)) = Self::permission(&self.on(&host), "click") {
+            return Err(format!(
+                "{what} is turned off for \"{}\". The user can allow it with `{key} = true` \
+                 under `[mcp.hosts.\"{}\"]` in {}.",
+                host.nickname,
+                host.nickname,
+                crate::modules::MODULES_FILE
+            ));
+        }
         let at = format!("{} ({}:{})", host.nickname, address.host, address.vnc_port);
         let (steps, width, height, count) = {
             let recorded = self.recorded.borrow();
@@ -1398,7 +1463,11 @@ impl<B: Backend> Server<B> {
             file["replace"] = replace.clone();
         }
         let mut saved = self.save_macro(&file)?;
-        self.recorded.borrow_mut().remove(&at);
+        // Written: only now, and only what was saved, is forgotten.
+        if let Some(recording) = self.recorded.borrow_mut().get_mut(&at) {
+            let left = recording.actions.len().saturating_sub(count);
+            recording.actions.truncate(left);
+        }
         saved.push(text(format!(
             "It holds the last {count} action(s) on {at}, recorded on a {width}×{height} screen."
         )));
@@ -1649,7 +1718,10 @@ pub struct Saved {
 
 type Kept = std::sync::Arc<
     std::sync::Mutex<
-        std::collections::HashMap<String, (crate::automation::VncSession, std::time::Instant)>,
+        std::collections::HashMap<
+            String,
+            (crate::automation::VncSession, std::time::Instant, crate::vnc::TlsPolicy),
+        >,
     >,
 >;
 
@@ -1660,6 +1732,8 @@ pub const KEEP_CONNECTED: std::time::Duration = std::time::Duration::from_secs(1
 const SETTLE_AT_MOST: std::time::Duration = std::time::Duration::from_secs(4);
 /// How long a screen has to stay as it is to count as at rest.
 const QUIET: u64 = 300;
+/// How long a kept connection gets to send its whole screen afresh.
+const FRESH: u64 = 5000;
 /// The pause between the presses of a repeated key.
 const BETWEEN_PRESSES: std::time::Duration = std::time::Duration::from_millis(120);
 
@@ -1781,7 +1855,7 @@ impl Saved {
                         let mut kept = kept.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
                         let old: Vec<String> = kept
                             .iter()
-                            .filter(|(_, (_, used))| used.elapsed() >= keep)
+                            .filter(|(_, (_, used, _))| used.elapsed() >= keep)
                             .map(|(at, _)| at.clone())
                             .collect();
                         old.iter().filter_map(|at| kept.remove(at)).collect()
@@ -1793,34 +1867,50 @@ impl Saved {
         self
     }
 
-    /// The connection kept for `at`, if it is still good.
-    fn kept(&self, at: &str) -> Option<crate::automation::VncSession> {
-        let (session, used) = self
+    /// The connection kept for `at`, if it is still good and was made
+    /// under the encryption policy that holds now.
+    fn kept(&self, at: &str, policy: crate::vnc::TlsPolicy) -> Option<crate::automation::VncSession> {
+        let (session, used, made_under) = self
             .kept
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .remove(at)?;
-        (used.elapsed() < self.keep && session.client.is_connected()).then_some(session)
+        (used.elapsed() < self.keep && made_under == policy && session.client.is_connected())
+            .then_some(session)
+    }
+
+    /// Fetch the whole screen of a kept connection afresh. A host always
+    /// answers that, so without an answer the picture held is not known
+    /// to be current and the connection is not used.
+    async fn current(session: &crate::automation::VncSession) -> bool {
+        let seen = session.client.update_count();
+        session.client.request_update(false).await.is_ok()
+            && session.client.wait_for_update_after(seen, FRESH).await.is_ok()
     }
 
     /// Ask for what changed and wait until nothing more arrives for a
-    /// moment, at least `at_least` and at most [`SETTLE_AT_MOST`].
-    async fn settle(session: &crate::automation::VncSession, at_least: std::time::Duration) {
+    /// moment, at least `at_least` and at most [`SETTLE_AT_MOST`] in
+    /// all. False when that limit cut a request short: the connection
+    /// may then hold half a message and is not to be used again.
+    async fn settle(session: &crate::automation::VncSession, at_least: std::time::Duration) -> bool {
         let started = std::time::Instant::now();
-        loop {
-            let seen = session.client.update_count();
-            if session.client.request_update(true).await.is_err() {
-                return;
+        let writing = std::cell::Cell::new(false);
+        let rest = async {
+            loop {
+                let seen = session.client.update_count();
+                writing.set(true);
+                let asked = session.client.request_update(true).await;
+                writing.set(false);
+                if asked.is_err() {
+                    return;
+                }
+                let quiet = session.client.wait_for_update_after(seen, QUIET).await.is_err();
+                if !session.client.is_connected() || (quiet && started.elapsed() >= at_least) {
+                    return;
+                }
             }
-            let quiet = session.client.wait_for_update_after(seen, QUIET).await.is_err();
-            let waited = started.elapsed();
-            if !session.client.is_connected() || waited >= SETTLE_AT_MOST {
-                return;
-            }
-            if quiet && waited >= at_least {
-                return;
-            }
-        }
+        };
+        tokio::time::timeout(SETTLE_AT_MOST, rest).await.is_ok() || !writing.get()
     }
 
     fn macros_folder(&self) -> std::path::PathBuf {
@@ -1870,16 +1960,17 @@ impl Saved {
         &self,
         session: &mut crate::automation::VncSession,
         action: &Action,
-    ) -> Result<(), String> {
+    ) -> Result<(), Failed> {
         let sent = match action {
             Action::Click { x, y, kind } => {
                 let (x, y) = (*x, *y);
-                if x >= session.width() || y >= session.height() {
-                    return Err(format!(
-                        "({x},{y}) is outside the {}×{} screen.",
-                        session.width(),
-                        session.height()
-                    ));
+                // The screen as it is now, not as it was on connecting.
+                let (width, height) = {
+                    let fb = session.client.framebuffer.read().await;
+                    (fb.width, fb.height)
+                };
+                if x >= width || y >= height {
+                    return Err(format!("({x},{y}) is outside the {width}×{height} screen.").into());
                 }
                 match kind {
                     Click::Left => session.click(x, y).await,
@@ -1901,14 +1992,21 @@ impl Saved {
                     };
                     if let Err(error) = &sent {
                         // How far it got matters when a value is being set.
-                        return Err(format!("{error} ({press} of {times} presses were sent)"));
+                        return Err(Failed {
+                            message: format!("{error} ({press} of {times} presses were sent)"),
+                            sent: (press > 0).then(|| Action::Key {
+                                modifiers: modifiers.clone(),
+                                key: *key,
+                                times: press,
+                            }),
+                        });
                     }
                 }
                 sent
             }
-            Action::Macro(name) => return self.play(session, name).await,
+            Action::Macro(name) => return Ok(self.play(session, name).await?),
         };
-        sent.map_err(|error| error.to_string())
+        sent.map_err(|error| error.to_string().into())
     }
 
     #[cfg(feature = "macros")]
@@ -2165,7 +2263,7 @@ impl Backend for Saved {
         vnc_port: u16,
         action: Option<&Action>,
         before: &mut dyn FnMut(&Screen) -> Result<(), String>,
-    ) -> Result<Screen, String> {
+    ) -> Result<Screen, Failed> {
         let at = format!("{host}:{vnc_port}");
         let stored = keyring::Entry::new("optivnc", &at)
             .and_then(|entry| entry.get_password())
@@ -2183,21 +2281,20 @@ impl Backend for Saved {
             Some(Action::Macro(_)) => MACRO_TIMEOUT,
             _ => SCREEN_TIMEOUT,
         };
-        let kept = self.kept(&at);
-        let picture = |session: &crate::automation::VncSession, data: Vec<u8>| Screen {
+        let kept = self.kept(&at, policy);
+        // With the size the picture itself has: a host may change it.
+        let picture = |session: &crate::automation::VncSession,
+                       fb: crate::framebuffer::Framebuffer| Screen {
             name: session.name().to_string(),
-            width: session.width(),
-            height: session.height(),
-            rgba: data,
+            width: fb.width,
+            height: fb.height,
+            rgba: fb.data,
         };
         self.runtime.block_on(async {
             let look = async {
                 let mut session = match kept {
                     // What happened on the screen since the last call.
-                    Some(session) => {
-                        Self::settle(&session, std::time::Duration::ZERO).await;
-                        session.client.is_connected().then_some(session)
-                    }
+                    Some(session) => Self::current(&session).await.then_some(session),
                     None => None,
                 };
                 if session.is_none() {
@@ -2213,28 +2310,30 @@ impl Backend for Saved {
                     );
                 }
                 let mut session = session.expect("connected above");
+                let mut whole = true;
                 if let Some(action) = action {
-                    before(&picture(&session, session.screenshot().await.data))?;
-                    self.perform(&mut session, action)
-                        .await
-                        .map_err(|error| format!("On {at}: {error}"))?;
+                    before(&picture(&session, session.screenshot().await))?;
+                    self.perform(&mut session, action).await.map_err(|failed| Failed {
+                        message: format!("On {at}: {}", failed.message),
+                        sent: failed.sent,
+                    })?;
                     // Give the host a moment to react, then wait until its
                     // screen is at rest. A host that sends nothing new is fine.
-                    Self::settle(&session, SETTLE).await;
+                    whole = Self::settle(&session, SETTLE).await;
                 }
-                let shown = picture(&session, session.screenshot().await.data);
-                if !self.keep.is_zero() && session.client.is_connected() {
+                let shown = picture(&session, session.screenshot().await);
+                if whole && !self.keep.is_zero() && session.client.is_connected() {
                     self.kept
                         .lock()
                         .unwrap_or_else(|poisoned| poisoned.into_inner())
-                        .insert(at.clone(), (session, std::time::Instant::now()));
+                        .insert(at.clone(), (session, std::time::Instant::now(), policy));
                 }
                 Ok(shown)
             };
             // A call that fails or runs out of time drops its connection.
             tokio::time::timeout(patience, look)
                 .await
-                .unwrap_or_else(|_| Err(format!("{at} did not finish in time.")))
+                .unwrap_or_else(|_| Err(format!("{at} did not finish in time.").into()))
         })
     }
 }
@@ -2250,6 +2349,8 @@ mod tests {
         looked_at: RefCell<Vec<(String, u16)>>,
         done: RefCell<Vec<Action>>,
         file_jobs: RefCell<Vec<(FileTarget, FileJob)>>,
+        /// The next key action loses its connection after this many presses.
+        breaks_after: std::cell::Cell<Option<u16>>,
         /// What the next action paints on the screen.
         reacts: std::cell::Cell<Option<Area>>,
         /// Nicknames of saved hosts besides Tower and Desk.
@@ -2656,7 +2757,7 @@ mod tests {
             vnc_port: u16,
             action: Option<&Action>,
             before: &mut dyn FnMut(&Screen) -> Result<(), String>,
-        ) -> Result<Screen, String> {
+        ) -> Result<Screen, Failed> {
             self.looked_at.borrow_mut().push((host.into(), vnc_port));
             if host == "desk.example.com" {
                 return Err("No password is stored for desk.example.com:5900.".into());
@@ -2668,6 +2769,11 @@ mod tests {
                     height: 480,
                     rgba: self.screen_now(),
                 })?;
+                if let (Some(sent), Action::Key { modifiers, key, .. }) = (self.breaks_after.take(), action) {
+                    let sent = Action::Key { modifiers: modifiers.clone(), key: *key, times: sent };
+                    self.done.borrow_mut().push(sent.clone());
+                    return Err(Failed { message: "The connection was lost.".into(), sent: Some(sent) });
+                }
                 self.done.borrow_mut().push(action.clone());
                 if let Some(area) = self.reacts.take() {
                     self.painted.borrow_mut().push(area);
@@ -3333,6 +3439,14 @@ mod tests {
         assert_eq!(stored["steps"][0], json!({"type": "type_text", "text": "hello"}));
         assert_eq!(stored["steps"].as_array().unwrap().len(), 2);
 
+        // The earlier action was not saved, so it is still there to save.
+        let rest = call(&server, "save_recording", json!({"host": "Tower", "name": "Rest"}));
+        assert_eq!(rest["isError"], false, "{rest}");
+        let stored: Value = serde_json::from_str(&fake.written.borrow()[2].1).unwrap();
+        assert_eq!(stored["steps"][0]["type"], "key_press");
+        assert_eq!(stored["steps"].as_array().unwrap().len(), 2);
+        fake.written.borrow_mut().pop();
+
         // Without leave to look, no picture of the screen gets into a macro.
         let blind = all(false);
         call(&blind, "click", json!({"host": "Tower", "x": 400, "y": 240}));
@@ -3345,6 +3459,64 @@ mod tests {
         let refused = call(&plain, "save_recording", json!({"host": "Tower", "name": "No"}));
         assert_eq!(refused["isError"], true);
         assert_eq!(fake.written.borrow().len(), 3);
+    }
+
+    #[cfg(feature = "macros")]
+    #[test]
+    fn a_recording_holds_what_reached_the_host_and_nothing_else() {
+        let fake = Fake::default();
+        let settings = |hosts| McpSettings {
+            enabled: true,
+            view_screens: true,
+            send_input: true,
+            run_macros: true,
+            edit_macros: true,
+            hosts,
+            ..Default::default()
+        };
+        let server = Server::new(&fake, settings(Default::default()));
+        // A click that is refused (no picture was shown yet) was not sent.
+        let guarded = json!({"host": "Tower", "x": 1, "y": 1, "only_if_unchanged": true});
+        assert_eq!(call(&server, "click", guarded)["isError"], true);
+        // A key that lost its connection after five of twelve presses.
+        fake.breaks_after.set(Some(5));
+        let broken = call(&server, "press_key", json!({"host": "Tower", "key": "Up", "times": 12}));
+        assert_eq!(broken["isError"], true);
+        // A macro that is run neither joins nor empties the recording.
+        call(&server, "run_macro", json!({"host": "Tower", "macro": "Reboot"}));
+        let saved = call(&server, "save_recording", json!({"host": "Tower", "name": "Five"}));
+        assert_eq!(saved["isError"], false, "{saved}");
+        let stored: Value = serde_json::from_str(&fake.written.borrow()[0].1).unwrap();
+        assert_eq!(stored["steps"].as_array().unwrap().len(), 2, "{stored}");
+        assert_eq!((&stored["steps"][0]["type"], &stored["steps"][0]["count"]), (&json!("repeat"), &json!(5)));
+
+        // A write that fails forgets nothing.
+        call(&server, "press_key", json!({"host": "Tower", "key": "a"}));
+        let taken = call(&server, "save_recording", json!({"host": "Tower", "name": "Reboot"}));
+        assert_eq!(taken["isError"], true, "the name is taken");
+        let kept = call(&server, "save_recording", json!({"host": "Tower", "name": "Kept"}));
+        assert_eq!(kept["isError"], false, "{kept}");
+
+        // Where input may not be sent, none is saved as a macro either.
+        let no_input = crate::modules::HostPermissions { send_input: Some(false), ..Default::default() };
+        let closed = Server::new(&fake, settings([("Tower".to_string(), no_input)].into()));
+        let refused = call(&closed, "save_recording", json!({"host": "Tower", "name": "No"}));
+        assert_eq!(refused["isError"], true);
+        assert!(said(&refused).contains("send_input"), "{refused}");
+    }
+
+    #[test]
+    fn a_screen_of_another_size_is_another_screen() {
+        let fake = Fake::default();
+        let server = acting(&fake, true);
+        call(&server, "screenshot", json!({"host": "Tower"}));
+        // The same bytes, read as a screen turned on its side.
+        for frame in server.shown.borrow_mut().values_mut() {
+            (frame.width, frame.height) = (frame.height, frame.width);
+        }
+        let guarded = json!({"host": "Tower", "x": 5, "y": 5, "only_if_unchanged": true});
+        assert_eq!(call(&server, "click", guarded)["isError"], true);
+        assert!(fake.done.borrow().is_empty());
     }
 
     #[test]

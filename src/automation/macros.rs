@@ -31,7 +31,13 @@ impl VncSession {
     /// A macro that says which screen size it was recorded at is fitted
     /// to this session's screen first.
     pub async fn play_macro(&mut self, m: &Macro) -> Result<()> {
-        let m = &m.fitted(self.width(), self.height());
+        // The screen as it is now: a host may have changed its size since
+        // the connection was made.
+        let (width, height) = {
+            let fb = self.client.framebuffer.read().await;
+            (fb.width, fb.height)
+        };
+        let m = &m.fitted(width, height);
         let mut i = 0;
         while i < m.steps.len() {
             match self.exec_flow(&m.steps[i], &m.subs, 0).await? {
@@ -298,8 +304,17 @@ impl VncSession {
                         .to_rgba8();
                     let deadline = Instant::now() + Duration::from_millis(*timeout_ms);
                     loop {
-                        self.client.request_update(true).await.ok();
-                        self.client.wait_for_update(200).await.ok();
+                        // Never wait past the step's own time; a picture
+                        // that comes later is not in time.
+                        let left = deadline.saturating_duration_since(Instant::now());
+                        // A host that is gone is an error, not a screen
+                        // to compare; one that has nothing new is fine.
+                        self.client.request_update(true).await?;
+                        let wait = left.min(Duration::from_millis(200)).as_millis() as u64;
+                        self.client.wait_for_update(wait.max(1)).await.ok();
+                        if !self.client.is_connected() {
+                            return Err(VncError::ConnectionClosed);
+                        }
                         let alike = {
                             let fb = self.client.framebuffer.read().await;
                             crate::bridge::playback::region_image_matches(
@@ -310,10 +325,11 @@ impl VncSession {
                         if alike {
                             return Ok(None);
                         }
-                        if Instant::now() >= deadline {
+                        let left = deadline.saturating_duration_since(Instant::now());
+                        if left.is_zero() {
                             break;
                         }
-                        tokio::time::sleep(Duration::from_millis(100)).await;
+                        tokio::time::sleep(left.min(Duration::from_millis(100))).await;
                     }
                     let message =
                         format!("Image verify '{label}' failed: not seen within {timeout_ms}ms");

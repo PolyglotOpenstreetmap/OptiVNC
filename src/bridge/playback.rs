@@ -1091,6 +1091,11 @@ pub(crate) fn region_image_matches(
     tolerance: u8,
     match_pct: f32,
 ) -> bool {
+    // A region that is empty or not wholly on the screen shows nothing to
+    // compare: it would be read as black, which a dark reference matches.
+    if w == 0 || h == 0 || x as u32 + w as u32 > fw as u32 || y as u32 + h as u32 > fh as u32 {
+        return false;
+    }
     let current = extract_fb_region(fb, fw, fh, x, y, w, h);
     // Resize current to reference dimensions if they differ (handles scale changes).
     let current = if current.width() != reference.width() || current.height() != reference.height()
@@ -1119,4 +1124,19 @@ pub(crate) fn region_image_matches(
         })
         .count() as u64;
     (matching as f32 / total as f32) >= match_pct
+}
+
+#[cfg(test)]
+mod region_tests {
+    use super::*;
+
+    #[test]
+    fn a_region_off_the_screen_matches_nothing() {
+        let black = vec![0u8; 10 * 10 * 4];
+        let reference = image::RgbaImage::from_pixel(4, 4, image::Rgba([0, 0, 0, 255]));
+        assert!(region_image_matches(&black, 10, 10, 6, 6, 4, 4, &reference, 0, 1.0));
+        assert!(!region_image_matches(&black, 10, 10, 7, 6, 4, 4, &reference, 0, 1.0));
+        assert!(!region_image_matches(&black, 10, 10, 6, 7, 4, 4, &reference, 0, 1.0));
+        assert!(!region_image_matches(&black, 10, 10, 6, 6, 0, 4, &reference, 0, 1.0));
+    }
 }
