@@ -125,10 +125,11 @@ Tower is from then on about the new machine.
 
 With `addresses`, a table is about the machines at those addresses,
 whatever nickname they are saved under; the table's name is then only a
-label. Write each address as `host:port` with the VNC port, as
-`list_hosts` and the host list show it, or as the host alone for every
-port. A saved host with several addresses is covered when any one of them
-is listed.
+label. Write each address as `host:port` with the VNC port, or as the
+host alone for every port. An IPv6 address with a port goes in brackets,
+`"[2001:db8::1]:5900"`; without brackets it is always a host alone. A
+saved host with several addresses is covered when any one of them is
+listed.
 
 **Use `addresses` for every table that hides a host or takes something
 away**, so that the protection stays with the machine.

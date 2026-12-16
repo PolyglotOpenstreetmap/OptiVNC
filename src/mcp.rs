@@ -414,11 +414,11 @@ impl<B: Backend> Server<B> {
         }
     }
 
-    /// A saved host's addresses as host tables name them.
-    fn addresses(host: &HostView) -> Vec<String> {
+    /// A saved host's addresses as host tables go by them.
+    fn addresses(host: &HostView) -> Vec<(String, u16)> {
         host.addresses
             .iter()
-            .map(|address| format!("{}:{}", address.host, address.vnc_port))
+            .map(|address| (address.host.clone(), address.vnc_port))
             .collect()
     }
 
@@ -477,7 +477,14 @@ impl<B: Backend> Server<B> {
                             .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
                 })
         };
-        let by_nickname = |name: &str| self.allowed.hosts.keys().any(|table| table.eq_ignore_ascii_case(name));
+        // Only a table that goes by nickname is about the host of that
+        // name; the name of one with addresses is a label.
+        let by_nickname = |name: &str| {
+            self.allowed
+                .hosts
+                .iter()
+                .any(|(table, host)| host.addresses.is_empty() && table.eq_ignore_ascii_case(name))
+        };
         let mut found = Vec::new();
         for (name, table) in &self.allowed.hosts {
             if !table.addresses.is_empty() {
@@ -2764,6 +2771,15 @@ mod tests {
         );
         assert_eq!(server.unknown_hosts(), ["Gone"]);
         assert_eq!(server.renumbered_hosts(), [("tower (2)".to_string(), "Tower".to_string())]);
+
+        // A table with addresses that merely carries the renamed host's
+        // name is about another machine, and hides nothing of the matter.
+        let labelled = with_tables(
+            &fake,
+            "[mcp.hosts.Tower]\nhidden = true\n\
+             [mcp.hosts.\"tower (2)\"]\naddresses = [\"desk.example.com\"]\nsend_input = false\n",
+        );
+        assert_eq!(labelled.renumbered_hosts(), [("tower (2)".to_string(), "Tower".to_string())]);
 
         fake.unreadable.set(true);
         assert!(server.unknown_hosts().is_empty() && server.renumbered_hosts().is_empty());
