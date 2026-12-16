@@ -263,3 +263,25 @@ that must stay private. `send_input` lets the assistant do on a host
 whatever you could do at its screen, and `read_files` lets it read whatever
 the saved accounts can read. All of them apply to every saved host unless
 you [set them per host](#per-host).
+
+## Extensions
+
+A program built on the OptiVNC library can add tools of its own to this
+server: it implements `optivnc::mcp::Extension` and starts the server with
+`optivnc::mcp::run(vec![Box::new(its_extension)])` in place of `optivnc mcp`.
+`optivnc mcp` itself has no extensions.
+
+A tool of an extension turns its arguments into a list of clicks, typed
+text, key presses and waits for one saved host. The server does the rest as
+for its own input tools:
+
+- it adds `host` and `address` to the tool's arguments, and the picture
+  options where the assistant may look;
+- it offers the tool only with `send_input`, and refuses a call for a host
+  where `send_input` is off;
+- it sends the inputs on one connection, at most 2000 of them, with a wait
+  of at most ten seconds each, and answers with the screen afterwards.
+
+An extension never sees a password or a connection and cannot look at a
+screen, and it cannot replace one of the server's own tools: a tool with
+such a name is left out.

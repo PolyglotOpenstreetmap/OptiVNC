@@ -155,49 +155,7 @@ fn main() -> anyhow::Result<()> {
 
         // ── MCP server for an AI assistant ────────────────────────────────────
         Some(CliCommand::Mcp) => {
-            let folder = gui::settings_folder()
-                .ok_or_else(|| anyhow::anyhow!("This system has no settings folder."))?;
-            let file = folder.join(optivnc::modules::MODULES_FILE);
-            let modules =
-                optivnc::modules::Modules::load(&file).map_err(|error| anyhow::anyhow!(error))?;
-            if !modules.mcp.enabled {
-                anyhow::bail!(
-                    "The MCP server is off. Turn it on with `enabled = true` under `[mcp]` in {}.",
-                    file.display()
-                );
-            }
-            // Macros can only be run or edited where the macro module
-            // itself is on.
-            let mut allowed = modules.mcp.clone();
-            if allowed.wants_macros() && !modules.macros_active() {
-                eprintln!(
-                    "run_macros or edit_macros is set, but the macro module is off or not \
-                     built in: macros are not offered."
-                );
-                allowed.without_macros();
-            }
-            let server = optivnc::mcp::Server::new(optivnc::mcp::Saved::new(folder)?, allowed);
-            // A misspelled nickname would leave its host with the general
-            // permissions, so it is said rather than passed over.
-            for name in server.unknown_hosts() {
-                eprintln!(
-                    "{} has [mcp.hosts.\"{name}\"], but no saved host has that nickname or \
-                     one of its addresses: the table applies to nothing.",
-                    file.display()
-                );
-            }
-            // A host OptiVNC renamed when another took its nickname is no
-            // longer covered by a table that goes by that nickname.
-            for (host, name) in server.renumbered_hosts() {
-                eprintln!(
-                    "{} has [mcp.hosts.\"{name}\"], which does not apply to the saved host \
-                     \"{host}\". If that is the machine the table was written for, give \
-                     the table its `addresses`.",
-                    file.display()
-                );
-            }
-            server.serve(std::io::stdin().lock(), std::io::stdout().lock())?;
-            Ok(())
+            optivnc::mcp::run(Vec::new())
         }
 
         // ── Headless / scripting mode ─────────────────────────────────────────
