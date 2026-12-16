@@ -49,11 +49,12 @@ A change to `modules.toml` applies the next time the server is started.
 
 | `click` | `send_input` | Left, right or double click at a pixel position. |
 | `type_text` | `send_input` | Types text (up to 2000 characters), without pressing Enter. |
-| `press_key` | `send_input` | One key, optionally with modifiers: `Enter`, `F5`, `Ctrl+c`, `Alt+F4`. |
+| `press_key` | `send_input` | One key, optionally with modifiers: `Enter`, `F5`, `Ctrl+c`, `Alt+F4`. With `times` (up to 100) it is pressed that often in one call. |
 | `list_macros` | `run_macros` or `edit_macros` | Names of the macros in the macros folder. |
 | `run_macro` | `run_macros` | Runs one of those macros on a saved host. |
 | `read_macro` | `edit_macros` | Returns one of those macros: its steps and subroutines. |
 | `save_macro` | `edit_macros` | Adds a macro to the macros folder, or replaces one there. |
+| `save_recording` | `edit_macros` and `send_input` | Saves the input sent to a host in this session as a macro. |
 | `list_files` | `read_files` | Lists a remote folder: names, sizes, folders, modification times. |
 | `read_text_file` | `read_files` | Returns the text of a remote file of up to 256 KiB. |
 | `download_file` | `read_files` | Copies a remote file into the exchange folder. |
@@ -74,6 +75,29 @@ blind and only gets a confirmation. Text given to `type_text` is not repeated in
 No tool deletes or renames a file, on the host or on your computer, and
 none changes a setting. The only file a tool can overwrite is a macro in
 the macros folder, with `edit_macros` (see [Macros](#macros)).
+
+## Working on one screen
+
+The server keeps a host's VNC connection open for two minutes after a
+call, so a series of calls signs in once instead of every time. The
+connection is a shared one: other viewers of the host stay connected.
+`keep_connected` under `[mcp]` sets the number of seconds; `0` closes
+the connection after every call.
+
+```toml
+[mcp]
+keep_connected = 600
+```
+
+After `click`, `type_text`, `press_key` and `run_macro` the server waits
+until the screen has stopped changing (at most four seconds) before it
+reads it, and says so in words when nothing changed at all.
+
+`click`, `type_text` and `press_key` take `only_if_unchanged: true`. The
+input is then sent only if the screen still looks as in the last picture
+the assistant was shown of that host; a clock or a blinking cursor does
+not count as a change, another page does. If it changed, or no picture
+was shown yet, nothing is sent. It needs `view_screens` on that host.
 
 ## Per host
 
@@ -239,6 +263,28 @@ Two things to keep in mind before turning `edit_macros` on:
 - A macro the assistant wrote or changed sits in the folder like your own.
   Look at it before you play it yourself.
 
+### From what was done to a macro
+
+With `edit_macros` on, the server remembers the clicks and keys the
+assistant sends to each host (the latest 200). `save_recording` writes
+them as a macro, so a route that was found once, call by call, is one
+`run_macro` call the next time.
+
+- Where the assistant may see the screen, each recorded click is preceded
+  by a check that the spot around it (64×40 pixels) still looks as it did.
+  If it does not within five seconds, the macro stops there instead of
+  clicking something else.
+- Text sent with `type_text` is left out and a comment marks its place,
+  since it may be a password. `with_typed_text: true` stores it.
+- `last` saves only the latest actions. Saving forgets what was saved;
+  macros run in between are not part of a recording.
+
+A macro that says which screen size it was recorded at, as recordings do,
+is fitted to the screen it is played on: positions and checked areas are
+scaled, also by `optivnc play`. The pictures of image checks are compared
+after resizing, which may fail between sizes where text is drawn
+differently; such a check then needs a new picture at that size.
+
 ## What the assistant cannot do
 
 - **See or supply a password.** Connections use the password stored in the
@@ -276,7 +322,9 @@ text, key presses and waits for one saved host. The server does the rest as
 for its own input tools:
 
 - it adds `host` and `address` to the tool's arguments, and the picture
-  options where the assistant may look;
+  options where the assistant may look. Those names are the server's:
+  a tool with a property called `host`, `address`, `changes_only`, `format`
+  or `scale` is left out;
 - it offers the tool only with `send_input`, and refuses a call for a host
   where `send_input` is off;
 - it sends the inputs on one connection, at most 2000 of them, with a wait
