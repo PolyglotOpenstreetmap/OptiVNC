@@ -92,8 +92,15 @@ pub trait Backend {
     fn hosts(&self) -> Result<Vec<HostView>, String>;
     /// Connect to `host:vnc_port` with its stored password, do `action`
     /// if there is one, and return what the screen shows afterwards.
-    fn visit(&self, host: &str, vnc_port: u16, action: Option<&Action>)
-    -> Result<Screen, String>;
+    /// `before` is given the screen as it is right before an action; when
+    /// it refuses, nothing is done.
+    fn visit(
+        &self,
+        host: &str,
+        vnc_port: u16,
+        action: Option<&Action>,
+        before: &mut dyn FnMut(&Screen) -> Result<(), String>,
+    ) -> Result<Screen, String>;
     /// Names of the macros the user put in the macros folder.
     fn macros(&self) -> Result<Vec<String>, String>;
     /// The text of the macro file `name`, a name from [`Self::macros`].
@@ -319,14 +326,37 @@ pub enum Click {
 pub enum Action {
     Click { x: u16, y: u16, kind: Click },
     Type(String),
-    /// A key, as an X11 keysym, with the modifier keys held meanwhile.
-    Key { modifiers: Vec<u32>, key: u32 },
+    /// A key, as an X11 keysym, with the modifier keys held meanwhile,
+    /// pressed `times` times.
+    Key { modifiers: Vec<u32>, key: u32, times: u16 },
     /// A macro from the macros folder, by name.
     Macro(String),
 }
 
 /// The longest text one `type_text` call may send.
 const MAX_TYPED: usize = 2000;
+
+/// The most presses one `press_key` call may ask for.
+const MAX_PRESSES: u64 = 100;
+
+/// The share of a screen's pixels that may differ while it still counts
+/// as the same screen: a clock or a blinking cursor, not another page.
+const SAME_SCREEN: f64 = 0.005;
+
+/// The share of the pixels that differ between two pictures; everything
+/// when they are not the same size.
+fn differing(one: &[u8], other: &[u8]) -> f64 {
+    if one.len() != other.len() || one.is_empty() {
+        return 1.0;
+    }
+    let pixels = one.len() / 4;
+    let changed = one
+        .chunks_exact(4)
+        .zip(other.chunks_exact(4))
+        .filter(|(a, b)| a[..3] != b[..3])
+        .count();
+    changed as f64 / pixels.max(1) as f64
+}
 
 /// A key combination such as `Enter`, `F5`, `a` or `Ctrl+Shift+Tab`:
 /// modifier keysyms and the key's keysym.
@@ -637,6 +667,12 @@ impl<B: Backend> Server<B> {
                         "type": "string",
                         "enum": ["left", "right", "double"],
                         "description": "Defaults to left; double is a left double-click."
+                    },
+                    "only_if_unchanged": {
+                        "type": "boolean",
+                        "description": "Do it only if the screen still looks as in the \
+                            last picture you were shown of this host; otherwise nothing is \
+                            done. Needs view_screens."
                     }
                 }), &["x", "y"]),
                 "annotations": acts,
@@ -646,7 +682,13 @@ impl<B: Backend> Server<B> {
                 "description": format!("Type text on a saved host, as if on its keyboard. \
                     It does not press Enter; use press_key for that.{after}"),
                 "inputSchema": with_host(json!({
-                    "text": { "type": "string", "maxLength": MAX_TYPED }
+                    "text": { "type": "string", "maxLength": MAX_TYPED },
+                    "only_if_unchanged": {
+                        "type": "boolean",
+                        "description": "Do it only if the screen still looks as in the \
+                            last picture you were shown of this host; otherwise nothing is \
+                            done. Needs view_screens."
+                    }
                 }), &["text"]),
                 "annotations": acts,
             }));
@@ -654,9 +696,17 @@ impl<B: Backend> Server<B> {
                 "name": "press_key",
                 "description": format!("Press one key on a saved host, optionally with \
                     modifiers: \"Enter\", \"Escape\", \"F5\", \"Down\", \"a\", \
-                    \"Ctrl+c\", \"Alt+F4\".{after}"),
+                    \"Ctrl+c\", \"Alt+F4\". With \"times\" the key is pressed that \
+                    often in one call.{after}"),
                 "inputSchema": with_host(json!({
-                    "key": { "type": "string" }
+                    "key": { "type": "string" },
+                    "times": { "type": "integer", "minimum": 1, "maximum": MAX_PRESSES },
+                    "only_if_unchanged": {
+                        "type": "boolean",
+                        "description": "Do it only if the screen still looks as in the \
+                            last picture you were shown of this host; otherwise nothing is \
+                            done. Needs view_screens."
+                    }
                 }), &["key"]),
                 "annotations": acts,
             }));
@@ -1006,7 +1056,19 @@ impl<B: Backend> Server<B> {
             "press_key" => {
                 let spelled = word("key").ok_or("Give the \"key\" to press.")?;
                 let (modifiers, key) = parse_keys(spelled)?;
-                Ok((Action::Key { modifiers, key }, format!("Pressed {}", spelled.trim())))
+                let times = match arguments.get("times") {
+                    None => 1,
+                    Some(times) => times
+                        .as_u64()
+                        .filter(|times| (1..=MAX_PRESSES).contains(times))
+                        .ok_or_else(|| format!("\"times\" must be from 1 to {MAX_PRESSES}."))?
+                        as u16,
+                };
+                let how_often = if times == 1 { String::new() } else { format!(" {times} times") };
+                Ok((
+                    Action::Key { modifiers, key, times },
+                    format!("Pressed {}{how_often}", spelled.trim()),
+                ))
             }
             _ => {
                 let name = word("macro").map(str::trim).filter(|name| !name.is_empty())
@@ -1028,8 +1090,48 @@ impl<B: Backend> Server<B> {
             action = Action::Macro(found);
         }
         let view = ViewOptions::parse(arguments)?;
-        let (shown, at, on) = self.screen(tool, arguments, Some(&action))?;
-        let mut content = vec![text(format!("{done} on {at}."))];
+        let guarded = match arguments.get("only_if_unchanged") {
+            None => false,
+            Some(Value::Bool(wanted)) => *wanted,
+            Some(_) => return Err("\"only_if_unchanged\" must be true or false.".into()),
+        };
+        let (host, address) = self.pick(tool, arguments)?;
+        let at = format!("{} ({}:{})", host.nickname, address.host, address.vnc_port);
+        let on = self.on(&host);
+        if guarded && !on.view_screens {
+            return Err(format!(
+                "\"only_if_unchanged\" compares with a picture, and looking at screens is \
+                 turned off on \"{}\".",
+                host.nickname
+            ));
+        }
+        let mut was: Option<Vec<u8>> = None;
+        let mut before = |now: &Screen| -> Result<(), String> {
+            if guarded {
+                let shown = self.shown.borrow();
+                let last = shown.get(&at).ok_or(
+                    "No picture of this screen was shown yet. Take a screenshot first; \
+                     nothing was done.",
+                )?;
+                if differing(&last.rgba, &now.rgba) > SAME_SCREEN {
+                    return Err(
+                        "The screen is no longer as in the last picture. Nothing was done; \
+                         take a screenshot and decide again."
+                            .into(),
+                    );
+                }
+            }
+            was = Some(now.rgba.clone());
+            Ok(())
+        };
+        let shown =
+            self.backend
+                .visit(&address.host, address.vnc_port, Some(&action), &mut before)?;
+        // Said in words, so a look at the picture is not needed to know
+        // that a press did nothing.
+        let unchanged = on.view_screens && was.is_some_and(|was| differing(&was, &shown.rgba) == 0.0);
+        let dead = if unchanged { " The screen did not change." } else { "" };
+        let mut content = vec![text(format!("{done} on {at}.{dead}"))];
         if on.view_screens {
             content.extend(self.show(&at, &shown, view)?);
         }
@@ -1194,7 +1296,7 @@ impl<B: Backend> Server<B> {
         let (host, address) = self.pick(tool, arguments)?;
         let shown = self
             .backend
-            .visit(&address.host, address.vnc_port, action)?;
+            .visit(&address.host, address.vnc_port, action, &mut |_| Ok(()))?;
         Ok((
             shown,
             format!("{} ({}:{})", host.nickname, address.host, address.vnc_port),
@@ -1358,7 +1460,27 @@ impl eframe::Storage for StoredSettings {
 pub struct Saved {
     folder: std::path::PathBuf,
     runtime: tokio::runtime::Runtime,
+    /// How long a connection is kept for the next call.
+    keep: std::time::Duration,
+    /// Connections kept open, by `host:port`, with when each was last used.
+    kept: Kept,
 }
+
+type Kept = std::sync::Arc<
+    std::sync::Mutex<
+        std::collections::HashMap<String, (crate::automation::VncSession, std::time::Instant)>,
+    >,
+>;
+
+/// How long a connection is kept for the next call unless the settings
+/// say otherwise.
+pub const KEEP_CONNECTED: std::time::Duration = std::time::Duration::from_secs(120);
+/// The shortest and longest wait for a screen to come to rest after input.
+const SETTLE_AT_MOST: std::time::Duration = std::time::Duration::from_secs(4);
+/// How long a screen has to stay as it is to count as at rest.
+const QUIET: u64 = 300;
+/// The pause between the presses of a repeated key.
+const BETWEEN_PRESSES: std::time::Duration = std::time::Duration::from_millis(120);
 
 /// How long a host gets to connect and send its first picture.
 const SCREEN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(40);
@@ -1455,7 +1577,69 @@ impl Saved {
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .enable_all()
             .build()?;
-        Ok(Self { folder, runtime })
+        Ok(Self {
+            folder,
+            runtime,
+            keep: KEEP_CONNECTED,
+            kept: Default::default(),
+        })
+    }
+
+    /// Keep a host's connection open this long after a call, so the next
+    /// call need not connect and sign in again. Zero closes it each time.
+    pub fn keeping(mut self, keep: std::time::Duration) -> Self {
+        self.keep = keep;
+        if !keep.is_zero() {
+            // Close what was not used again, also while no call comes.
+            let kept = std::sync::Arc::downgrade(&self.kept);
+            self.runtime.spawn(async move {
+                loop {
+                    tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                    let Some(kept) = kept.upgrade() else { break };
+                    let expired: Vec<_> = {
+                        let mut kept = kept.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                        let old: Vec<String> = kept
+                            .iter()
+                            .filter(|(_, (_, used))| used.elapsed() >= keep)
+                            .map(|(at, _)| at.clone())
+                            .collect();
+                        old.iter().filter_map(|at| kept.remove(at)).collect()
+                    };
+                    drop(expired);
+                }
+            });
+        }
+        self
+    }
+
+    /// The connection kept for `at`, if it is still good.
+    fn kept(&self, at: &str) -> Option<crate::automation::VncSession> {
+        let (session, used) = self
+            .kept
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(at)?;
+        (used.elapsed() < self.keep && session.client.is_connected()).then_some(session)
+    }
+
+    /// Ask for what changed and wait until nothing more arrives for a
+    /// moment, at least `at_least` and at most [`SETTLE_AT_MOST`].
+    async fn settle(session: &crate::automation::VncSession, at_least: std::time::Duration) {
+        let started = std::time::Instant::now();
+        loop {
+            let seen = session.client.update_count();
+            if session.client.request_update(true).await.is_err() {
+                return;
+            }
+            let quiet = session.client.wait_for_update_after(seen, QUIET).await.is_err();
+            let waited = started.elapsed();
+            if !session.client.is_connected() || waited >= SETTLE_AT_MOST {
+                return;
+            }
+            if quiet && waited >= at_least {
+                return;
+            }
+        }
     }
 
     fn macros_folder(&self) -> std::path::PathBuf {
@@ -1523,8 +1707,24 @@ impl Saved {
                 }
             }
             Action::Type(typed) => session.type_text(typed).await,
-            Action::Key { modifiers, key } if modifiers.is_empty() => session.key_press(*key).await,
-            Action::Key { modifiers, key } => session.key_combo(modifiers, *key).await,
+            Action::Key { modifiers, key, times } => {
+                let mut sent = Ok(());
+                for press in 0..*times {
+                    if press > 0 {
+                        tokio::time::sleep(BETWEEN_PRESSES).await;
+                    }
+                    sent = if modifiers.is_empty() {
+                        session.key_press(*key).await
+                    } else {
+                        session.key_combo(modifiers, *key).await
+                    };
+                    if let Err(error) = &sent {
+                        // How far it got matters when a value is being set.
+                        return Err(format!("{error} ({press} of {times} presses were sent)"));
+                    }
+                }
+                sent
+            }
             Action::Macro(name) => return self.play(session, name).await,
         };
         sent.map_err(|error| error.to_string())
@@ -1783,6 +1983,7 @@ impl Backend for Saved {
         host: &str,
         vnc_port: u16,
         action: Option<&Action>,
+        before: &mut dyn FnMut(&Screen) -> Result<(), String>,
     ) -> Result<Screen, String> {
         let at = format!("{host}:{vnc_port}");
         let stored = keyring::Entry::new("optivnc", &at)
@@ -1801,34 +2002,55 @@ impl Backend for Saved {
             Some(Action::Macro(_)) => MACRO_TIMEOUT,
             _ => SCREEN_TIMEOUT,
         };
+        let kept = self.kept(&at);
+        let picture = |session: &crate::automation::VncSession, data: Vec<u8>| Screen {
+            name: session.name().to_string(),
+            width: session.width(),
+            height: session.height(),
+            rgba: data,
+        };
         self.runtime.block_on(async {
             let look = async {
-                #[allow(unused_mut)]
-                let mut session = crate::automation::VncSession::connect_with_policy(
-                    host,
-                    vnc_port,
-                    password.as_deref(),
-                    policy,
-                )
-                .await
-                .map_err(|error| format!("Could not connect to {at}: {error}"))?;
+                let mut session = match kept {
+                    // What happened on the screen since the last call.
+                    Some(session) => {
+                        Self::settle(&session, std::time::Duration::ZERO).await;
+                        session.client.is_connected().then_some(session)
+                    }
+                    None => None,
+                };
+                if session.is_none() {
+                    session = Some(
+                        crate::automation::VncSession::connect_with_policy(
+                            host,
+                            vnc_port,
+                            password.as_deref(),
+                            policy,
+                        )
+                        .await
+                        .map_err(|error| format!("Could not connect to {at}: {error}"))?,
+                    );
+                }
+                let mut session = session.expect("connected above");
                 if let Some(action) = action {
+                    before(&picture(&session, session.screenshot().await.data))?;
                     self.perform(&mut session, action)
                         .await
                         .map_err(|error| format!("On {at}: {error}"))?;
-                    // Give the host a moment to react, then fetch what
-                    // changed. A host that sends nothing new is fine.
-                    tokio::time::sleep(SETTLE).await;
-                    let _ = session.refresh().await;
+                    // Give the host a moment to react, then wait until its
+                    // screen is at rest. A host that sends nothing new is fine.
+                    Self::settle(&session, SETTLE).await;
                 }
-                let picture = session.screenshot().await;
-                Ok(Screen {
-                    name: session.name().to_string(),
-                    width: picture.width,
-                    height: picture.height,
-                    rgba: picture.data,
-                })
+                let shown = picture(&session, session.screenshot().await.data);
+                if !self.keep.is_zero() && session.client.is_connected() {
+                    self.kept
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .insert(at.clone(), (session, std::time::Instant::now()));
+                }
+                Ok(shown)
             };
+            // A call that fails or runs out of time drops its connection.
             tokio::time::timeout(patience, look)
                 .await
                 .unwrap_or_else(|_| Err(format!("{at} did not finish in time.")))
@@ -1847,6 +2069,8 @@ mod tests {
         looked_at: RefCell<Vec<(String, u16)>>,
         done: RefCell<Vec<Action>>,
         file_jobs: RefCell<Vec<(FileTarget, FileJob)>>,
+        /// What the next action paints on the screen.
+        reacts: std::cell::Cell<Option<Area>>,
         /// Nicknames of saved hosts besides Tower and Desk.
         more_hosts: RefCell<Vec<String>>,
         /// Whether the saved hosts cannot be read.
@@ -1945,7 +2169,7 @@ mod tests {
             "click",
             json!({"host": "Tower", "x": 605, "y": 405, "changes_only": true}),
         );
-        assert_eq!(texts(&clicked)[0], "Clicked (605,405) on Tower (relay.example.com:50306).");
+        assert_eq!(texts(&clicked)[0], "Clicked (605,405) on Tower (relay.example.com:50306). The screen did not change.");
         assert_eq!(texts(&clicked)[2], "Area 1: left 592, top 400, 32×16 pixels.");
 
         // Each address of a host has its own history.
@@ -2250,13 +2474,23 @@ mod tests {
             host: &str,
             vnc_port: u16,
             action: Option<&Action>,
+            before: &mut dyn FnMut(&Screen) -> Result<(), String>,
         ) -> Result<Screen, String> {
             self.looked_at.borrow_mut().push((host.into(), vnc_port));
-            if let Some(action) = action {
-                self.done.borrow_mut().push(action.clone());
-            }
             if host == "desk.example.com" {
                 return Err("No password is stored for desk.example.com:5900.".into());
+            }
+            if let Some(action) = action {
+                before(&Screen {
+                    name: "tower desktop".into(),
+                    width: 800,
+                    height: 480,
+                    rgba: self.screen_now(),
+                })?;
+                self.done.borrow_mut().push(action.clone());
+                if let Some(area) = self.reacts.take() {
+                    self.painted.borrow_mut().push(area);
+                }
             }
             Ok(Screen {
                 name: "tower desktop".into(),
@@ -2265,6 +2499,67 @@ mod tests {
                 rgba: self.screen_now(),
             })
         }
+    }
+
+    #[test]
+    fn a_key_can_be_pressed_many_times_in_one_call() {
+        let fake = Fake::default();
+        let server = acting(&fake, false);
+        let pressed = call(&server, "press_key", json!({"host": "Tower", "key": "Up", "times": 12}));
+        assert!(pressed["content"][0]["text"].as_str().unwrap().starts_with("Pressed Up 12 times"));
+        assert!(matches!(fake.done.borrow()[..], [Action::Key { times: 12, .. }]));
+        for times in [json!(0), json!(101), json!("3"), json!(1.5)] {
+            let refused = call(&server, "press_key", json!({"host": "Tower", "key": "Up", "times": times}));
+            assert_eq!(refused["isError"], true, "{times}");
+        }
+        assert_eq!(fake.done.borrow().len(), 1, "a refused call presses nothing");
+    }
+
+    #[test]
+    fn guarded_input_is_refused_once_the_screen_is_another() {
+        let fake = Fake::default();
+        let server = acting(&fake, true);
+        let guarded = json!({"host": "Tower", "x": 5, "y": 5, "only_if_unchanged": true});
+        let unseen = call(&server, "click", guarded.clone());
+        assert_eq!(unseen["isError"], true, "no picture to compare with yet");
+        call(&server, "screenshot", json!({"host": "Tower"}));
+        // A ticking clock is still the same screen.
+        fake.painted.borrow_mut().push(Area { x: 700, y: 0, width: 40, height: 20 });
+        let clicked = call(&server, "click", guarded.clone());
+        assert_ne!(clicked["isError"], true, "{clicked}");
+        assert_eq!(fake.done.borrow().len(), 1);
+        // Another page is not.
+        fake.painted.borrow_mut().push(Area { x: 0, y: 100, width: 400, height: 300 });
+        let refused = call(&server, "click", guarded);
+        assert_eq!(refused["isError"], true);
+        assert!(refused["content"][0]["text"].as_str().unwrap().contains("Nothing was done"));
+        assert_eq!(fake.done.borrow().len(), 1, "the click was not sent");
+        // Without the guard the same click goes through.
+        call(&server, "click", json!({"host": "Tower", "x": 5, "y": 5}));
+        assert_eq!(fake.done.borrow().len(), 2);
+        // The guard compares pictures, so it needs permission to look.
+        let blind = acting(&fake, false);
+        let refused = call(&blind, "press_key", json!({"host": "Tower", "key": "a", "only_if_unchanged": true}));
+        assert_eq!(refused["isError"], true);
+        assert_eq!(fake.done.borrow().len(), 2);
+    }
+
+    #[test]
+    fn input_that_changes_nothing_is_said_in_words() {
+        let fake = Fake::default();
+        let server = acting(&fake, true);
+        let texts = |answer: &Value| -> Vec<String> {
+            answer["content"].as_array().unwrap().iter()
+                .filter_map(|part| part["text"].as_str().map(str::to_string)).collect()
+        };
+        let dead = call(&server, "press_key", json!({"host": "Tower", "key": "a"}));
+        assert!(texts(&dead)[0].ends_with(". The screen did not change."), "{dead}");
+        fake.reacts.set(Some(Area { x: 10, y: 10, width: 50, height: 50 }));
+        let live = call(&server, "press_key", json!({"host": "Tower", "key": "a"}));
+        assert!(!texts(&live)[0].contains("did not change"));
+        let blind = acting(&fake, false);
+        let unseen = call(&blind, "press_key", json!({"host": "Tower", "key": "a"}));
+        assert!(!texts(&unseen)[0].contains("did not change"), "nothing about a screen it may not see");
     }
 
     fn server(fake: &Fake, view_screens: bool) -> Server<&Fake> {
@@ -2303,11 +2598,11 @@ mod tests {
         let server = acting(&fake, true);
         let clicked = call(&server, "click", json!({"host": "Tower", "x": 10, "y": 20}));
         assert_eq!(clicked["isError"], false);
-        assert_eq!(said(&clicked), "Clicked (10,20) on Tower (relay.example.com:50306).");
+        assert_eq!(said(&clicked), "Clicked (10,20) on Tower (relay.example.com:50306). The screen did not change.");
         assert_eq!(pictures(&clicked).len(), 1, "the screen afterwards");
         call(&server, "click", json!({"host": "Tower", "x": 1, "y": 2, "button": "double"}));
         let typed = call(&server, "type_text", json!({"host": "Tower", "text": "s3cret"}));
-        assert_eq!(said(&typed), "Typed 6 character(s) on Tower (relay.example.com:50306).");
+        assert_eq!(said(&typed), "Typed 6 character(s) on Tower (relay.example.com:50306). The screen did not change.");
         assert!(!typed.to_string().contains("s3cret"), "typed text is not echoed");
         call(&server, "press_key", json!({"host": "Tower", "key": "Enter"}));
         call(&server, "press_key", json!({"host": "Tower", "key": "ctrl+Shift+F5", "address": "10.1.2.3:5900"}));
@@ -2317,8 +2612,8 @@ mod tests {
                 Action::Click { x: 10, y: 20, kind: Click::Left },
                 Action::Click { x: 1, y: 2, kind: Click::Double },
                 Action::Type("s3cret".into()),
-                Action::Key { modifiers: vec![], key: k::RETURN },
-                Action::Key { modifiers: vec![k::CTRL_L, k::SHIFT_L], key: k::F5 },
+                Action::Key { modifiers: vec![], key: k::RETURN, times: 1 },
+                Action::Key { modifiers: vec![k::CTRL_L, k::SHIFT_L], key: k::F5, times: 1 },
             ]
         );
         assert_eq!(fake.looked_at.borrow()[4], ("10.1.2.3".to_string(), 5900));

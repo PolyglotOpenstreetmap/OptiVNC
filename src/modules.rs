@@ -55,6 +55,11 @@ pub struct McpSettings {
     /// files are never replaced.
     #[serde(default)]
     pub write_files: bool,
+    /// How many seconds a host's VNC connection is kept open after a
+    /// call, so the next call need not sign in again. 120 when not given;
+    /// 0 closes it after every call.
+    #[serde(default)]
+    pub keep_connected: Option<u64>,
     /// Exceptions for single saved hosts, by nickname: `[mcp.hosts.<name>]`.
     #[serde(default)]
     pub hosts: std::collections::BTreeMap<String, HostPermissions>,

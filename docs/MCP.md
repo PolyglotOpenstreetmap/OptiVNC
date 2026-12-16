@@ -49,7 +49,7 @@ A change to `modules.toml` applies the next time the server is started.
 
 | `click` | `send_input` | Left, right or double click at a pixel position. |
 | `type_text` | `send_input` | Types text (up to 2000 characters), without pressing Enter. |
-| `press_key` | `send_input` | One key, optionally with modifiers: `Enter`, `F5`, `Ctrl+c`, `Alt+F4`. |
+| `press_key` | `send_input` | One key, optionally with modifiers: `Enter`, `F5`, `Ctrl+c`, `Alt+F4`. With `times` (up to 100) it is pressed that often in one call. |
 | `list_macros` | `run_macros` or `edit_macros` | Names of the macros in the macros folder. |
 | `run_macro` | `run_macros` | Runs one of those macros on a saved host. |
 | `read_macro` | `edit_macros` | Returns one of those macros: its steps and subroutines. |
@@ -74,6 +74,29 @@ blind and only gets a confirmation. Text given to `type_text` is not repeated in
 No tool deletes or renames a file, on the host or on your computer, and
 none changes a setting. The only file a tool can overwrite is a macro in
 the macros folder, with `edit_macros` (see [Macros](#macros)).
+
+## Working on one screen
+
+The server keeps a host's VNC connection open for two minutes after a
+call, so a series of calls signs in once instead of every time. The
+connection is a shared one: other viewers of the host stay connected.
+`keep_connected` under `[mcp]` sets the number of seconds; `0` closes
+the connection after every call.
+
+```toml
+[mcp]
+keep_connected = 600
+```
+
+After `click`, `type_text`, `press_key` and `run_macro` the server waits
+until the screen has stopped changing (at most four seconds) before it
+reads it, and says so in words when nothing changed at all.
+
+`click`, `type_text` and `press_key` take `only_if_unchanged: true`. The
+input is then sent only if the screen still looks as in the last picture
+the assistant was shown of that host; a clock or a blinking cursor does
+not count as a change, another page does. If it changed, or no picture
+was shown yet, nothing is sent. It needs `view_screens` on that host.
 
 ## Per host
 
