@@ -94,12 +94,14 @@ read_files = true            # and reading files only there
 view_screens = false         # this screen stays private
 
 [mcp.hosts.Safe]
+addresses = ["10.1.2.3:5900"]   # this machine, whatever it is called
 hidden = true                # the assistant never learns this host exists
 ```
 
 - The keys are `view_screens`, `send_input`, `run_macros`, `read_files`
-  and `write_files`, each `true` or `false`, and `hidden`. `enabled` and
-  `edit_macros` are not about a host and belong in `[mcp]` only.
+  and `write_files`, each `true` or `false`, then `hidden` and
+  `addresses`. `enabled` and `edit_macros` are not about a host and belong
+  in `[mcp]` only.
 - A table can allow more than `[mcp]` does as well as less. So you can
   leave everything off in `[mcp]` and allow things on a few hosts, or
   allow things everywhere and take them away on a few.
@@ -109,12 +111,44 @@ hidden = true                # the assistant never learns this host exists
   the other hosts a call is refused before the host is contacted, with a
   message naming the key. Once there is any host table, `list_hosts` also
   says for each host what is allowed on it.
-- The nickname is the one shown in OptiVNC; upper and lower case do not
-  matter. A table whose nickname no saved host has applies to nothing, and
-  the server says so on standard error when it starts, because a
-  misspelled nickname leaves its host with the general permissions. If you
-  rename a host, rename its table too.
 - Two hosts saved under the same nickname share one table.
+
+### Which host a table is about
+
+Without `addresses`, a table is about the host saved under the table's
+name: the nickname shown in OptiVNC, where upper and lower case do not
+matter. That is easy to write, but it follows the name, not the machine.
+If you rename the host, the table no longer applies to it. OptiVNC can
+also rename a host itself: when you save another machine under a nickname
+that is taken, the first one may become "Tower (2)", and the table called
+Tower is from then on about the new machine.
+
+With `addresses`, a table is about the machines at those addresses,
+whatever nickname they are saved under; the table's name is then only a
+label. Write each address as `host:port` with the VNC port, or as the
+host alone for every port. An IPv6 address with a port goes in brackets,
+`"[2001:db8::1]:5900"`; without brackets it is always a host alone. A
+saved host with several addresses is covered when any one of them is
+listed.
+
+**Use `addresses` for every table that hides a host or takes something
+away**, so that the protection stays with the machine.
+
+When several tables are about one host, a table that takes a permission
+away wins over one that gives it, and the host is hidden if any of them
+hides it.
+
+When it starts, the server checks the tables against the saved hosts and
+says on standard error:
+
+- which tables are about no saved host, because a misspelled nickname or
+  address leaves its host with the general permissions;
+- which saved hosts are named like a table followed by a number, such as
+  "Tower (2)" next to a table called Tower, because that host may be the
+  machine the table was written for.
+
+Whether you get to see these messages depends on your assistant's host
+program; running `optivnc mcp` once in a terminal shows them.
 
 ## Files
 

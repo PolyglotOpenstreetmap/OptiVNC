@@ -69,6 +69,13 @@ pub struct HostPermissions {
     /// no tool reaches it.
     #[serde(default)]
     pub hidden: bool,
+    /// The machines the table is about, as `host:vnc_port` or just `host`;
+    /// an IPv6 address with a port as `[address]:vnc_port`.
+    /// With addresses the table follows those machines whatever nickname
+    /// they are saved under, and its own name is only a label. Without,
+    /// it is about the host saved under the table's name.
+    #[serde(default)]
+    pub addresses: Vec<String>,
     pub view_screens: Option<bool>,
     pub send_input: Option<bool>,
     pub run_macros: Option<bool>,
@@ -76,37 +83,114 @@ pub struct HostPermissions {
     pub write_files: Option<bool>,
 }
 
-impl McpSettings {
-    /// The exceptions for the saved host `nickname`: the table spelled
-    /// exactly so, or else one that differs only in case.
-    fn exceptions(&self, nickname: &str) -> Option<&HostPermissions> {
-        self.hosts.get(nickname).or_else(|| {
-            self.hosts
-                .iter()
-                .find_map(|(name, host)| name.eq_ignore_ascii_case(nickname).then_some(host))
+/// An entry of `addresses` as the host and, if one is given, the port:
+/// `host`, `host:port`, an IPv6 address alone, or `[IPv6]` and
+/// `[IPv6]:port`. An IPv6 address without brackets is always a host
+/// alone, so its last group is never taken for a port.
+fn listed_address(entry: &str) -> (&str, Option<u16>) {
+    let entry = entry.trim();
+    if let Some((host, rest)) = entry.strip_prefix('[').and_then(|rest| rest.split_once(']')) {
+        return match rest.strip_prefix(':').map(str::parse) {
+            Some(Ok(port)) => (host, Some(port)),
+            // "[host]" alone; anything else after it names no address.
+            None if rest.is_empty() => (host, None),
+            _ => (entry, None),
+        };
+    }
+    if entry.parse::<std::net::Ipv6Addr>().is_ok() {
+        return (entry, None);
+    }
+    match entry.rsplit_once(':') {
+        Some((host, port)) if !host.contains(':') => match port.parse() {
+            Ok(port) => (host, Some(port)),
+            Err(_) => (entry, None),
+        },
+        _ => (entry, None),
+    }
+}
+
+/// Whether two host names are the same: the same IP address however it
+/// is written, or the same name apart from case.
+fn same_host(one: &str, other: &str) -> bool {
+    let bare = |host: &str| -> String {
+        let host = host.trim();
+        host.strip_prefix('[')
+            .and_then(|host| host.strip_suffix(']'))
+            .unwrap_or(host)
+            .to_string()
+    };
+    let (one, other) = (bare(one), bare(other));
+    match (one.parse::<std::net::IpAddr>(), other.parse::<std::net::IpAddr>()) {
+        (Ok(one), Ok(other)) => one == other,
+        _ => one.eq_ignore_ascii_case(&other),
+    }
+}
+
+impl HostPermissions {
+    /// Whether the table lists one of `addresses`, each a host and its
+    /// VNC port. A listed address without a port stands for every port of
+    /// that host.
+    pub fn has_address_of(&self, addresses: &[(String, u16)]) -> bool {
+        self.addresses.iter().map(|entry| listed_address(entry)).any(|(listed, port)| {
+            addresses.iter().any(|(host, vnc_port)| {
+                same_host(listed, host) && port.is_none_or(|port| port == *vnc_port)
+            })
         })
     }
+}
 
-    /// Whether the saved host `nickname` is kept from the assistant.
-    pub fn hides(&self, nickname: &str) -> bool {
-        self.exceptions(nickname).is_some_and(|host| host.hidden)
+impl McpSettings {
+    /// The tables about a saved host, given its nickname and its addresses
+    /// (host and VNC port): every table that lists one of its addresses,
+    /// and of those without addresses the one named exactly like the host,
+    /// or else one whose name differs only in case.
+    fn exceptions(&self, nickname: &str, addresses: &[(String, u16)]) -> Vec<&HostPermissions> {
+        let named = |exactly: bool| {
+            self.hosts.iter().find_map(|(name, host)| {
+                let same = if exactly {
+                    name == nickname
+                } else {
+                    name.eq_ignore_ascii_case(nickname)
+                };
+                (same && host.addresses.is_empty()).then_some(host)
+            })
+        };
+        let mut found: Vec<&HostPermissions> = self
+            .hosts
+            .values()
+            .filter(|host| host.has_address_of(addresses))
+            .collect();
+        found.extend(named(true).or_else(|| named(false)));
+        found
     }
 
-    /// What the assistant may do on the saved host `nickname`: `[mcp]`
-    /// with that host's exceptions applied.
-    pub fn on_host(&self, nickname: &str) -> Self {
-        let mut on = Self {
-            hosts: Default::default(),
-            ..self.clone()
+    /// Whether the saved host is kept from the assistant.
+    pub fn hides(&self, nickname: &str, addresses: &[(String, u16)]) -> bool {
+        self.exceptions(nickname, addresses).iter().any(|host| host.hidden)
+    }
+
+    /// What the assistant may do on a saved host: `[mcp]` with that host's
+    /// exceptions applied. Where several tables are about the host, one
+    /// that takes a permission away wins over one that gives it.
+    pub fn on_host(&self, nickname: &str, addresses: &[(String, u16)]) -> Self {
+        let tables = self.exceptions(nickname, addresses);
+        let decide = |general: bool, key: fn(&HostPermissions) -> Option<bool>| {
+            let said: Vec<bool> = tables.iter().filter_map(|host| key(host)).collect();
+            if said.is_empty() {
+                general
+            } else {
+                said.iter().all(|allowed| *allowed)
+            }
         };
-        if let Some(host) = self.exceptions(nickname) {
-            on.view_screens = host.view_screens.unwrap_or(on.view_screens);
-            on.send_input = host.send_input.unwrap_or(on.send_input);
-            on.run_macros = host.run_macros.unwrap_or(on.run_macros);
-            on.read_files = host.read_files.unwrap_or(on.read_files);
-            on.write_files = host.write_files.unwrap_or(on.write_files);
+        Self {
+            hosts: Default::default(),
+            view_screens: decide(self.view_screens, |host| host.view_screens),
+            send_input: decide(self.send_input, |host| host.send_input),
+            run_macros: decide(self.run_macros, |host| host.run_macros),
+            read_files: decide(self.read_files, |host| host.read_files),
+            write_files: decide(self.write_files, |host| host.write_files),
+            ..self.clone()
         }
-        on
     }
 
     /// What the assistant may do on at least one host: the tools to offer.
@@ -225,13 +309,13 @@ mod tests {
         )
         .unwrap()
         .mcp;
-        let tower = mcp.on_host("tower");
+        let tower = mcp.on_host("tower", &[]);
         assert!(tower.view_screens && !tower.send_input && !tower.read_files);
-        let kerk = mcp.on_host("Kerk Noord");
+        let kerk = mcp.on_host("Kerk Noord", &[]);
         assert!(!kerk.view_screens && kerk.send_input && kerk.read_files);
-        let other = mcp.on_host("Desk");
+        let other = mcp.on_host("Desk", &[]);
         assert!(other.view_screens && other.send_input && !other.read_files);
-        assert!(mcp.hides("Safe") && mcp.hides("SAFE") && !mcp.hides("Tower"));
+        assert!(mcp.hides("Safe", &[]) && mcp.hides("SAFE", &[]) && !mcp.hides("Tower", &[]));
 
         let any = mcp.anywhere();
         assert!(any.view_screens && any.send_input && any.read_files);
@@ -246,8 +330,66 @@ mod tests {
         )
         .unwrap()
         .mcp;
-        assert!(mcp.on_host("Tower").view_screens && !mcp.on_host("Tower").send_input);
-        assert!(mcp.on_host("tower").send_input && !mcp.on_host("tower").view_screens);
+        assert!(mcp.on_host("Tower", &[]).view_screens && !mcp.on_host("Tower", &[]).send_input);
+        assert!(mcp.on_host("tower", &[]).send_input && !mcp.on_host("tower", &[]).view_screens);
+    }
+
+    /// A table with addresses follows the machine, not the nickname.
+    #[test]
+    fn a_table_with_addresses_follows_the_machine_under_any_nickname() {
+        let mcp = Modules::parse(
+            "[mcp]\nenabled = true\nview_screens = true\nsend_input = true\n\
+             [mcp.hosts.Safe]\naddresses = [\"10.1.2.3:5900\"]\nhidden = true\n\
+             [mcp.hosts.Testbox]\naddresses = [\"Test.example.com\"]\nread_files = true\n\
+             [mcp.hosts.Quiet]\naddresses = [\"test.example.com:5901\"]\nsend_input = false\n\
+             read_files = false\n",
+        )
+        .unwrap()
+        .mcp;
+        let at = |host: &str, port: u16| vec![(host.to_string(), port)];
+        // The machine, saved under another nickname, and as a second address.
+        assert!(mcp.hides("Safe (2)", &at("10.1.2.3", 5900)));
+        assert!(mcp.hides("Other", &[("a.example.com".to_string(), 5900), ("10.1.2.3".into(), 5900)]));
+        // Another machine that took the nickname, or sits on another port.
+        assert!(!mcp.hides("Safe", &at("10.9.9.9", 5900)));
+        assert!(!mcp.hides("Safe", &at("10.1.2.3", 5901)));
+        assert!(!mcp.on_host("Testbox", &at("10.9.9.9", 5900)).read_files);
+
+        // Without a port every port of the host is meant.
+        let test = mcp.on_host("Anything", &at("test.example.com", 5900));
+        assert!(test.read_files && test.send_input);
+        // Two tables about one machine: the one that takes away wins.
+        let both = mcp.on_host("Anything", &at("test.example.com", 5901));
+        assert!(!both.read_files && !both.send_input && both.view_screens);
+    }
+
+    /// An IPv6 address without brackets is a host alone: its last group
+    /// is not a port, so it never means another host on that port.
+    #[test]
+    fn listed_ipv6_addresses_are_not_mistaken_for_a_host_and_port() {
+        let table = |entry: &str| HostPermissions {
+            addresses: vec![entry.to_string()],
+            ..Default::default()
+        };
+        let has = |entry: &str, host: &str, port: u16| table(entry).has_address_of(&[(host.to_string(), port)]);
+
+        assert!(has("2001:db8::1:5900", "2001:db8::1:5900", 5901), "the host, on any port");
+        assert!(!has("2001:db8::1:5900", "2001:db8::1", 5900), "not another host on port 5900");
+        assert!(has("[2001:db8::1]:5900", "2001:db8::1", 5900));
+        assert!(!has("[2001:db8::1]:5900", "2001:db8::1", 5901));
+        assert!(!has("[2001:db8::1]:5900", "2001:db8::1:5900", 5900));
+        assert!(has("[2001:db8::1]", "2001:db8::1", 5901));
+        // The same address written another way, or saved in brackets.
+        assert!(has("[2001:DB8:0:0::1]:5900", "2001:db8::1", 5900));
+        assert!(has("2001:db8::1", "[2001:db8::1]", 5900));
+
+        assert!(has("Tower.example.com:5900", "tower.example.com", 5900));
+        assert!(!has("tower.example.com:5900", "tower.example.com", 5901));
+        assert!(has(" 10.1.2.3 ", "10.1.2.3", 1));
+        // What names no address covers nothing.
+        for entry in ["", "tower:vnc", "tower:70000", "[2001:db8::1]x", "[2001:db8::1]:vnc"] {
+            assert!(!has(entry, "tower", 5900) && !has(entry, "2001:db8::1", 5900), "{entry}");
+        }
     }
 
     #[test]
@@ -258,6 +400,7 @@ mod tests {
         }
         assert!(Modules::parse("[mcp.hosts.Tower]\nsend_input = \"no\"").is_err());
         assert!(Modules::parse("[mcp]\nhosts = [\"Tower\"]").is_err());
+        assert!(Modules::parse("[mcp.hosts.Tower]\naddresses = \"10.1.2.3:5900\"").is_err());
     }
 
     #[test]
@@ -269,8 +412,8 @@ mod tests {
         .mcp;
         assert!(mcp.wants_macros());
         mcp.without_macros();
-        assert!(!mcp.wants_macros() && !mcp.on_host("Tower").run_macros);
-        assert!(mcp.on_host("Tower").send_input);
+        assert!(!mcp.wants_macros() && !mcp.on_host("Tower", &[]).run_macros);
+        assert!(mcp.on_host("Tower", &[]).send_input);
     }
 
     #[test]
