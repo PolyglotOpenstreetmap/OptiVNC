@@ -207,6 +207,85 @@ impl Macro {
         }
     }
 
+    /// The macro with its positions and areas moved to a `width`×`height`
+    /// screen, when it says which size it was recorded at and that is
+    /// another one. Reference pictures stay as they are: they are
+    /// resized when compared.
+    pub fn fitted(&self, width: u16, height: u16) -> Self {
+        if self.record_w == 0
+            || self.record_h == 0
+            || (self.record_w, self.record_h) == (width, height)
+        {
+            return self.clone();
+        }
+        let across = width as f64 / self.record_w as f64;
+        let down = height as f64 / self.record_h as f64;
+        /// One axis of a step: its points, and its area if it has one,
+        /// kept on a screen `side` pixels long.
+        fn axis(
+            fields: &mut serde_json::Map<String, serde_json::Value>,
+            points: [&str; 3],
+            extent: &str,
+            by: f64,
+            side: u16,
+        ) {
+            let last = side.saturating_sub(1) as f64;
+            let origin = fields.get(points[0]).and_then(serde_json::Value::as_u64);
+            let length = fields.get(extent).and_then(serde_json::Value::as_u64);
+            for point in points {
+                if let Some(was) = fields.get(point).and_then(serde_json::Value::as_u64) {
+                    let now = (was as f64 * by).round().clamp(0.0, last);
+                    fields.insert(point.into(), serde_json::json!(now as u16));
+                }
+            }
+            if let Some(length) = length {
+                // The start and the end are moved together, so areas that
+                // touched still touch; the area keeps at least one pixel.
+                let start = (origin.unwrap_or(0) as f64 * by).round().clamp(0.0, last);
+                let end = ((origin.unwrap_or(0) + length) as f64 * by)
+                    .round()
+                    .clamp(start + 1.0, side.max(1) as f64);
+                fields.insert(extent.into(), serde_json::json!((end - start) as u16));
+            }
+        }
+        fn fit(value: &mut serde_json::Value, across: f64, down: f64, size: (u16, u16)) {
+            match value {
+                serde_json::Value::Array(items) => {
+                    items.iter_mut().for_each(|item| fit(item, across, down, size))
+                }
+                serde_json::Value::Object(fields) => {
+                    if fields.contains_key("type") {
+                        axis(fields, ["x", "from_x", "to_x"], "w", across, size.0);
+                        axis(fields, ["y", "from_y", "to_y"], "h", down, size.1);
+                    }
+                    for field in fields.values_mut() {
+                        if field.is_array() {
+                            fit(field, across, down, size);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        let moved = |steps: &Vec<MacroStep>| -> Vec<MacroStep> {
+            let mut value = serde_json::to_value(steps).unwrap_or_default();
+            fit(&mut value, across, down, (width, height));
+            // The same steps with other numbers; they read back as steps.
+            serde_json::from_value(value).unwrap_or_else(|_| steps.clone())
+        };
+        Self {
+            name: self.name.clone(),
+            steps: moved(&self.steps),
+            record_w: width,
+            record_h: height,
+            subs: self
+                .subs
+                .iter()
+                .map(|sub| Sub { name: sub.name.clone(), steps: moved(&sub.steps) })
+                .collect(),
+        }
+    }
+
     pub fn add(&mut self, step: MacroStep) {
         self.steps.push(step);
     }
@@ -263,5 +342,59 @@ impl MacroRecorder {
 impl Default for MacroRecorder {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+#[cfg(test)]
+mod fitting_tests {
+    use super::*;
+
+    #[test]
+    fn a_macro_is_fitted_to_another_screen_size() {
+        let text = r#"{"name": "m", "record_w": 1024, "record_h": 600, "steps": [
+            {"type": "click", "x": 512, "y": 300},
+            {"type": "key_combo", "modifiers": [65507], "key": 99},
+            {"type": "verify_region", "x": 100, "y": 50, "w": 1, "h": 1, "expected_r": 1,
+             "expected_g": 2, "expected_b": 3, "tolerance": 4, "timeout_ms": 5, "label": "l",
+             "on_timeout": [{"type": "drag", "from_x": 0, "from_y": 0, "to_x": 1023, "to_y": 599}]},
+            {"type": "repeat", "count": 2, "steps": [{"type": "call_sub", "name": "s"}]}],
+            "subs": [{"name": "s", "steps": [{"type": "right_click", "x": 1000, "y": 590}]}]}"#;
+        let recorded: Macro = serde_json::from_str(text).unwrap();
+        let fitted = serde_json::to_value(recorded.fitted(800, 480)).unwrap();
+        assert_eq!(fitted["steps"][0], serde_json::json!({"type": "click", "x": 400, "y": 240}));
+        assert_eq!(fitted["steps"][1]["key"], 99, "keys are not positions");
+        let check = &fitted["steps"][2];
+        assert_eq!((&check["x"], &check["y"]), (&serde_json::json!(78), &serde_json::json!(40)));
+        assert_eq!((&check["w"], &check["h"]), (&serde_json::json!(1), &serde_json::json!(1)));
+        assert_eq!(check["tolerance"], 4);
+        assert_eq!(check["on_timeout"][0]["to_x"], 799);
+        assert_eq!(check["on_timeout"][0]["to_y"], 479);
+        assert_eq!(fitted["subs"][0]["steps"][0]["x"], 781);
+        assert_eq!((&fitted["record_w"], &fitted["record_h"]), (&serde_json::json!(800), &serde_json::json!(480)));
+
+        // Nothing is moved off the screen, and areas that touched still touch.
+        let text = r#"{"name": "m", "record_w": 3, "record_h": 3, "steps": [
+            {"type": "click", "x": 3, "y": 2},
+            {"type": "if_region_match", "x": 0, "y": 1, "w": 1, "h": 2, "expected_r": 0,
+             "expected_g": 0, "expected_b": 0, "tolerance": 0},
+            {"type": "if_region_match", "x": 1, "y": 0, "w": 2, "h": 3, "expected_r": 0,
+             "expected_g": 0, "expected_b": 0, "tolerance": 0},
+            {"type": "drag", "from_x": 9, "from_y": 9, "to_x": 0, "to_y": 0}]}"#;
+        let edge: Macro = serde_json::from_str(text).unwrap();
+        let fitted = serde_json::to_value(edge.fitted(5, 2)).unwrap();
+        let of = |step: usize, key: &str| fitted["steps"][step][key].as_u64().unwrap();
+        assert_eq!((of(0, "x"), of(0, "y")), (4, 1), "the last pixel, not past it");
+        assert_eq!((of(1, "x"), of(1, "w")), (0, 2));
+        assert_eq!((of(2, "x"), of(2, "w")), (2, 3), "starts where its neighbour ends");
+        assert_eq!((of(1, "y"), of(1, "h")), (1, 1), "an area keeps a pixel and stays on");
+        assert_eq!((of(2, "y"), of(2, "h")), (0, 2));
+        assert_eq!((of(3, "from_x"), of(3, "from_y")), (4, 1));
+
+        // The size it was recorded at, or none known: nothing moves.
+        let same = serde_json::to_value(recorded.fitted(1024, 600)).unwrap();
+        assert_eq!(same, serde_json::to_value(&recorded).unwrap());
+        let mut unknown = recorded.clone();
+        unknown.record_w = 0;
+        assert_eq!(serde_json::to_value(unknown.fitted(800, 480)).unwrap()["steps"][0]["x"], 512);
     }
 }

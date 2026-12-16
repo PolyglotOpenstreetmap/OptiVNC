@@ -176,7 +176,12 @@ fn main() -> anyhow::Result<()> {
                 );
                 allowed.without_macros();
             }
-            let server = optivnc::mcp::Server::new(optivnc::mcp::Saved::new(folder)?, allowed);
+            let server = {
+                let keep = allowed
+                    .keep_connected
+                    .map_or(optivnc::mcp::KEEP_CONNECTED, std::time::Duration::from_secs);
+                optivnc::mcp::Server::new(optivnc::mcp::Saved::new(folder)?.keeping(keep), allowed)
+            };
             // A misspelled nickname would leave its host with the general
             // permissions, so it is said rather than passed over.
             for name in server.unknown_hosts() {

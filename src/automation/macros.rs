@@ -27,7 +27,17 @@ impl VncSession {
     /// subroutines, labels/jumps, and verification steps (with their
     /// `on_timeout` recovery paths). A failed verification or an unsupported
     /// step is an error — it is never silently skipped.
+    ///
+    /// A macro that says which screen size it was recorded at is fitted
+    /// to this session's screen first.
     pub async fn play_macro(&mut self, m: &Macro) -> Result<()> {
+        // The screen as it is now: a host may have changed its size since
+        // the connection was made.
+        let (width, height) = {
+            let fb = self.client.framebuffer.read().await;
+            (fb.width, fb.height)
+        };
+        let m = &m.fitted(width, height);
         let mut i = 0;
         while i < m.steps.len() {
             match self.exec_flow(&m.steps[i], &m.subs, 0).await? {
@@ -268,9 +278,63 @@ impl VncSession {
                     );
                     self.on_timeout(on_timeout, subs, depth, message).await
                 }
-                MacroStep::VerifyRegionImage { label, .. } => Err(VncError::Protocol(format!(
-                    "image verification '{label}' is only supported by the GUI player"
-                ))),
+                MacroStep::VerifyRegionImage {
+                    x,
+                    y,
+                    w,
+                    h,
+                    reference_png,
+                    tolerance,
+                    match_pct,
+                    timeout_ms,
+                    label,
+                    on_timeout,
+                } => {
+                    use base64::Engine as _;
+                    let reference = base64::engine::general_purpose::STANDARD
+                        .decode(reference_png)
+                        .ok()
+                        .filter(|png| !png.is_empty())
+                        .and_then(|png| image::load_from_memory(&png).ok())
+                        .ok_or_else(|| {
+                            VncError::Protocol(format!(
+                                "Image verify '{label}': no usable reference image"
+                            ))
+                        })?
+                        .to_rgba8();
+                    let deadline = Instant::now() + Duration::from_millis(*timeout_ms);
+                    loop {
+                        // Never wait past the step's own time; a picture
+                        // that comes later is not in time.
+                        let left = deadline.saturating_duration_since(Instant::now());
+                        // A host that is gone is an error, not a screen
+                        // to compare; one that has nothing new is fine.
+                        self.client.request_update(true).await?;
+                        let wait = left.min(Duration::from_millis(200)).as_millis() as u64;
+                        self.client.wait_for_update(wait.max(1)).await.ok();
+                        if !self.client.is_connected() {
+                            return Err(VncError::ConnectionClosed);
+                        }
+                        let alike = {
+                            let fb = self.client.framebuffer.read().await;
+                            crate::bridge::playback::region_image_matches(
+                                &fb.data, fb.width, fb.height, *x, *y, *w, *h, &reference,
+                                *tolerance, *match_pct,
+                            )
+                        };
+                        if alike {
+                            return Ok(None);
+                        }
+                        let left = deadline.saturating_duration_since(Instant::now());
+                        if left.is_zero() {
+                            break;
+                        }
+                        tokio::time::sleep(left.min(Duration::from_millis(100))).await;
+                    }
+                    let message =
+                        format!("Image verify '{label}' failed: not seen within {timeout_ms}ms");
+                    self.on_timeout(on_timeout, subs, depth, message).await
+                }
                 leaf => {
                     self.execute_step(leaf.clone()).await?;
                     Ok(None)
