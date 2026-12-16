@@ -328,10 +328,12 @@ for its own input tools:
 - it offers the tool only with `send_input`, and refuses a call for a host
   where `send_input` is off;
 - it sends the inputs on one connection, at most 2000 of them, with a wait
-  of at most ten seconds each (a wait shorter than 0.3 seconds can last
-  that long, while the server asks the host for its screen), and answers
-  with the screen afterwards where `view_screens` is on for that host;
-- it gives one call ten minutes in all. A call that runs out of time, or
+  of at most ten seconds each. After every wait it fetches the host's
+  whole screen, which adds the time that takes, so that a click after it
+  is checked against the screen size of that moment. It answers with what
+  was done and, where `view_screens` is on for that host, the screen
+  afterwards;
+- it gives one call ten minutes (600 seconds) in all. A call that runs out of time, or
   whose input fails halfway, ends with an error; the inputs before that
   have reached the host and the later ones have not, so a tool should say
   on which screen it starts and be safe to look at again before retrying.

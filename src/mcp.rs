@@ -2231,27 +2231,18 @@ impl Saved {
                 for input in inputs {
                     let action = match input {
                         Input::Wait(ms) => {
+                            let ms = (*ms).min(MAX_WAIT_MS);
+                            tokio::time::sleep(std::time::Duration::from_millis(ms)).await;
                             // A host only says that its screen has another
-                            // size when it is asked, so the wait ends with
-                            // asking: the next click is checked against the
-                            // screen as it is by then.
-                            let until = tokio::time::Instant::now()
-                                + std::time::Duration::from_millis((*ms).min(MAX_WAIT_MS));
-                            tokio::time::sleep_until(
-                                until
-                                    .checked_sub(std::time::Duration::from_millis(QUIET))
-                                    .unwrap_or_else(tokio::time::Instant::now),
-                            )
-                            .await;
-                            let seen = session.client.update_count();
-                            session
-                                .client
-                                .request_update(true)
-                                .await
-                                .map_err(|error| error.to_string())?;
-                            // A screen that did not change sends nothing.
-                            let _ = session.client.wait_for_update_after(seen, QUIET).await;
-                            tokio::time::sleep_until(until).await;
+                            // size when it is asked, and answers for certain
+                            // only when asked for the whole screen. So the
+                            // next click is checked against the screen as
+                            // it is by now.
+                            if !Self::current(session).await {
+                                return Err(
+                                    "The host did not send its screen after a wait.".into()
+                                );
+                            }
                             continue;
                         }
                         Input::Click { x, y, kind } => Action::Click {
