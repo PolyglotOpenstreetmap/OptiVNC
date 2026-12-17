@@ -230,6 +230,23 @@ impl McpSettings {
     }
 }
 
+/// Set the on/off key `key` of a table of the modules file, keeping what
+/// is written around its value. A key that is absent stays absent when
+/// it is to be off.
+fn set_switch(table: &mut dyn toml_edit::TableLike, key: &str, on: bool) {
+    match table.get_mut(key).and_then(toml_edit::Item::as_value_mut) {
+        Some(value) => {
+            let decor = value.decor().clone();
+            *value = on.into();
+            *value.decor_mut() = decor;
+        }
+        None if on => {
+            table.insert(key, toml_edit::value(true));
+        }
+        None => {}
+    }
+}
+
 impl Modules {
     /// Parse the text of a modules file. Unknown keys are errors, so a
     /// misspelled module is reported instead of staying off silently.
@@ -244,6 +261,70 @@ impl Modules {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
             Err(error) => Err(format!("Cannot read {}: {error}", path.display())),
         }
+    }
+
+    /// `text`, the contents of a modules file, changed to ask for what
+    /// `self` asks for: `macros` and the keys of `[mcp]`. Comments, the
+    /// order of the keys and the `[mcp.hosts.…]` tables stay as they are
+    /// (`self.mcp.hosts` is not written). A switch that is off and not in
+    /// the file is left out.
+    pub fn written_into(&self, text: &str) -> Result<String, String> {
+        // Never rewrite a file that would not load: its problem is shown
+        // to the user instead of being overwritten.
+        let before = Self::parse(text)?;
+        let mut file: toml_edit::DocumentMut = text.parse().map_err(|error| format!("{error}"))?;
+        set_switch(file.as_table_mut(), "macros", self.macros);
+        let mcp = [
+            ("enabled", self.mcp.enabled),
+            ("view_screens", self.mcp.view_screens),
+            ("send_input", self.mcp.send_input),
+            ("run_macros", self.mcp.run_macros),
+            ("edit_macros", self.mcp.edit_macros),
+            ("read_files", self.mcp.read_files),
+            ("write_files", self.mcp.write_files),
+        ];
+        if file.contains_key("mcp") || mcp.iter().any(|(_, on)| *on) {
+            let table = file
+                .entry("mcp")
+                .or_insert_with(|| toml_edit::Item::Table(toml_edit::Table::new()))
+                .as_table_like_mut()
+                .ok_or("mcp is not a table")?;
+            for (key, on) in mcp {
+                set_switch(table, key, on);
+            }
+        }
+        let written = file.to_string();
+        let mut wanted = self.clone();
+        wanted.mcp.hosts = before.mcp.hosts;
+        if Self::parse(&written).as_ref() != Ok(&wanted) {
+            return Err("The modules file could not be rewritten.".into());
+        }
+        Ok(written)
+    }
+
+    /// Change the file at `path` to ask for what `self` asks for (see
+    /// [`Self::written_into`]); a missing file and its folder are created.
+    pub fn save(&self, path: &Path) -> Result<(), String> {
+        let text = match std::fs::read_to_string(path) {
+            Ok(text) => text,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
+            Err(error) => return Err(format!("Cannot read {}: {error}", path.display())),
+        };
+        let written = self
+            .written_into(&text)
+            .map_err(|error| format!("{}: {error}", path.display()))?;
+        let failed = |error: std::io::Error| format!("Cannot write {}: {error}", path.display());
+        if let Some(folder) = path.parent() {
+            std::fs::create_dir_all(folder).map_err(failed)?;
+        }
+        // Written beside the file and moved over it, so `optivnc mcp`
+        // starting meanwhile never reads half a file.
+        let draft = path.with_extension("toml.new");
+        std::fs::write(&draft, written).map_err(failed)?;
+        std::fs::rename(&draft, path).map_err(|error| {
+            let _ = std::fs::remove_file(&draft);
+            failed(error)
+        })
     }
 
     /// Whether macros are both asked for and part of this build.
@@ -419,6 +500,70 @@ mod tests {
         mcp.without_macros();
         assert!(!mcp.wants_macros() && !mcp.on_host("Tower", &[]).run_macros);
         assert!(mcp.on_host("Tower", &[]).send_input);
+    }
+
+    #[test]
+    fn switches_are_written_into_an_empty_file() {
+        assert_eq!(Modules::default().written_into(""), Ok(String::new()));
+        let mut wanted = Modules {
+            macros: true,
+            ..Default::default()
+        };
+        assert_eq!(wanted.written_into("").unwrap(), "macros = true\n");
+        wanted.mcp.enabled = true;
+        wanted.mcp.read_files = true;
+        let written = wanted.written_into("").unwrap();
+        assert_eq!(Modules::parse(&written), Ok(wanted));
+        assert!(!written.contains("send_input"), "{written}");
+    }
+
+    /// The file as the docs show it, with `macros` missing above `[mcp]`.
+    #[test]
+    fn writing_keeps_comments_and_host_tables() {
+        let text = "# My modules.\n[mcp]\nenabled = true # the server\nsend_input = true\n\n\
+                    # The tower is read-only.\n[mcp.hosts.Tower]\nsend_input = false\n";
+        let mut wanted = Modules::parse(text).unwrap();
+        wanted.macros = true;
+        wanted.mcp.send_input = false;
+        wanted.mcp.run_macros = true;
+        // Not written: the tables in the file stay.
+        wanted.mcp.hosts.clear();
+        let written = wanted.written_into(text).unwrap();
+        let read = Modules::parse(&written).unwrap();
+        assert!(read.macros && read.mcp.enabled && read.mcp.run_macros && !read.mcp.send_input);
+        assert_eq!(read.mcp.hosts["Tower"].send_input, Some(false));
+        for kept in ["# My modules.", "enabled = true # the server", "# The tower is read-only."] {
+            assert!(written.contains(kept), "{kept} in:\n{written}");
+        }
+        // Writing the same again changes nothing.
+        assert_eq!(read.written_into(&written), Ok(written));
+    }
+
+    #[test]
+    fn writing_handles_an_inline_table_and_refuses_a_broken_file() {
+        let wanted = Modules::parse("[mcp]\nview_screens = true").unwrap();
+        let written = wanted.written_into("mcp = { enabled = true }\n").unwrap();
+        assert_eq!(Modules::parse(&written), Ok(wanted.clone()));
+        assert!(wanted.written_into("macro = true").is_err());
+        assert!(wanted.written_into("macros = maybe").is_err());
+    }
+
+    #[test]
+    fn saving_creates_the_file_and_leaves_a_broken_one_alone() {
+        let dir = std::env::temp_dir().join(format!("optivnc_modules_save_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("data").join(MODULES_FILE);
+        let wanted = Modules::parse("macros = true\n[mcp]\nenabled = true").unwrap();
+        wanted.save(&path).unwrap();
+        assert_eq!(Modules::load(&path), Ok(wanted.clone()));
+        Modules::default().save(&path).unwrap();
+        assert_eq!(Modules::load(&path), Ok(Modules::default()));
+        assert_eq!(std::fs::read_dir(path.parent().unwrap()).unwrap().count(), 1);
+
+        std::fs::write(&path, "macros = maybe").unwrap();
+        assert!(wanted.save(&path).unwrap_err().contains(MODULES_FILE));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "macros = maybe");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

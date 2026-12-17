@@ -40,6 +40,64 @@ pub(super) struct DesktopApp {
     /// Outcome of the last "Register links" click, and whether it failed.
     #[cfg(target_os = "windows")]
     register_status: Option<(String, bool)>,
+    /// Where `modules.toml` is read from and written to.
+    modules_path: Option<PathBuf>,
+    /// The open "Modules" dialog.
+    modules_dialog: Option<ModulesDialog>,
+}
+
+/// The "Modules" dialog: the switches of `modules.toml` being edited.
+struct ModulesDialog {
+    /// The file as read when the dialog opened, with the user's changes;
+    /// an error when the file cannot be used, which is then all it shows.
+    edit: Result<Modules, String>,
+    /// Why the last "Save" did not work.
+    save_error: Option<String>,
+}
+
+/// The checkboxes of the "Modules" dialog.
+fn module_switches(ui: &mut egui::Ui, modules: &mut Modules) {
+    let built_in = cfg!(feature = "macros");
+    ui.add_enabled(built_in, egui::Checkbox::new(&mut modules.macros, "Macros"))
+        .on_hover_text("Macro recording, playback and editing in a VNC session.")
+        .on_disabled_hover_text("This copy of OptiVNC was built without macros.");
+    if !built_in {
+        ui.weak(
+            "Not part of this copy of OptiVNC. Build it with\n\
+             cargo build --release --features macros",
+        );
+    }
+    ui.add_space(8.0);
+
+    let macros = modules.macros_active();
+    let mcp = &mut modules.mcp;
+    ui.checkbox(&mut mcp.enabled, "MCP server (optivnc mcp)")
+        .on_hover_text(
+            "Lets an AI assistant use OptiVNC. Alone, the assistant can only read \
+             the list of saved hosts.",
+        );
+    ui.indent("mcp_permissions", |ui| {
+        ui.add_enabled_ui(mcp.enabled, |ui| {
+            ui.checkbox(&mut mcp.view_screens, "Look at the screen of a saved host");
+            ui.checkbox(&mut mcp.send_input, "Click and type on a saved host");
+            ui.checkbox(&mut mcp.read_files, "List, read and download files over SFTP");
+            ui.checkbox(&mut mcp.write_files, "Upload new files over SFTP");
+            ui.add_enabled_ui(macros, |ui| {
+                let needs = "Needs the macro module.";
+                ui.checkbox(&mut mcp.run_macros, "Run the macros in the macros folder")
+                    .on_disabled_hover_text(needs);
+                ui.checkbox(&mut mcp.edit_macros, "Read, add and change those macros")
+                    .on_disabled_hover_text(needs);
+            });
+        });
+        if !mcp.hosts.is_empty() {
+            ui.weak(format!(
+                "{} host table(s) in the file change these for single hosts; they are kept.",
+                mcp.hosts.len()
+            ));
+        }
+        ui.weak("The server reads these when the assistant starts it.");
+    });
 }
 
 /// Where an `sftp://` link goes. The port is the link's, else the SFTP port
@@ -199,7 +257,8 @@ impl DesktopApp {
         }
         let rules_path = rules_path();
         let (rules, mut rules_status) = load_rules(rules_path.as_deref());
-        let (modules, modules_note) = load_modules(modules_path().as_deref());
+        let modules_path = modules_path();
+        let (modules, modules_note) = load_modules(modules_path.as_deref());
         if let Some(note) = modules_note {
             // Shown in the top bar with (or instead of) a rules problem.
             let text = match rules_status.take() {
@@ -241,9 +300,89 @@ impl DesktopApp {
             hosts_file_seen: None,
             #[cfg(target_os = "windows")]
             register_status: None,
+            modules_path,
+            modules_dialog: None,
         };
         app.merge_hosts_file();
         app
+    }
+
+    /// "Modules": open the dialog on the modules file as it is now.
+    fn modules_controls(&mut self, ui: &mut egui::Ui) {
+        let location = self
+            .modules_path
+            .as_ref()
+            .map_or_else(|| "unavailable".into(), |path| path.display().to_string());
+        if ui
+            .button("⚙ Modules")
+            .on_hover_text(format!(
+                "Turn macros and the MCP server on or off ({location}). See docs/MODULES.md."
+            ))
+            .clicked()
+        {
+            let edit = match &self.modules_path {
+                Some(path) => Modules::load(path),
+                None => Err("This system has no settings folder for a modules file.".into()),
+            };
+            self.modules_dialog = Some(ModulesDialog {
+                edit,
+                save_error: None,
+            });
+        }
+    }
+
+    fn modules_dialog(&mut self, ctx: &egui::Context) {
+        let Some(dialog) = &mut self.modules_dialog else {
+            return;
+        };
+        let mut save = false;
+        let response = egui::Modal::new(egui::Id::unique("modules")).show(ctx, |ui| {
+            ui.heading("Modules");
+            if let Some(path) = &self.modules_path {
+                ui.weak(path.display().to_string());
+            }
+            ui.add_space(8.0);
+            match &mut dialog.edit {
+                Ok(modules) => module_switches(ui, modules),
+                Err(error) => {
+                    ui.colored_label(ui.visuals().error_fg_color, error.as_str());
+                    ui.label("Correct or remove the file, then open this dialog again.");
+                }
+            }
+            if let Some(error) = &dialog.save_error {
+                ui.colored_label(ui.visuals().error_fg_color, error);
+            }
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                save = ui
+                    .add_enabled(dialog.edit.is_ok(), egui::Button::new("Save"))
+                    .clicked();
+                if ui.button("Cancel").clicked() {
+                    ui.close();
+                }
+            });
+        });
+        if save {
+            if let (Ok(modules), Some(path)) = (&dialog.edit, &self.modules_path) {
+                match modules.save(path) {
+                    Ok(()) => {
+                        // Macros switch at once; a note about the file from
+                        // startup no longer holds.
+                        #[cfg(feature = "macros")]
+                        self.vnc.set_macros_enabled(modules.macros_active());
+                        if modules.unavailable().is_none()
+                            && matches!(&self.rules_status, Some((_, true)))
+                        {
+                            self.rules_status = load_rules(self.rules_path.as_deref()).1;
+                        }
+                        self.modules_dialog = None;
+                    }
+                    Err(error) => dialog.save_error = Some(error),
+                }
+            }
+        } else if response.should_close() {
+            self.modules_dialog = None;
+        }
     }
 
     /// "Register links": make this program open `.vnc` files and `vnc://`
@@ -500,6 +639,8 @@ impl eframe::App for DesktopApp {
                 ui.selectable_value(&mut self.workspace, Workspace::Vnc, "VNC");
                 ui.selectable_value(&mut self.workspace, Workspace::Sftp, "SFTP");
                 ui.separator();
+                self.modules_controls(ui);
+                ui.separator();
                 self.rules_controls(ui);
                 #[cfg(target_os = "windows")]
                 {
@@ -546,6 +687,7 @@ impl eframe::App for DesktopApp {
             ctx.request_repaint();
         }
         self.rules_dialog(&ctx);
+        self.modules_dialog(&ctx);
     }
 
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
