@@ -21,9 +21,9 @@ A missing file means no modules. If the file cannot be read or is invalid,
 every module stays off and the top bar shows the error. Unknown keys are
 errors, so a misspelled module name is reported instead of being ignored.
 
-The **⚙ Modules** button in the top bar edits the file for you: it shows
-whether this copy was built with macros and has a switch for macros and for
-each key of `[mcp]`. Saving creates the file if needed, keeps its comments
+The **⚙ Modules** button in the top bar edits the file for you: it has a
+switch for macros and for each key of `[mcp]`. A copy built without macros
+leaves the macro switches out. Saving creates the file if needed, keeps its comments
 and `[mcp.hosts.…]` tables, and switches macros on or off at once. A file
 with an error is shown with that error and is not rewritten.
 

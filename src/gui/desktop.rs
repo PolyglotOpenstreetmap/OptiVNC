@@ -57,17 +57,14 @@ struct ModulesDialog {
 
 /// The checkboxes of the "Modules" dialog.
 fn module_switches(ui: &mut egui::Ui, modules: &mut Modules) {
+    // A copy built without macros says nothing about them; what the file
+    // asks for stays in it.
     let built_in = cfg!(feature = "macros");
-    ui.add_enabled(built_in, egui::Checkbox::new(&mut modules.macros, "Macros"))
-        .on_hover_text("Macro recording, playback and editing in a VNC session.")
-        .on_disabled_hover_text("This copy of OptiVNC was built without macros.");
-    if !built_in {
-        ui.weak(
-            "Not part of this copy of OptiVNC. Build it with\n\
-             cargo build --release --features macros",
-        );
+    if built_in {
+        ui.checkbox(&mut modules.macros, "Macros")
+            .on_hover_text("Macro recording, playback and editing in a VNC session.");
+        ui.add_space(8.0);
     }
-    ui.add_space(8.0);
 
     let macros = modules.macros_active();
     let mcp = &mut modules.mcp;
@@ -82,13 +79,15 @@ fn module_switches(ui: &mut egui::Ui, modules: &mut Modules) {
             ui.checkbox(&mut mcp.send_input, "Click and type on a saved host");
             ui.checkbox(&mut mcp.read_files, "List, read and download files over SFTP");
             ui.checkbox(&mut mcp.write_files, "Upload new files over SFTP");
-            ui.add_enabled_ui(macros, |ui| {
-                let needs = "Needs the macro module.";
-                ui.checkbox(&mut mcp.run_macros, "Run the macros in the macros folder")
-                    .on_disabled_hover_text(needs);
-                ui.checkbox(&mut mcp.edit_macros, "Read, add and change those macros")
-                    .on_disabled_hover_text(needs);
-            });
+            if built_in {
+                ui.add_enabled_ui(macros, |ui| {
+                    let needs = "Needs the macro module.";
+                    ui.checkbox(&mut mcp.run_macros, "Run the macros in the macros folder")
+                        .on_disabled_hover_text(needs);
+                    ui.checkbox(&mut mcp.edit_macros, "Read, add and change those macros")
+                        .on_disabled_hover_text(needs);
+                });
+            }
         });
         if !mcp.hosts.is_empty() {
             ui.weak(format!(
