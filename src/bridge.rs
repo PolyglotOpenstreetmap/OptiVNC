@@ -45,6 +45,9 @@ pub enum VncCommand {
         subs: Vec<Sub>,
         scale_x: f32,
         scale_y: f32,
+        /// Set by the UI to drop what is left of the macro, also when
+        /// the macro has not started yet.
+        stopped: std::sync::Arc<std::sync::atomic::AtomicBool>,
     },
     /// Abort a running or paused macro immediately
     #[cfg(feature = "macros")]
@@ -356,8 +359,11 @@ async fn handle_command(
             subs,
             scale_x,
             scale_y,
+            stopped,
         } => {
-            playback::execute_macro(steps, subs, scale_x, scale_y, client, event_tx, cmd_rx).await;
+            let playback =
+                playback::execute_macro(steps, subs, scale_x, scale_y, client, event_tx, cmd_rx);
+            playback::stoppable(stopped, playback).await;
         }
         // These arrive only while not playing — safe to ignore here
         #[cfg(feature = "macros")]

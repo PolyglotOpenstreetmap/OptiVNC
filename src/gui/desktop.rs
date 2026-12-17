@@ -27,6 +27,9 @@ pub(super) struct DesktopApp {
     rules_path: Option<PathBuf>,
     /// Latest rules load or import outcome, and whether it is an error.
     rules_status: Option<(String, bool)>,
+    /// What is wrong with the modules file or with what it asks for. Kept
+    /// apart from `rules_status`, so that neither replaces the other.
+    modules_status: Option<String>,
     /// A validated file waiting for confirmation to replace the current one.
     rules_replace: Option<PathBuf>,
     /// The `sftp://` link the program was started on, opened on the first
@@ -171,6 +174,19 @@ pub fn hosts_path() -> Option<PathBuf> {
     eframe::storage_dir(APP_ID).map(|folder| folder.join(crate::provided_hosts::HOSTS_FILE))
 }
 
+/// What the top bar says, and whether it is an error: the rules status
+/// and, with it or alone, the problem with the modules.
+fn shown_status(
+    rules: Option<&(String, bool)>,
+    modules: Option<&str>,
+) -> Option<(String, bool)> {
+    match (rules, modules) {
+        (Some((text, _)), Some(note)) => Some((format!("{text}\n{note}"), true)),
+        (None, Some(note)) => Some((note.to_string(), true)),
+        (rules, None) => rules.cloned(),
+    }
+}
+
 /// Load the rules; any problem leaves no rules and a message to show.
 fn load_rules(path: Option<&Path>) -> (Rules, Option<(String, bool)>) {
     let Some(path) = path else {
@@ -255,17 +271,11 @@ impl DesktopApp {
             inbox.set_waker(move || ctx.request_repaint());
         }
         let rules_path = rules_path();
-        let (rules, mut rules_status) = load_rules(rules_path.as_deref());
+        let (rules, rules_status) = load_rules(rules_path.as_deref());
         let modules_path = modules_path();
-        let (modules, modules_note) = load_modules(modules_path.as_deref());
-        if let Some(note) = modules_note {
-            // Shown in the top bar with (or instead of) a rules problem.
-            let text = match rules_status.take() {
-                Some((rules_text, _)) => format!("{rules_text}\n{note}"),
-                None => note,
-            };
-            rules_status = Some((text, true));
-        }
+        // Its note is shown in the top bar with (or instead of) a rules
+        // problem: see `shown_status`.
+        let (modules, modules_status) = load_modules(modules_path.as_deref());
         let (initial, sftp_launch) = match launch {
             Some(Launch::Vnc(initial)) => (Some(initial), None),
             Some(Launch::Sftp(launch)) => (None, Some(launch)),
@@ -293,6 +303,7 @@ impl DesktopApp {
             rules,
             rules_path,
             rules_status,
+            modules_status,
             rules_replace: None,
             pending_sftp,
             inbox,
@@ -365,15 +376,12 @@ impl DesktopApp {
             if let (Ok(modules), Some(path)) = (&dialog.edit, &self.modules_path) {
                 match modules.save(path) {
                     Ok(()) => {
-                        // Macros switch at once; a note about the file from
-                        // startup no longer holds.
+                        // Macros switch at once. The file is valid now, so
+                        // only what it asks for can still be wrong; what
+                        // the top bar says about rules and hosts stays.
                         #[cfg(feature = "macros")]
                         self.vnc.set_macros_enabled(modules.macros_active());
-                        if modules.unavailable().is_none()
-                            && matches!(&self.rules_status, Some((_, true)))
-                        {
-                            self.rules_status = load_rules(self.rules_path.as_deref()).1;
-                        }
+                        self.modules_status = modules.unavailable();
                         self.modules_dialog = None;
                     }
                     Err(error) => dialog.save_error = Some(error),
@@ -538,7 +546,7 @@ impl DesktopApp {
         {
             self.pick_rules();
         }
-        match &self.rules_status {
+        match &shown_status(self.rules_status.as_ref(), self.modules_status.as_deref()) {
             Some((message, true)) => {
                 ui.add(
                     egui::Label::new(RichText::new(message).color(ui.visuals().error_fg_color))
@@ -963,6 +971,23 @@ username = "other"
             rule_accounts(&rules, "relay.example.com", Port::Sftp(2222))[0].username,
             "other"
         );
+    }
+
+    #[test]
+    fn a_modules_problem_is_shown_beside_the_rules_status_not_instead_of_it() {
+        let hosts = ("Hosts not loaded: no such host".to_string(), true);
+        let imported = ("Imported 2 rule(s).".to_string(), false);
+        let note = "Modules not loaded: modules.toml: bad";
+
+        assert_eq!(shown_status(None, None), None);
+        assert_eq!(shown_status(Some(&imported), None), Some(imported.clone()));
+        assert_eq!(shown_status(None, Some(note)), Some((note.to_string(), true)));
+        let (both, error) = shown_status(Some(&hosts), Some(note)).unwrap();
+        assert!(error && both.contains(&hosts.0) && both.contains(note), "{both}");
+        // With the modules problem gone, the hosts warning is still there.
+        assert_eq!(shown_status(Some(&hosts), None), Some(hosts.clone()));
+        // A modules problem makes an error of the line it is added to.
+        assert!(shown_status(Some(&imported), Some(note)).unwrap().1);
     }
 
     #[test]

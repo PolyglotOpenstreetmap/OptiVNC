@@ -247,6 +247,51 @@ fn set_switch(table: &mut dyn toml_edit::TableLike, key: &str, on: bool) {
     }
 }
 
+/// Create a new, uniquely named file next to `destination`. It is created
+/// exclusively, so it is never a file that already existed.
+fn draft_file(destination: &Path) -> std::io::Result<(std::path::PathBuf, std::fs::File)> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.subsec_nanos());
+    loop {
+        let draft = destination.with_file_name(format!(
+            ".optivnc-modules.{}-{}-{nanos}.partial",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&draft)
+        {
+            Ok(file) => return Ok((draft, file)),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+/// Make `contents` the file at `path`, all of it or not at all: written to
+/// a draft of this call's own beside the file, which is then moved over
+/// it. A call that fails removes its draft.
+fn publish(path: &Path, contents: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    let (draft, mut file) = draft_file(path)?;
+    let moved = file
+        .write_all(contents.as_bytes())
+        .and_then(|()| file.sync_all())
+        .and_then(|()| {
+            drop(file);
+            std::fs::rename(&draft, path)
+        });
+    if moved.is_err() {
+        let _ = std::fs::remove_file(&draft);
+    }
+    moved
+}
+
 impl Modules {
     /// Parse the text of a modules file. Unknown keys are errors, so a
     /// misspelled module is reported instead of staying off silently.
@@ -318,13 +363,9 @@ impl Modules {
             std::fs::create_dir_all(folder).map_err(failed)?;
         }
         // Written beside the file and moved over it, so `optivnc mcp`
-        // starting meanwhile never reads half a file.
-        let draft = path.with_extension("toml.new");
-        std::fs::write(&draft, written).map_err(failed)?;
-        std::fs::rename(&draft, path).map_err(|error| {
-            let _ = std::fs::remove_file(&draft);
-            failed(error)
-        })
+        // starting meanwhile never reads half a file. The draft is this
+        // save's alone: another one never writes to it or publishes it.
+        publish(path, &written).map_err(failed)
     }
 
     /// Whether macros are both asked for and part of this build.
@@ -563,6 +604,34 @@ mod tests {
         std::fs::write(&path, "macros = maybe").unwrap();
         assert!(wanted.save(&path).unwrap_err().contains(MODULES_FILE));
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "macros = maybe");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn each_save_writes_a_draft_of_its_own() {
+        let dir = std::env::temp_dir().join(format!("optivnc_modules_draft_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(MODULES_FILE);
+        let (one, _) = draft_file(&path).unwrap();
+        let (other, _) = draft_file(&path).unwrap();
+        assert_ne!(one, other);
+        assert!(one.exists() && other.exists() && !path.exists());
+        assert_eq!(one.parent(), path.parent());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A folder with something in it cannot be replaced by a file, so the
+    /// draft cannot be moved into place.
+    #[test]
+    fn a_save_that_fails_leaves_no_draft_behind() {
+        let dir = std::env::temp_dir().join(format!("optivnc_modules_fail_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join(MODULES_FILE);
+        std::fs::create_dir_all(path.join("in_the_way")).unwrap();
+        assert!(publish(&path, "macros = true\n").is_err());
+        let left: Vec<_> = std::fs::read_dir(&dir).unwrap().flatten().map(|entry| entry.path()).collect();
+        assert_eq!(left, [path]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
