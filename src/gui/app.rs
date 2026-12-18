@@ -635,6 +635,7 @@ impl OptiVncApp {
                 #[cfg(feature = "macros")]
                 evt @ (BridgeEvent::PlaybackStep { .. }
                 | BridgeEvent::PlaybackDone
+                | BridgeEvent::PlaybackStopped
                 | BridgeEvent::PlaybackFailed { .. }
                 | BridgeEvent::PlaybackPaused { .. }) => self.on_playback_event(evt),
                 BridgeEvent::Error(e) => {

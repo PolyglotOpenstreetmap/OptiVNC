@@ -286,6 +286,10 @@ pub(super) struct MacroState {
     /// Set to drop what is left of the macro being played (see
     /// `VncCommand::PlayMacro`); each playback gets its own.
     play_stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// A playback was started and its last event (done, stopped or failed)
+    /// has not come back yet. Play stays off until it has, so that event
+    /// can never be taken for the end of a newer playback.
+    play_ending: bool,
     play_status: String,
     /// Index of the step currently executing during playback
     playing_step: Option<usize>,
@@ -362,6 +366,7 @@ impl Default for MacroState {
             last_recorded_at: None,
             playing: false,
             play_stop: Default::default(),
+            play_ending: false,
             play_status: String::new(),
             playing_step: None,
             mode: Mode::Normal,
@@ -513,7 +518,7 @@ impl OptiVncApp {
             } else {
                 if ui
                     .add_enabled(
-                        connected && !self.s.mac.steps.is_empty(),
+                        connected && !self.s.mac.steps.is_empty() && !self.s.mac.play_ending,
                         egui::Button::new("▶ Play"),
                     )
                     .clicked()
@@ -888,6 +893,19 @@ impl OptiVncApp {
     }
 
     pub(super) fn on_playback_event(&mut self, evt: BridgeEvent) {
+        if matches!(
+            evt,
+            BridgeEvent::PlaybackDone
+                | BridgeEvent::PlaybackStopped
+                | BridgeEvent::PlaybackFailed { .. }
+        ) {
+            self.s.mac.play_ending = false;
+        }
+        // The user (or switching macros off) already ended this playback:
+        // what is left of it says nothing about the state now.
+        if !self.s.mac.playing {
+            return;
+        }
         match evt {
                 BridgeEvent::PlaybackStep {
                     index,
@@ -912,6 +930,22 @@ impl OptiVncApp {
                         o.status = RegionStatus::Pending;
                     }
                     // Release all mouse buttons so the VNC server doesn't see a stuck button.
+                    self.s.send_cmd(VncCommand::Pointer {
+                            x: 0,
+                            y: 0,
+                            buttons: 0,
+                        })
+                        .ok();
+                }
+                BridgeEvent::PlaybackStopped => {
+                    self.s.mac.playing = false;
+                    self.s.mac.play_paused = false;
+                    self.s.mac.playing_step = None;
+                    self.s.mac.playback_step_start = None;
+                    self.s.status = "Playback stopped".into();
+                    for o in &mut self.s.mac.overlays {
+                        o.status = RegionStatus::Pending;
+                    }
                     self.s.send_cmd(VncCommand::Pointer {
                             x: 0,
                             y: 0,
@@ -3118,7 +3152,11 @@ impl OptiVncApp {
             (1.0, 1.0)
         };
 
+        // Cancel any earlier macro still running before it gets a flag of
+        // its own; the new one starts with the flag unset.
+        self.s.mac.play_stop.store(true, std::sync::atomic::Ordering::Relaxed);
         self.s.mac.play_stop = Default::default();
+        self.s.mac.play_ending = true;
         self.s.send_cmd(VncCommand::PlayMacro {
                 steps: self.s.mac.steps.clone(),
                 subs: self.s.mac.subs.clone(),
@@ -3793,5 +3831,38 @@ mod tests {
         let mac = &app.sessions.get(playing).unwrap().state.mac;
         assert!(mac.playing && !mac.play_stop.load(Ordering::Relaxed));
         assert!(stopped.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn the_end_of_a_stopped_playback_does_not_end_a_newer_one() {
+        let first = super::super::VncSession::placeholder();
+        let mut app =
+            OptiVncApp::assemble(first, HostList::default(), TlsPolicy::default(), false, false);
+        app.set_macros_enabled(true);
+        let id = app.sessions.focused().unwrap();
+        app.with_session(id, |app| {
+            app.s.mac.steps = vec![MacroStep::WaitMs { ms: 60_000 }];
+            app.start_playback();
+        });
+        let old = app.sessions.get(id).unwrap().state.mac.play_stop.clone();
+        app.set_macros_enabled(false);
+        // Play stays off until the stopped playback has reported its end.
+        assert!(app.sessions.get(id).unwrap().state.mac.play_ending);
+
+        app.with_session(id, |app| app.on_playback_event(BridgeEvent::PlaybackStopped));
+        let state = &app.sessions.get(id).unwrap().state;
+        assert!(!state.mac.play_ending && !state.mac.playing);
+        assert_eq!(state.status, "Playback stopped");
+
+        // A newer playback is cancelled-and-replaced flag-wise, and a late
+        // event of an inactive playback changes nothing.
+        app.with_session(id, |app| app.start_playback());
+        assert!(old.load(Ordering::Relaxed));
+        app.with_session(id, |app| {
+            app.s.mac.playing = false;
+            app.s.status = "kept".into();
+            app.on_playback_event(BridgeEvent::PlaybackDone);
+        });
+        assert_eq!(app.sessions.get(id).unwrap().state.status, "kept");
     }
 }
