@@ -283,6 +283,9 @@ pub(super) struct MacroState {
 
     // ── Playback ──────────────────────────────────────────────────────────────
     playing: bool,
+    /// Set to drop what is left of the macro being played (see
+    /// `VncCommand::PlayMacro`); each playback gets its own.
+    play_stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
     play_status: String,
     /// Index of the step currently executing during playback
     playing_step: Option<usize>,
@@ -358,6 +361,7 @@ impl Default for MacroState {
             recording: false,
             last_recorded_at: None,
             playing: false,
+            play_stop: Default::default(),
             play_status: String::new(),
             playing_step: None,
             mode: Mode::Normal,
@@ -400,6 +404,28 @@ impl MacroState {
         self.recording = false;
         self.playing = false;
         self.play_paused = false;
+    }
+
+    /// Stop recording and playback because the macro module is switched
+    /// off. Nothing of a playing macro is sent after the step it is at,
+    /// also when it has not started yet. The macro in the editor stays as
+    /// it is, with the steps recorded so far. Returns what to tell the
+    /// user, if anything was stopped.
+    pub(super) fn switch_off(&mut self) -> Option<String> {
+        let stopped = if self.recording {
+            Some(format!("Recorded {} steps", self.steps.len()))
+        } else if self.playing {
+            Some("Playback stopped".into())
+        } else {
+            None
+        };
+        self.play_stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        self.halt();
+        self.playing_step = None;
+        self.playback_step_start = None;
+        self.mode = Mode::Normal;
+        self.drag = None;
+        stopped
     }
 }
 
@@ -3092,11 +3118,13 @@ impl OptiVncApp {
             (1.0, 1.0)
         };
 
+        self.s.mac.play_stop = Default::default();
         self.s.send_cmd(VncCommand::PlayMacro {
                 steps: self.s.mac.steps.clone(),
                 subs: self.s.mac.subs.clone(),
                 scale_x,
                 scale_y,
+                stopped: self.s.mac.play_stop.clone(),
             })
             .ok();
     }
@@ -3713,4 +3741,57 @@ fn sample_region_color(
         return (128, 128, 128);
     }
     ((rs / n) as u8, (gs / n) as u8, (bs / n) as u8)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::bridge::TlsPolicy;
+    use crate::hosts::HostList;
+    use std::sync::atomic::Ordering;
+
+    #[test]
+    fn switching_macros_off_stops_every_session_and_keeps_its_macro() {
+        let first = super::super::VncSession::placeholder();
+        let mut app =
+            OptiVncApp::assemble(first, HostList::default(), TlsPolicy::default(), false, false);
+        app.set_macros_enabled(true);
+        let steps = vec![MacroStep::Click { x: 1, y: 2 }, MacroStep::WaitMs { ms: 60_000 }];
+
+        // One tab plays; a detached window records.
+        let playing = app.sessions.focused().unwrap();
+        app.with_session(playing, |app| {
+            app.s.mac.steps = steps.clone();
+            app.start_playback();
+        });
+        let recording = app.open_blank_session();
+        app.sessions.detach(recording);
+        {
+            let mac = &mut app.sessions.get_mut(recording).unwrap().state.mac;
+            mac.steps = steps.clone();
+            mac.macro_name = "unsaved".into();
+            mac.recording = true;
+        }
+        let stopped = app.sessions.get(playing).unwrap().state.mac.play_stop.clone();
+        assert!(!stopped.load(Ordering::Relaxed));
+
+        app.set_macros_enabled(false);
+        assert!(stopped.load(Ordering::Relaxed), "the rest of the macro is dropped");
+        for id in [playing, recording] {
+            let mac = &app.sessions.get(id).unwrap().state.mac;
+            assert!(!mac.playing && !mac.play_paused && !mac.recording);
+            assert_eq!(mac.steps, steps);
+        }
+        assert_eq!(app.sessions.get(recording).unwrap().state.mac.macro_name, "unsaved");
+
+        // Switching on again starts nothing, and a new playback is not
+        // stopped by the old one's stop.
+        app.set_macros_enabled(true);
+        let mac = &app.sessions.get(playing).unwrap().state.mac;
+        assert!(!mac.playing && stopped.load(Ordering::Relaxed));
+        app.with_session(playing, |app| app.start_playback());
+        let mac = &app.sessions.get(playing).unwrap().state.mac;
+        assert!(mac.playing && !mac.play_stop.load(Ordering::Relaxed));
+        assert!(stopped.load(Ordering::Relaxed));
+    }
 }

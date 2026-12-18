@@ -1853,6 +1853,16 @@ impl OptiVncApp {
     #[cfg(feature = "macros")]
     pub fn set_macros_enabled(&mut self, enabled: bool) {
         self.macros_enabled = enabled;
+        if !enabled {
+            // Every session: the tabs, the detached windows and the one
+            // swapped in, if any.
+            let sessions = self.sessions.iter_mut().map(|session| &mut session.state);
+            for session in std::iter::once(&mut self.s).chain(sessions) {
+                if let Some(stopped) = session.mac.switch_off() {
+                    session.status = stopped;
+                }
+            }
+        }
     }
 
     /// Offer "Open SFTP to this host" on connected sessions.

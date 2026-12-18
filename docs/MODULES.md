@@ -20,7 +20,17 @@ OptiVNC reads `modules.toml` at startup from its settings folder, beside
 A missing file means no modules. If the file cannot be read or is invalid,
 every module stays off and the top bar shows the error. Unknown keys are
 errors, so a misspelled module name is reported instead of being ignored.
-A change takes effect the next time OptiVNC starts.
+
+The **⚙ Modules** button in the top bar edits the file for you: it has a
+switch for macros and for each on/off key of `[mcp]`. A copy built without
+macros leaves the macro switches out. `keep_connected` and the
+`[mcp.hosts.…]` tables have no switch: change those in the file by hand.
+Saving creates the file if needed, keeps its comments, `keep_connected`
+and the `[mcp.hosts.…]` tables, and switches macros on or off at once. A
+file with an error is shown with that error and is not rewritten.
+
+A change made to the file by hand takes effect the next time OptiVNC
+starts.
 
 ## Format
 

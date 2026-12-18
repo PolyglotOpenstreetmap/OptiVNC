@@ -27,6 +27,9 @@ pub(super) struct DesktopApp {
     rules_path: Option<PathBuf>,
     /// Latest rules load or import outcome, and whether it is an error.
     rules_status: Option<(String, bool)>,
+    /// What is wrong with the modules file or with what it asks for. Kept
+    /// apart from `rules_status`, so that neither replaces the other.
+    modules_status: Option<String>,
     /// A validated file waiting for confirmation to replace the current one.
     rules_replace: Option<PathBuf>,
     /// The `sftp://` link the program was started on, opened on the first
@@ -40,6 +43,63 @@ pub(super) struct DesktopApp {
     /// Outcome of the last "Register links" click, and whether it failed.
     #[cfg(target_os = "windows")]
     register_status: Option<(String, bool)>,
+    /// Where `modules.toml` is read from and written to.
+    modules_path: Option<PathBuf>,
+    /// The open "Modules" dialog.
+    modules_dialog: Option<ModulesDialog>,
+}
+
+/// The "Modules" dialog: the switches of `modules.toml` being edited.
+struct ModulesDialog {
+    /// The file as read when the dialog opened, with the user's changes;
+    /// an error when the file cannot be used, which is then all it shows.
+    edit: Result<Modules, String>,
+    /// Why the last "Save" did not work.
+    save_error: Option<String>,
+}
+
+/// The checkboxes of the "Modules" dialog.
+fn module_switches(ui: &mut egui::Ui, modules: &mut Modules) {
+    // A copy built without macros says nothing about them; what the file
+    // asks for stays in it.
+    let built_in = cfg!(feature = "macros");
+    if built_in {
+        ui.checkbox(&mut modules.macros, "Macros")
+            .on_hover_text("Macro recording, playback and editing in a VNC session.");
+        ui.add_space(8.0);
+    }
+
+    let macros = modules.macros_active();
+    let mcp = &mut modules.mcp;
+    ui.checkbox(&mut mcp.enabled, "MCP server (optivnc mcp)")
+        .on_hover_text(
+            "Lets an AI assistant use OptiVNC. Alone, the assistant can only read \
+             the list of saved hosts.",
+        );
+    ui.indent("mcp_permissions", |ui| {
+        ui.add_enabled_ui(mcp.enabled, |ui| {
+            ui.checkbox(&mut mcp.view_screens, "Look at the screen of a saved host");
+            ui.checkbox(&mut mcp.send_input, "Click and type on a saved host");
+            ui.checkbox(&mut mcp.read_files, "List, read and download files over SFTP");
+            ui.checkbox(&mut mcp.write_files, "Upload new files over SFTP");
+            if built_in {
+                ui.add_enabled_ui(macros, |ui| {
+                    let needs = "Needs the macro module.";
+                    ui.checkbox(&mut mcp.run_macros, "Run the macros in the macros folder")
+                        .on_disabled_hover_text(needs);
+                    ui.checkbox(&mut mcp.edit_macros, "Read, add and change those macros")
+                        .on_disabled_hover_text(needs);
+                });
+            }
+        });
+        if !mcp.hosts.is_empty() {
+            ui.weak(format!(
+                "{} host table(s) in the file change these for single hosts; they are kept.",
+                mcp.hosts.len()
+            ));
+        }
+        ui.weak("The server reads these when the assistant starts it.");
+    });
 }
 
 /// Where an `sftp://` link goes. The port is the link's, else the SFTP port
@@ -112,6 +172,19 @@ fn load_modules(path: Option<&Path>) -> (Modules, Option<String>) {
 /// a program that manages a site's machines can supply them.
 pub fn hosts_path() -> Option<PathBuf> {
     eframe::storage_dir(APP_ID).map(|folder| folder.join(crate::provided_hosts::HOSTS_FILE))
+}
+
+/// What the top bar says, and whether it is an error: the rules status
+/// and, with it or alone, the problem with the modules.
+fn shown_status(
+    rules: Option<&(String, bool)>,
+    modules: Option<&str>,
+) -> Option<(String, bool)> {
+    match (rules, modules) {
+        (Some((text, _)), Some(note)) => Some((format!("{text}\n{note}"), true)),
+        (None, Some(note)) => Some((note.to_string(), true)),
+        (rules, None) => rules.cloned(),
+    }
 }
 
 /// Load the rules; any problem leaves no rules and a message to show.
@@ -198,16 +271,11 @@ impl DesktopApp {
             inbox.set_waker(move || ctx.request_repaint());
         }
         let rules_path = rules_path();
-        let (rules, mut rules_status) = load_rules(rules_path.as_deref());
-        let (modules, modules_note) = load_modules(modules_path().as_deref());
-        if let Some(note) = modules_note {
-            // Shown in the top bar with (or instead of) a rules problem.
-            let text = match rules_status.take() {
-                Some((rules_text, _)) => format!("{rules_text}\n{note}"),
-                None => note,
-            };
-            rules_status = Some((text, true));
-        }
+        let (rules, rules_status) = load_rules(rules_path.as_deref());
+        let modules_path = modules_path();
+        // Its note is shown in the top bar with (or instead of) a rules
+        // problem: see `shown_status`.
+        let (modules, modules_status) = load_modules(modules_path.as_deref());
         let (initial, sftp_launch) = match launch {
             Some(Launch::Vnc(initial)) => (Some(initial), None),
             Some(Launch::Sftp(launch)) => (None, Some(launch)),
@@ -235,15 +303,93 @@ impl DesktopApp {
             rules,
             rules_path,
             rules_status,
+            modules_status,
             rules_replace: None,
             pending_sftp,
             inbox,
             hosts_file_seen: None,
             #[cfg(target_os = "windows")]
             register_status: None,
+            modules_path,
+            modules_dialog: None,
         };
         app.merge_hosts_file();
         app
+    }
+
+    /// "Modules": open the dialog on the modules file as it is now.
+    fn modules_controls(&mut self, ui: &mut egui::Ui) {
+        let location = self
+            .modules_path
+            .as_ref()
+            .map_or_else(|| "unavailable".into(), |path| path.display().to_string());
+        if ui
+            .button("⚙ Modules")
+            .on_hover_text(format!(
+                "Turn macros and the MCP server on or off ({location}). See docs/MODULES.md."
+            ))
+            .clicked()
+        {
+            let edit = match &self.modules_path {
+                Some(path) => Modules::load(path),
+                None => Err("This system has no settings folder for a modules file.".into()),
+            };
+            self.modules_dialog = Some(ModulesDialog {
+                edit,
+                save_error: None,
+            });
+        }
+    }
+
+    fn modules_dialog(&mut self, ctx: &egui::Context) {
+        let Some(dialog) = &mut self.modules_dialog else {
+            return;
+        };
+        let mut save = false;
+        let response = egui::Modal::new(egui::Id::unique("modules")).show(ctx, |ui| {
+            ui.heading("Modules");
+            if let Some(path) = &self.modules_path {
+                ui.weak(path.display().to_string());
+            }
+            ui.add_space(8.0);
+            match &mut dialog.edit {
+                Ok(modules) => module_switches(ui, modules),
+                Err(error) => {
+                    ui.colored_label(ui.visuals().error_fg_color, error.as_str());
+                    ui.label("Correct or remove the file, then open this dialog again.");
+                }
+            }
+            if let Some(error) = &dialog.save_error {
+                ui.colored_label(ui.visuals().error_fg_color, error);
+            }
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                save = ui
+                    .add_enabled(dialog.edit.is_ok(), egui::Button::new("Save"))
+                    .clicked();
+                if ui.button("Cancel").clicked() {
+                    ui.close();
+                }
+            });
+        });
+        if save {
+            if let (Ok(modules), Some(path)) = (&dialog.edit, &self.modules_path) {
+                match modules.save(path) {
+                    Ok(()) => {
+                        // Macros switch at once. The file is valid now, so
+                        // only what it asks for can still be wrong; what
+                        // the top bar says about rules and hosts stays.
+                        #[cfg(feature = "macros")]
+                        self.vnc.set_macros_enabled(modules.macros_active());
+                        self.modules_status = modules.unavailable();
+                        self.modules_dialog = None;
+                    }
+                    Err(error) => dialog.save_error = Some(error),
+                }
+            }
+        } else if response.should_close() {
+            self.modules_dialog = None;
+        }
     }
 
     /// "Register links": make this program open `.vnc` files and `vnc://`
@@ -400,7 +546,7 @@ impl DesktopApp {
         {
             self.pick_rules();
         }
-        match &self.rules_status {
+        match &shown_status(self.rules_status.as_ref(), self.modules_status.as_deref()) {
             Some((message, true)) => {
                 ui.add(
                     egui::Label::new(RichText::new(message).color(ui.visuals().error_fg_color))
@@ -500,6 +646,8 @@ impl eframe::App for DesktopApp {
                 ui.selectable_value(&mut self.workspace, Workspace::Vnc, "VNC");
                 ui.selectable_value(&mut self.workspace, Workspace::Sftp, "SFTP");
                 ui.separator();
+                self.modules_controls(ui);
+                ui.separator();
                 self.rules_controls(ui);
                 #[cfg(target_os = "windows")]
                 {
@@ -546,6 +694,7 @@ impl eframe::App for DesktopApp {
             ctx.request_repaint();
         }
         self.rules_dialog(&ctx);
+        self.modules_dialog(&ctx);
     }
 
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
@@ -822,6 +971,23 @@ username = "other"
             rule_accounts(&rules, "relay.example.com", Port::Sftp(2222))[0].username,
             "other"
         );
+    }
+
+    #[test]
+    fn a_modules_problem_is_shown_beside_the_rules_status_not_instead_of_it() {
+        let hosts = ("Hosts not loaded: no such host".to_string(), true);
+        let imported = ("Imported 2 rule(s).".to_string(), false);
+        let note = "Modules not loaded: modules.toml: bad";
+
+        assert_eq!(shown_status(None, None), None);
+        assert_eq!(shown_status(Some(&imported), None), Some(imported.clone()));
+        assert_eq!(shown_status(None, Some(note)), Some((note.to_string(), true)));
+        let (both, error) = shown_status(Some(&hosts), Some(note)).unwrap();
+        assert!(error && both.contains(&hosts.0) && both.contains(note), "{both}");
+        // With the modules problem gone, the hosts warning is still there.
+        assert_eq!(shown_status(Some(&hosts), None), Some(hosts.clone()));
+        // A modules problem makes an error of the line it is added to.
+        assert!(shown_status(Some(&imported), Some(note)).unwrap().1);
     }
 
     #[test]

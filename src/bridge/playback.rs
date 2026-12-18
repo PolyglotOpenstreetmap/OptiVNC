@@ -1,5 +1,7 @@
 //! Macro playback inside the bridge task (the `macros` feature).
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::time::Duration;
 
@@ -11,6 +13,21 @@ use crate::macro_engine::{MacroStep, Sub};
 use crate::vnc::client::VncClient;
 
 // ── Play-control helpers ──────────────────────────────────────────────────────
+
+tokio::task_local! {
+    /// Set by the UI to end the macro being played: see [`stop_asked`].
+    static STOPPED: Arc<AtomicBool>;
+}
+
+/// Whether the UI has stopped the macro being played. Unlike `PlayStop`,
+/// which waits in the queue of commands, this is seen at once and by every
+/// level of the macro: no step is started after it, and a text being typed
+/// ends at the current character.
+fn stop_asked() -> bool {
+    STOPPED
+        .try_with(|stopped| stopped.load(Ordering::Relaxed))
+        .unwrap_or(false)
+}
 
 #[derive(Eq, PartialEq)]
 enum PlayCtrl {
@@ -38,6 +55,9 @@ fn poll_play_ctrl(cmd_rx: &mpsc::Receiver<VncCommand>) -> PlayCtrl {
 async fn wait_for_resume(cmd_rx: &mut mpsc::Receiver<VncCommand>) -> PlayCtrl {
     loop {
         tokio::time::sleep(Duration::from_millis(50)).await;
+        if stop_asked() {
+            return PlayCtrl::Stop;
+        }
         while let Ok(cmd) = cmd_rx.try_recv() {
             match cmd {
                 VncCommand::PlayResume => return PlayCtrl::Continue,
@@ -59,6 +79,12 @@ async fn release_mouse(client: &Option<VncClient>) {
     }
 }
 
+/// Run `playback`, a call of [`execute_macro`], so that the rest of the
+/// macro is dropped once `stopped` is set.
+pub(super) async fn stoppable(stopped: Arc<AtomicBool>, playback: impl Future<Output = ()>) {
+    STOPPED.scope(stopped, playback).await;
+}
+
 pub(super) async fn execute_macro(
     steps: Vec<MacroStep>,
     subs: Vec<Sub>,
@@ -72,6 +98,10 @@ pub(super) async fn execute_macro(
     let mut i = 0;
 
     while i < total {
+        if stop_asked() {
+            break;
+        }
+
         // Empty groups and Labels are UI/anchor-only; skip them silently.
         if matches!(&steps[i], MacroStep::Group { steps: s, .. } if s.is_empty())
             || matches!(&steps[i], MacroStep::Label { .. })
@@ -253,6 +283,11 @@ pub(super) async fn execute_macro(
             .map(|_| None),
         };
 
+        // Stopped during the step: its outcome no longer matters.
+        if stop_asked() {
+            break;
+        }
+
         match step_result {
             Ok(None) => {
                 // Check for a pending Pause or Stop after successful step
@@ -420,6 +455,9 @@ fn exec_nested_depth<'a>(
             ));
         }
         for step in steps {
+            if stop_asked() {
+                return Err("Stopped by user".into());
+            }
             match step {
                 MacroStep::Label { .. } => {} // anchor — no-op inside branches
                 MacroStep::JumpTo { label } => return Ok(Some(label.clone())),
@@ -444,6 +482,9 @@ fn exec_nested_depth<'a>(
                     steps: nested,
                 } => {
                     for _ in 0..*count {
+                        if stop_asked() {
+                            return Err("Stopped by user".into());
+                        }
                         if let Some(lbl) = exec_nested_depth(
                             nested,
                             scale_x,
@@ -686,6 +727,9 @@ async fn run_step(
         }
         MacroStep::TypeText { text } => {
             for ch in text.chars() {
+                if stop_asked() {
+                    return Err("Stopped by user".into());
+                }
                 let sym = keysym::from_char(ch);
                 if ch.is_ascii_uppercase() {
                     c.send_key(keysym::SHIFT_L, true).await.ok();
@@ -720,7 +764,7 @@ async fn run_step(
             let end = tokio::time::Instant::now() + Duration::from_millis(*ms);
             while tokio::time::Instant::now() < end {
                 tokio::time::sleep(Duration::from_millis(50)).await;
-                if let Ok(VncCommand::PlayStop) = cmd_rx.try_recv() {
+                if stop_asked() || matches!(cmd_rx.try_recv(), Ok(VncCommand::PlayStop)) {
                     return Err("Stopped by user".into());
                 }
                 c.request_update(true).await.ok();
@@ -774,7 +818,7 @@ async fn run_step(
                         "Verify region '{label}' timed out after {timeout_ms}ms"
                     ));
                 }
-                if let Ok(VncCommand::PlayStop) = cmd_rx.try_recv() {
+                if stop_asked() || matches!(cmd_rx.try_recv(), Ok(VncCommand::PlayStop)) {
                     return Err("Stopped by user".into());
                 }
                 tokio::time::sleep(Duration::from_millis(100)).await;
@@ -829,7 +873,7 @@ async fn run_step(
                         "Image verify '{label}' timed out after {timeout_ms}ms"
                     ));
                 }
-                if let Ok(VncCommand::PlayStop) = cmd_rx.try_recv() {
+                if stop_asked() || matches!(cmd_rx.try_recv(), Ok(VncCommand::PlayStop)) {
                     return Err("Stopped by user".into());
                 }
                 tokio::time::sleep(Duration::from_millis(100)).await;
@@ -870,7 +914,7 @@ async fn run_step(
                 if tokio::time::Instant::now() >= deadline {
                     return Err(format!("WaitForPixel at ({x},{y}) timed out"));
                 }
-                if let Ok(VncCommand::PlayStop) = cmd_rx.try_recv() {
+                if stop_asked() || matches!(cmd_rx.try_recv(), Ok(VncCommand::PlayStop)) {
                     return Err("Stopped by user".into());
                 }
                 // Pace the polling: when the server answers update requests
@@ -941,7 +985,7 @@ async fn run_step(
                         "OCR verify '{label}' timed out: expected \"{expected_text}\", last read \"{recognized}\""
                     ));
                 }
-                if let Ok(VncCommand::PlayStop) = cmd_rx.try_recv() {
+                if stop_asked() || matches!(cmd_rx.try_recv(), Ok(VncCommand::PlayStop)) {
                     return Err("Stopped by user".into());
                 }
                 tokio::time::sleep(Duration::from_millis(200)).await;
@@ -1138,5 +1182,60 @@ mod region_tests {
         assert!(!region_image_matches(&black, 10, 10, 7, 6, 4, 4, &reference, 0, 1.0));
         assert!(!region_image_matches(&black, 10, 10, 6, 7, 4, 4, &reference, 0, 1.0));
         assert!(!region_image_matches(&black, 10, 10, 6, 6, 0, 4, &reference, 0, 1.0));
+    }
+}
+
+#[cfg(test)]
+mod stop_tests {
+    use super::*;
+
+    /// Play one click without a connection; `stopped` says whether the
+    /// macro was stopped before it began. The events it sent come back.
+    fn play_a_click(
+        stopped: Arc<AtomicBool>,
+        on_event: impl Fn(&BridgeEvent) + Send,
+    ) -> Vec<String> {
+        let (event_tx, event_rx) = mpsc::channel();
+        let (_cmd_tx, mut cmd_rx) = mpsc::sync_channel(8);
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        std::thread::scope(|scope| {
+            let seen = scope.spawn(move || {
+                let mut seen = Vec::new();
+                for event in event_rx {
+                    on_event(&event);
+                    seen.push(format!("{event:?}"));
+                }
+                seen
+            });
+            let click = vec![MacroStep::Click { x: 1, y: 1 }];
+            let mut client = None;
+            let playback =
+                execute_macro(click, Vec::new(), 1.0, 1.0, &mut client, &event_tx, &mut cmd_rx);
+            runtime.block_on(stoppable(stopped, playback));
+            drop(event_tx);
+            seen.join().unwrap()
+        })
+    }
+
+    #[test]
+    fn a_macro_stopped_before_it_starts_runs_no_step() {
+        let seen = play_a_click(Arc::new(AtomicBool::new(true)), |_| {});
+        assert_eq!(seen, ["PlaybackDone"]);
+    }
+
+    /// Without a connection the click fails and the macro waits for the
+    /// user; stopping it there ends it.
+    #[test]
+    fn a_paused_macro_ends_when_it_is_stopped() {
+        let stopped = Arc::new(AtomicBool::new(false));
+        let seen = play_a_click(stopped.clone(), |event| {
+            if matches!(event, BridgeEvent::PlaybackPaused { .. }) {
+                stopped.store(true, Ordering::Relaxed);
+            }
+        });
+        assert!(seen.last().unwrap().starts_with("PlaybackFailed"), "{seen:?}");
     }
 }
