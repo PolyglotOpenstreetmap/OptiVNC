@@ -492,6 +492,8 @@ impl OptiVncApp {
                         self.s.send_cmd(VncCommand::PlayStop).ok();
                         self.s.mac.playing = false;
                         self.s.mac.play_paused = false;
+                        self.s.mac.playing_step = None;
+                        self.s.mac.playback_step_start = None;
                         self.s.status = "Playback aborted".into();
                     }
                     // Show the pause reason inline
@@ -512,6 +514,8 @@ impl OptiVncApp {
                     {
                         self.s.send_cmd(VncCommand::PlayStop).ok();
                         self.s.mac.playing = false;
+                        self.s.mac.playing_step = None;
+                        self.s.mac.playback_step_start = None;
                         self.s.status = "Playback stopped".into();
                     }
                 }

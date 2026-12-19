@@ -384,12 +384,13 @@ pub(super) async fn execute_macro(
                         PlayCtrl::Skip => {
                             i += 1;
                         }
-                        PlayCtrl::Stop | PlayCtrl::Pause => {
-                            let _ = if stop_asked() {
-                                event_tx.send(BridgeEvent::PlaybackStopped)
-                            } else {
-                                event_tx.send(BridgeEvent::PlaybackFailed { step: i, reason })
-                            };
+                        // Stopped by the user (Abort, or the stop flag): not a failure.
+                        PlayCtrl::Stop => {
+                            let _ = event_tx.send(BridgeEvent::PlaybackStopped);
+                            return;
+                        }
+                        PlayCtrl::Pause => {
+                            let _ = event_tx.send(BridgeEvent::PlaybackFailed { step: i, reason });
                             return;
                         }
                     }
@@ -1201,10 +1202,10 @@ mod stop_tests {
     /// macro was stopped before it began. The events it sent come back.
     fn play_a_click(
         stopped: Arc<AtomicBool>,
-        on_event: impl Fn(&BridgeEvent) + Send,
+        on_event: impl Fn(&BridgeEvent, &mpsc::SyncSender<VncCommand>) + Send,
     ) -> Vec<String> {
         let (event_tx, event_rx) = mpsc::channel();
-        let (_cmd_tx, mut cmd_rx) = mpsc::sync_channel(8);
+        let (cmd_tx, mut cmd_rx) = mpsc::sync_channel(8);
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -1213,7 +1214,7 @@ mod stop_tests {
             let seen = scope.spawn(move || {
                 let mut seen = Vec::new();
                 for event in event_rx {
-                    on_event(&event);
+                    on_event(&event, &cmd_tx);
                     seen.push(format!("{event:?}"));
                 }
                 seen
@@ -1230,7 +1231,7 @@ mod stop_tests {
 
     #[test]
     fn a_macro_stopped_before_it_starts_runs_no_step() {
-        let seen = play_a_click(Arc::new(AtomicBool::new(true)), |_| {});
+        let seen = play_a_click(Arc::new(AtomicBool::new(true)), |_, _| {});
         assert_eq!(seen, ["PlaybackStopped"]);
     }
 
@@ -1239,9 +1240,20 @@ mod stop_tests {
     #[test]
     fn a_paused_macro_ends_when_it_is_stopped() {
         let stopped = Arc::new(AtomicBool::new(false));
-        let seen = play_a_click(stopped.clone(), |event| {
+        let seen = play_a_click(stopped.clone(), |event, _| {
             if matches!(event, BridgeEvent::PlaybackPaused { .. }) {
                 stopped.store(true, Ordering::Relaxed);
+            }
+        });
+        assert_eq!(seen.last().unwrap(), "PlaybackStopped", "{seen:?}");
+    }
+
+    /// Abort at a failure pause arrives as a command, not through the flag.
+    #[test]
+    fn aborting_a_paused_macro_reports_it_stopped_not_failed() {
+        let seen = play_a_click(Arc::new(AtomicBool::new(false)), |event, commands| {
+            if matches!(event, BridgeEvent::PlaybackPaused { .. }) {
+                commands.send(VncCommand::PlayStop).unwrap();
             }
         });
         assert_eq!(seen.last().unwrap(), "PlaybackStopped", "{seen:?}");
