@@ -12,6 +12,7 @@ use optivnc::gui;
 #[derive(Parser)]
 #[command(
     name = "optivnc",
+    version,
     about = "VNC automation tool  —  run without a subcommand to open the GUI"
 )]
 struct Cli {
