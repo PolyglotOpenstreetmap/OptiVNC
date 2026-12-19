@@ -38,7 +38,7 @@ pub enum VncCommand {
         text: String,
     },
     FullRefresh,
-    /// Execute a macro; results come back as PlaybackStep / PlaybackDone / PlaybackPaused
+    /// Execute a macro; results come back as PlaybackStep / PlaybackDone / PlaybackStopped / PlaybackPaused
     #[cfg(feature = "macros")]
     PlayMacro {
         steps: Vec<MacroStep>,
@@ -101,6 +101,10 @@ pub enum BridgeEvent {
     },
     #[cfg(feature = "macros")]
     PlaybackDone,
+    /// The macro was cancelled (the user stopped it, or macros were switched
+    /// off) and the rest of it was dropped. Not a completion, not a failure.
+    #[cfg(feature = "macros")]
+    PlaybackStopped,
     /// A step failed *or* the user manually paused.  Execution is now waiting
     /// for PlayResume / PlaySkip / PlayStop.
     #[cfg(feature = "macros")]

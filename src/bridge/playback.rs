@@ -294,7 +294,7 @@ pub(super) async fn execute_macro(
                 match poll_play_ctrl(cmd_rx) {
                     PlayCtrl::Stop => {
                         release_mouse(client).await;
-                        let _ = event_tx.send(BridgeEvent::PlaybackDone);
+                        let _ = event_tx.send(BridgeEvent::PlaybackStopped);
                         return;
                     }
                     PlayCtrl::Pause => {
@@ -305,7 +305,7 @@ pub(super) async fn execute_macro(
                         match wait_for_resume(cmd_rx).await {
                             PlayCtrl::Stop => {
                                 release_mouse(client).await;
-                                let _ = event_tx.send(BridgeEvent::PlaybackDone);
+                                let _ = event_tx.send(BridgeEvent::PlaybackStopped);
                                 return;
                             }
                             _ => {} // Resume or Skip — just continue
@@ -385,7 +385,11 @@ pub(super) async fn execute_macro(
                             i += 1;
                         }
                         PlayCtrl::Stop | PlayCtrl::Pause => {
-                            let _ = event_tx.send(BridgeEvent::PlaybackFailed { step: i, reason });
+                            let _ = if stop_asked() {
+                                event_tx.send(BridgeEvent::PlaybackStopped)
+                            } else {
+                                event_tx.send(BridgeEvent::PlaybackFailed { step: i, reason })
+                            };
                             return;
                         }
                     }
@@ -406,7 +410,11 @@ pub(super) async fn execute_macro(
         }
     }
     release_mouse(client).await;
-    let _ = event_tx.send(BridgeEvent::PlaybackDone);
+    let _ = event_tx.send(if stop_asked() {
+        BridgeEvent::PlaybackStopped
+    } else {
+        BridgeEvent::PlaybackDone
+    });
 }
 
 /// Scale a coordinate by a ratio, clamped to u16 range.
@@ -1223,7 +1231,7 @@ mod stop_tests {
     #[test]
     fn a_macro_stopped_before_it_starts_runs_no_step() {
         let seen = play_a_click(Arc::new(AtomicBool::new(true)), |_| {});
-        assert_eq!(seen, ["PlaybackDone"]);
+        assert_eq!(seen, ["PlaybackStopped"]);
     }
 
     /// Without a connection the click fails and the macro waits for the
@@ -1236,6 +1244,6 @@ mod stop_tests {
                 stopped.store(true, Ordering::Relaxed);
             }
         });
-        assert!(seen.last().unwrap().starts_with("PlaybackFailed"), "{seen:?}");
+        assert_eq!(seen.last().unwrap(), "PlaybackStopped", "{seen:?}");
     }
 }
