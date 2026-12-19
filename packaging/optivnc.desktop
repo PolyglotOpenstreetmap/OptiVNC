@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=OptiVNC
+Comment=VNC and SFTP client
+Exec=optivnc %u
+Icon=optivnc
+Terminal=false
+Categories=Network;RemoteAccess;
+MimeType=x-scheme-handler/vnc;x-scheme-handler/sftp;
+StartupWMClass=OptiVNC

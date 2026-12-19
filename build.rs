@@ -1,15 +1,14 @@
 use std::{env, fs, path::Path};
 
 fn main() {
-    // The program icon, on Windows. Only this package's own program gets
-    // it, not a program that uses OptiVNC as a library.
-    println!("cargo:rerun-if-changed=assets/optivnc.rc");
+    // The program icon and version, on Windows. Only this package's own
+    // program gets them, not a program that uses OptiVNC as a library.
     println!("cargo:rerun-if-changed=assets/icons/Windows/OptiVNC.ico");
     #[cfg(windows)]
     if env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
-        embed_resource::compile("assets/optivnc.rc", embed_resource::NONE)
+        embed_resource::compile(windows_resources(), embed_resource::NONE)
             .manifest_optional()
-            .expect("cannot embed the program icon");
+            .expect("cannot embed the program icon and version");
     }
 
     // The OCR models are only used by the `macros` feature.
@@ -40,4 +39,49 @@ fn main() {
             fs::copy(&src, &dst).unwrap_or_else(|e| panic!("failed to copy {name}: {e}"));
         }
     }
+}
+
+/// Writes the resource script: the icon, and the version that installers
+/// and launchers read from the program file.
+#[cfg(windows)]
+fn windows_resources() -> std::path::PathBuf {
+    let var = |name: &str| env::var(name).expect("set by Cargo");
+    let version = var("CARGO_PKG_VERSION");
+    let numbers = format!(
+        "{},{},{},0",
+        var("CARGO_PKG_VERSION_MAJOR"),
+        var("CARGO_PKG_VERSION_MINOR"),
+        var("CARGO_PKG_VERSION_PATCH")
+    );
+    let icon = Path::new(&var("CARGO_MANIFEST_DIR"))
+        .join("assets/icons/Windows/OptiVNC.ico")
+        .display()
+        .to_string()
+        .replace('\\', "/");
+    let script = format!(
+        r#"1 ICON "{icon}"
+1 VERSIONINFO
+FILEVERSION {numbers}
+PRODUCTVERSION {numbers}
+BEGIN
+  BLOCK "StringFileInfo"
+  BEGIN
+    BLOCK "040904B0"
+    BEGIN
+      VALUE "FileDescription", "OptiVNC"
+      VALUE "FileVersion", "{version}"
+      VALUE "ProductName", "OptiVNC"
+      VALUE "ProductVersion", "{version}"
+    END
+  END
+  BLOCK "VarFileInfo"
+  BEGIN
+    VALUE "Translation", 0x409, 1200
+  END
+END
+"#
+    );
+    let path = Path::new(&var("OUT_DIR")).join("optivnc.rc");
+    fs::write(&path, script).expect("cannot write the resource script");
+    path
 }
