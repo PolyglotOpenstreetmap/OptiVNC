@@ -2480,7 +2480,7 @@ mod session_tests {
         first.bridge = Some(Bridge {
             cmd_tx,
             event_rx,
-            frames_queued: Default::default(),
+            queue: Default::default(),
         });
         let app = OptiVncApp::assemble(first, HostList::default(), TlsPolicy::default(), false, false);
         (app, cmd_rx)
@@ -2615,7 +2615,7 @@ mod session_tests {
         first.bridge = Some(Bridge {
             cmd_tx,
             event_rx,
-            frames_queued: Default::default(),
+            queue: Default::default(),
         });
         let app = OptiVncApp::assemble(first, HostList::default(), TlsPolicy::default(), false, false);
         (app, cmd_rx)

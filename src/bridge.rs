@@ -1,4 +1,4 @@
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::collections::VecDeque;
 use std::sync::mpsc::{self, Receiver, SendError, SyncSender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -127,10 +127,9 @@ pub enum BridgeEvent {
 pub struct Bridge {
     pub cmd_tx: SyncSender<VncCommand>,
     pub event_rx: Receiver<BridgeEvent>,
-    /// `Frame` events sent but not yet received; shared with the sender's
-    /// [`EventTx`]. Decrement it for every `Frame` taken from `event_rx`
-    /// (see [`Bridge::try_event`]).
-    pub frames_queued: Arc<AtomicUsize>,
+    /// Shared with the bridge's [`EventTx`]; read events with
+    /// [`Bridge::try_event`], which keeps it in step with `event_rx`.
+    pub queue: Arc<EventQueue>,
 }
 
 impl Bridge {
@@ -138,8 +137,8 @@ impl Bridge {
     pub fn spawn() -> Self {
         let (cmd_tx, cmd_rx) = mpsc::sync_channel::<VncCommand>(128);
         let (tx, event_rx) = mpsc::channel::<BridgeEvent>();
-        let frames_queued = Arc::new(AtomicUsize::new(0));
-        let event_tx = EventTx::new(tx, Arc::clone(&frames_queued));
+        let queue = Arc::new(EventQueue::default());
+        let event_tx = EventTx::new(tx, Arc::clone(&queue));
 
         std::thread::Builder::new()
             .name("vnc-bridge".into())
@@ -155,91 +154,99 @@ impl Bridge {
         Bridge {
             cmd_tx,
             event_rx,
-            frames_queued,
+            queue,
         }
     }
 
-    /// Next pending event, if any, keeping the queued-frame count in step.
+    /// Next pending event, if any: from the channel first, then, once it is
+    /// empty, from the overflow (see [`EventQueue`]).
     pub fn try_event(&self) -> Option<BridgeEvent> {
-        let evt = self.event_rx.try_recv().ok()?;
-        if matches!(evt, BridgeEvent::Frame { .. }) {
-            // Saturating: a test-built `Bridge` can see frames nobody counted.
-            let _ = self
-                .frames_queued
-                .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
-                    Some(n.saturating_sub(1))
-                });
+        // Held across the channel read: the sender only uses the channel under
+        // this lock, so "channel empty" here really means the overflow is next.
+        let mut q = self.queue.lock();
+        match self.event_rx.try_recv() {
+            Ok(evt) => {
+                if is_frame(&evt) {
+                    // Saturating: a test-built `Bridge` can see frames nobody counted.
+                    q.frames_in_channel = q.frames_in_channel.saturating_sub(1);
+                }
+                Some(evt)
+            }
+            Err(_) => q.overflow.pop_front(),
         }
-        Some(evt)
     }
 }
 
-// ── Event sender: VNC thread → UI ────────────────────────────────────────────
+// ── Event queue: VNC thread → UI ─────────────────────────────────────────────
 
-/// At most this many `Frame` events wait in the UI's queue at once.
+/// At most this many `Frame` events wait in the UI's channel at once.
 ///
 /// Each frame is a full copy of the remote screen (~8 MB at 1920×1080). When
 /// the window stops repainting — minimised or hidden on some platforms — the
-/// UI stops draining its queue, and without a cap every update from the
+/// UI stops reading its events, and without a cap every update from the
 /// server would pile up in memory, then be decoded and uploaded one by one on
-/// restore. Over the cap, only the newest frame is held back (see
-/// [`EventTx::flush`]); older ones are dropped, since only the last is shown.
+/// restore.
 const MAX_QUEUED_FRAMES: usize = 2;
 
-/// Sends [`BridgeEvent`]s to the UI, capping how many frames can queue up.
+/// What the bridge's [`EventTx`] and the UI's [`Bridge::try_event`] share.
 ///
-/// Event order is preserved: a held-back frame is sent before any later
-/// non-frame event, so the UI never sees, say, a `Disconnected` overtaken by
-/// a frame from before it.
+/// Events go straight onto the channel until it holds `MAX_QUEUED_FRAMES`
+/// frames. From then on every event, frame or not, goes to `overflow` instead,
+/// until the UI has read the channel empty and then the overflow empty. The UI
+/// reads the overflow itself, so nothing waits on the sender to flush it (the
+/// sender may be busy playing a macro). The overflow keeps at most one frame: a
+/// newer frame drops the older one and goes to the back, behind every event
+/// sent before it. So the UI sees events in the order they were sent, with
+/// only some intermediate frames left out, and always gets the newest frame;
+/// at most `MAX_QUEUED_FRAMES + 1` frames are held at any time.
+#[derive(Default)]
+pub struct EventQueue {
+    state: Mutex<QueueState>,
+}
+
+#[derive(Default)]
+struct QueueState {
+    /// `Frame` events on the channel that the UI has not read yet.
+    frames_in_channel: usize,
+    /// Events waiting behind a full channel, oldest first.
+    overflow: VecDeque<BridgeEvent>,
+}
+
+impl EventQueue {
+    fn lock(&self) -> std::sync::MutexGuard<'_, QueueState> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+fn is_frame(evt: &BridgeEvent) -> bool {
+    matches!(evt, BridgeEvent::Frame { .. })
+}
+
+/// Sends [`BridgeEvent`]s to the UI through an [`EventQueue`].
 pub(crate) struct EventTx {
     tx: mpsc::Sender<BridgeEvent>,
-    frames_queued: Arc<AtomicUsize>,
-    held_frame: Mutex<Option<BridgeEvent>>,
+    queue: Arc<EventQueue>,
 }
 
 impl EventTx {
-    pub(crate) fn new(tx: mpsc::Sender<BridgeEvent>, frames_queued: Arc<AtomicUsize>) -> Self {
-        Self {
-            tx,
-            frames_queued,
-            held_frame: Mutex::new(None),
-        }
+    pub(crate) fn new(tx: mpsc::Sender<BridgeEvent>, queue: Arc<EventQueue>) -> Self {
+        Self { tx, queue }
     }
 
     pub(crate) fn send(&self, evt: BridgeEvent) -> Result<(), SendError<BridgeEvent>> {
-        let mut held = self.held_frame.lock().unwrap_or_else(|e| e.into_inner());
-        if matches!(evt, BridgeEvent::Frame { .. }) {
-            if self.frames_queued.load(Ordering::Acquire) >= MAX_QUEUED_FRAMES {
-                // Replaces (drops) any older held frame.
-                *held = Some(evt);
-                return Ok(());
+        let mut q = self.queue.lock();
+        let frame = is_frame(&evt);
+        if q.overflow.is_empty() && (!frame || q.frames_in_channel < MAX_QUEUED_FRAMES) {
+            if frame {
+                q.frames_in_channel += 1;
             }
-            // This frame is newer than anything held back.
-            *held = None;
-            return self.send_frame(evt);
+            return self.tx.send(evt);
         }
-        if let Some(frame) = held.take() {
-            self.send_frame(frame)?;
+        if frame {
+            q.overflow.retain(|e| !is_frame(e));
         }
-        self.tx.send(evt)
-    }
-
-    /// Send the held-back frame, if any, once the UI has room for it. The
-    /// bridge loop calls this every iteration, so a held frame waits at most
-    /// one loop past the UI catching up.
-    pub(crate) fn flush(&self) {
-        if self.frames_queued.load(Ordering::Acquire) >= MAX_QUEUED_FRAMES {
-            return;
-        }
-        let mut held = self.held_frame.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(frame) = held.take() {
-            let _ = self.send_frame(frame);
-        }
-    }
-
-    fn send_frame(&self, frame: BridgeEvent) -> Result<(), SendError<BridgeEvent>> {
-        self.frames_queued.fetch_add(1, Ordering::AcqRel);
-        self.tx.send(frame)
+        q.overflow.push_back(evt);
+        Ok(())
     }
 }
 
@@ -256,9 +263,6 @@ async fn bridge_loop(mut cmd_rx: mpsc::Receiver<VncCommand>, event_tx: EventTx) 
     let mut last_sent = Instant::now();
 
     loop {
-        // A frame held back while the UI was behind goes out once it catches up.
-        event_tx.flush();
-
         // Drain all pending commands before polling the framebuffer
         let mut handled_any = false;
         loop {
@@ -510,23 +514,33 @@ mod event_tx_tests {
     fn setup() -> (EventTx, Bridge) {
         let (tx, event_rx) = mpsc::channel();
         let (cmd_tx, _cmd_rx) = mpsc::sync_channel(1);
-        let frames_queued = Arc::new(AtomicUsize::new(0));
-        let event_tx = EventTx::new(tx, Arc::clone(&frames_queued));
+        let queue = Arc::new(EventQueue::default());
+        let event_tx = EventTx::new(tx, Arc::clone(&queue));
         let bridge = Bridge {
             cmd_tx,
             event_rx,
-            frames_queued,
+            queue,
         };
         (event_tx, bridge)
     }
 
+    fn label(e: BridgeEvent) -> String {
+        match e {
+            BridgeEvent::Frame { data, .. } => format!("Frame {}", data[0]),
+            other => format!("{other:?}"),
+        }
+    }
+
     fn drain(bridge: &Bridge) -> Vec<String> {
         std::iter::from_fn(|| bridge.try_event())
-            .map(|e| match e {
-                BridgeEvent::Frame { data, .. } => format!("Frame {}", data[0]),
-                other => format!("{other:?}"),
-            })
+            .map(label)
             .collect()
+    }
+
+    /// Frames held anywhere: on the channel plus in the overflow.
+    fn frames_held(bridge: &Bridge) -> usize {
+        let q = bridge.queue.lock();
+        q.frames_in_channel + q.overflow.iter().filter(|e| is_frame(e)).count()
     }
 
     #[test]
@@ -535,14 +549,48 @@ mod event_tx_tests {
         for tag in 1..=5 {
             tx.send(frame(tag)).unwrap();
         }
-        // Two queued; 3 and 4 were replaced by 5, which waits.
-        assert_eq!(bridge.frames_queued.load(Ordering::Acquire), 2);
-        assert_eq!(drain(&bridge), ["Frame 1", "Frame 2"]);
-        assert_eq!(bridge.frames_queued.load(Ordering::Acquire), 0);
-        tx.flush();
-        assert_eq!(drain(&bridge), ["Frame 5"]);
-        tx.flush();
-        assert!(drain(&bridge).is_empty());
+        assert_eq!(frames_held(&bridge), MAX_QUEUED_FRAMES + 1);
+        // 3 and 4 were replaced by 5.
+        assert_eq!(drain(&bridge), ["Frame 1", "Frame 2", "Frame 5"]);
+        assert_eq!(frames_held(&bridge), 0);
+    }
+
+    /// Frame/event pairs while the UI is not reading (as macro playback sends
+    /// them, step after step) must not grow the frames held past the cap, and
+    /// the UI must then get every event, in order, and the newest frame.
+    #[test]
+    fn frame_event_pairs_at_capacity_stay_bounded_and_ordered() {
+        let (tx, bridge) = setup();
+        for step in 0..50u8 {
+            tx.send(frame(step)).unwrap();
+            tx.send(BridgeEvent::PlaybackStep {
+                index: step as usize,
+                total: 50,
+                label: String::new(),
+            })
+            .unwrap();
+            assert!(frames_held(&bridge) <= MAX_QUEUED_FRAMES + 1);
+        }
+        tx.send(frame(99)).unwrap();
+        assert!(frames_held(&bridge) <= MAX_QUEUED_FRAMES + 1);
+
+        let mut steps = Vec::new();
+        let mut frames = Vec::new();
+        while let Some(e) = bridge.try_event() {
+            match e {
+                BridgeEvent::PlaybackStep { index, .. } => steps.push(index),
+                // A frame sent at step N comes after every step event before N.
+                BridgeEvent::Frame { data, .. } => {
+                    let tag = data[0] as usize;
+                    assert!(steps.len() >= tag.min(50), "frame {tag} after {steps:?}");
+                    frames.push(tag);
+                }
+                other => panic!("unexpected {other:?}"),
+            }
+        }
+        assert_eq!(steps, (0..50).collect::<Vec<_>>());
+        assert_eq!(frames.last(), Some(&99));
+        assert!(frames.windows(2).all(|w| w[0] < w[1]), "{frames:?}");
     }
 
     #[test]
@@ -558,16 +606,28 @@ mod event_tx_tests {
         );
     }
 
+    /// The UI pulls a held frame itself once it catches up: the sending side
+    /// (which may be busy playing a macro) never has to flush it.
     #[test]
-    fn flush_waits_while_the_ui_is_behind() {
+    fn a_held_frame_needs_no_further_send() {
         let (tx, bridge) = setup();
         for tag in 1..=3 {
             tx.send(frame(tag)).unwrap();
         }
-        tx.flush();
-        assert_eq!(bridge.frames_queued.load(Ordering::Acquire), 2);
-        assert_eq!(bridge.try_event().map(|_| ()), Some(()));
-        tx.flush();
-        assert_eq!(drain(&bridge), ["Frame 2", "Frame 3"]);
+        assert_eq!(drain(&bridge), ["Frame 1", "Frame 2", "Frame 3"]);
+    }
+
+    /// Once the overflow is read empty, events go straight to the channel again.
+    #[test]
+    fn the_channel_is_used_again_after_the_overflow_drains() {
+        let (tx, bridge) = setup();
+        for tag in 1..=3 {
+            tx.send(frame(tag)).unwrap();
+        }
+        drain(&bridge);
+        tx.send(frame(4)).unwrap();
+        tx.send(BridgeEvent::Disconnected).unwrap();
+        assert!(bridge.queue.lock().overflow.is_empty());
+        assert_eq!(drain(&bridge), ["Frame 4", "Disconnected"]);
     }
 }
