@@ -9,7 +9,7 @@ use tracing::{debug, warn};
 
 use crate::bridge::{Bridge, BridgeEvent, TlsPolicy, VncCommand};
 use crate::connections::SavedConnection;
-use crate::hosts::HostList;
+use crate::hosts::{HostAddress, HostList};
 use crate::rules::Rules;
 use crate::gui::overlay::screen_to_vnc;
 use crate::input::{button, keysym};
@@ -233,6 +233,8 @@ pub struct OptiVncApp {
     // ── Connection persistence ────────────────────────────────────────────────
     /// Auto-connect to the last host on startup
     auto_connect: bool,
+    /// Text typed into the saved-hosts filter on the start page.
+    host_filter: String,
     /// Set for exactly one frame on launch to fire the automatic connect
     connect_on_first_frame: bool,
 
@@ -456,6 +458,7 @@ impl OptiVncApp {
         sessions.open(label.clone(), label, first);
         Self {
             auto_connect,
+            host_filter: String::new(),
             connect_on_first_frame,
             hosts,
             rules: Rules::default(),
@@ -761,9 +764,11 @@ impl OptiVncApp {
 
     fn connection_form(&mut self, ui: &mut egui::Ui) {
         ui.vertical_centered(|ui| {
-            ui.add_space(60.0);
+            ui.add_space(40.0);
             ui.label(RichText::new("OptiVNC").size(28.0).strong());
-            ui.add_space(24.0);
+            ui.add_space(20.0);
+            self.host_cards(ui);
+            ui.add_space(20.0);
 
             egui::Frame::NONE
                 .inner_margin(egui::Margin::symmetric(20, 16))
@@ -836,62 +841,6 @@ impl OptiVncApp {
                     }
 
                     ui.add_space(8.0);
-                    ui.label(RichText::new("Saved connections").small());
-                    // Show up to 20 rows before the dropdown scrolls internally.
-                    // If 20 rows wouldn't fit before the bottom of the window,
-                    // egui's ComboBox already flips to open upward instead, so
-                    // this alone covers "or the bottom of the window" too.
-                    let combo_row_height = ui.spacing().interact_size.y;
-                    egui::ComboBox::from_id_salt("saved_connections_combo")
-                        .height(combo_row_height * 20.0)
-                        .selected_text(
-                            self.s
-                                .selected_connection
-                                .as_deref()
-                                .filter(|nickname| self.hosts.get(nickname).is_some())
-                                .unwrap_or("— select —"),
-                        )
-                        .show_ui(ui, |ui| {
-                            for i in 0..self.hosts.hosts().len() {
-                                let nickname = self.hosts.hosts()[i].nickname.clone();
-                                let picked = ui
-                                    .selectable_value(
-                                        &mut self.s.selected_connection,
-                                        Some(nickname.clone()),
-                                        nickname.as_str(),
-                                    )
-                                    .clicked();
-                                let mut chosen =
-                                    picked.then(|| self.hosts.hosts()[i].main_address());
-                                // The machine's other addresses, under its name.
-                                for address in self.hosts.hosts()[i].other_addresses.clone() {
-                                    let shown = self.s.selected_connection.as_deref()
-                                        == Some(nickname.as_str())
-                                        && crate::hosts::same_host(&self.s.host, &address.host)
-                                        && self.s.port_str == address.vnc_port.to_string();
-                                    let label =
-                                        format!("      ↳ {}:{}", address.host, address.vnc_port);
-                                    if ui
-                                        .selectable_label(shown, label)
-                                        .on_hover_text(format!("Another address of \"{nickname}\""))
-                                        .clicked()
-                                    {
-                                        self.s.selected_connection = Some(nickname.clone());
-                                        chosen = Some(address);
-                                    }
-                                }
-                                if let Some(address) = chosen {
-                                    self.s.host = address.host;
-                                    self.s.port_str = address.vnc_port.to_string();
-                                    let (pw, _ready) =
-                                        Self::keyring_lookup(&self.s.host, &self.s.port_str);
-                                    self.s.password = pw;
-                                    // Switching to a list-backed connection — any previously
-                                    // opened .vnc file no longer applies.
-                                    self.s.current_vnc_path = None;
-                                }
-                            }
-                        });
                     self.address_controls(ui);
                     ui.horizontal(|ui| {
                         ui.add(
@@ -1222,6 +1171,164 @@ impl OptiVncApp {
 
     /// Under the saved-connections list: record the address in the form as
     /// another address of the selected host, or forget / promote one.
+    /// Saved hosts as a grid of cards above the connection form: click one to
+    /// fill in the form, double-click to connect, right-click for its other
+    /// addresses and Delete. With many hosts a filter box appears, and the
+    /// grid scrolls past a few rows so the form stays in view.
+    fn host_cards(&mut self, ui: &mut egui::Ui) {
+        const CARD: egui::Vec2 = egui::vec2(168.0, 52.0);
+        const GAP: f32 = 8.0;
+        const PER_ROW: f32 = 5.0;
+        const FILTER_FROM: usize = 10;
+
+        if self.hosts.hosts().is_empty() {
+            ui.label(
+                RichText::new(
+                    "Saved hosts appear here. Connect to a host and save it, \
+                     or type a nickname below and click Save as…",
+                )
+                .weak()
+                .small(),
+            );
+            return;
+        }
+
+        if self.hosts.hosts().len() >= FILTER_FROM {
+            ui.add(
+                egui::TextEdit::singleline(&mut self.host_filter)
+                    .hint_text("🔍 Filter hosts")
+                    .desired_width(280.0),
+            );
+            ui.add_space(6.0);
+        }
+        let filter = self.host_filter.trim().to_lowercase();
+        let shown: Vec<usize> = (0..self.hosts.hosts().len())
+            .filter(|&i| {
+                let host = &self.hosts.hosts()[i];
+                filter.is_empty()
+                    || host.nickname.to_lowercase().contains(&filter)
+                    || host.host.to_lowercase().contains(&filter)
+            })
+            .collect();
+        // As wide as the cards shown, so a short row sits centred too.
+        let per_row = (shown.len().max(1) as f32).min(PER_ROW);
+        let width = ui.available_width().min(per_row * (CARD.x + GAP) - GAP);
+
+        // What the user did to a card, acted on once the grid is drawn.
+        enum Action {
+            Fill(String, HostAddress),
+            Connect(String, HostAddress),
+            Delete(usize),
+        }
+        let mut action = None;
+        let rows_visible = 3.0;
+        let max_height = rows_visible * (CARD.y + GAP);
+        ui.allocate_ui_with_layout(
+            egui::vec2(width, max_height),
+            egui::Layout::top_down(egui::Align::Min),
+            |ui| {
+                egui::ScrollArea::vertical()
+                    .max_height(max_height)
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| {
+                        ui.spacing_mut().item_spacing = egui::vec2(GAP, GAP);
+                        ui.horizontal_wrapped(|ui| {
+                            if shown.is_empty() {
+                                ui.label(RichText::new("No host matches the filter.").weak());
+                            }
+                            for &i in &shown {
+                                let host = &self.hosts.hosts()[i];
+                                let nickname = host.nickname.clone();
+                                let main = host.main_address();
+                                let others = host.other_addresses.clone();
+                                // The host picked, or else the one whose address is in the form.
+                                let selected = match self.s.selected_connection.as_deref() {
+                                    Some(picked) => picked == nickname,
+                                    None => {
+                                        crate::hosts::same_host(&self.s.host, &main.host)
+                                            && self.s.port_str.trim() == main.vnc_port.to_string()
+                                    }
+                                };
+                                let response = host_card(
+                                    ui,
+                                    CARD,
+                                    &nickname,
+                                    &format!("{}:{}", main.host, main.vnc_port),
+                                    selected,
+                                )
+                                .on_hover_text(format!(
+                                    "{}:{}\nClick to fill in, double-click to connect, \
+                                     right-click for more",
+                                    main.host, main.vnc_port
+                                ));
+                                if response.double_clicked() {
+                                    action = Some(Action::Connect(nickname.clone(), main.clone()));
+                                } else if response.clicked() {
+                                    action = Some(Action::Fill(nickname.clone(), main.clone()));
+                                }
+                                response.context_menu(|ui| {
+                                    if ui.button("Connect").clicked() {
+                                        action =
+                                            Some(Action::Connect(nickname.clone(), main.clone()));
+                                        ui.close();
+                                    }
+                                    if !others.is_empty() {
+                                        ui.separator();
+                                        ui.label(RichText::new("Other addresses").small().weak());
+                                        for address in &others {
+                                            let label = format!("{}:{}", address.host, address.vnc_port);
+                                            if ui.button(label).clicked() {
+                                                action = Some(Action::Fill(
+                                                    nickname.clone(),
+                                                    address.clone(),
+                                                ));
+                                                ui.close();
+                                            }
+                                        }
+                                    }
+                                    ui.separator();
+                                    if ui
+                                        .button("🗑 Delete…")
+                                        .on_hover_text("Delete this host from the VNC and SFTP lists")
+                                        .clicked()
+                                    {
+                                        action = Some(Action::Delete(i));
+                                        ui.close();
+                                    }
+                                });
+                            }
+                        });
+                    });
+            },
+        );
+
+        match action {
+            Some(Action::Fill(nickname, address)) => self.use_saved_address(nickname, address),
+            Some(Action::Connect(nickname, address)) => {
+                self.use_saved_address(nickname, address);
+                if self.s.conn != ConnState::Connecting {
+                    self.do_connect();
+                }
+            }
+            Some(Action::Delete(i)) => {
+                self.s.pending_delete = Some(self.hosts.hosts()[i].shown());
+            }
+            None => {}
+        }
+    }
+
+    /// Fill in the form from one of a saved host's addresses, with the
+    /// password the keyring holds for it.
+    fn use_saved_address(&mut self, nickname: String, address: HostAddress) {
+        self.s.selected_connection = Some(nickname);
+        self.s.host = address.host;
+        self.s.port_str = address.vnc_port.to_string();
+        let (pw, _ready) = Self::keyring_lookup(&self.s.host, &self.s.port_str);
+        self.s.password = pw;
+        // A list-backed connection: a .vnc file opened earlier no longer applies.
+        self.s.current_vnc_path = None;
+    }
+
     fn address_controls(&mut self, ui: &mut egui::Ui) {
         let Some(selected) = self
             .s
@@ -2241,6 +2348,57 @@ impl OptiVncApp {
         }
 
     }
+}
+
+/// One saved host on the start page: its nickname over its address,
+/// highlighted when it is the host in the form.
+fn host_card(
+    ui: &mut egui::Ui,
+    size: egui::Vec2,
+    nickname: &str,
+    address: &str,
+    selected: bool,
+) -> egui::Response {
+    let (rect, response) = ui.allocate_exact_size(size, egui::Sense::click());
+    if ui.is_rect_visible(rect) {
+        let visuals = ui.visuals();
+        let (fill, stroke) = if selected {
+            (visuals.selection.bg_fill, visuals.selection.stroke)
+        } else if response.hovered() {
+            (visuals.widgets.hovered.weak_bg_fill, visuals.widgets.hovered.bg_stroke)
+        } else {
+            (visuals.widgets.inactive.weak_bg_fill, visuals.widgets.noninteractive.bg_stroke)
+        };
+        let text_color = if selected {
+            visuals.selection.stroke.color
+        } else {
+            visuals.strong_text_color()
+        };
+        let weak_color = if selected { text_color } else { visuals.weak_text_color() };
+        let painter = ui.painter();
+        painter.rect(rect, 6.0, fill, stroke, egui::StrokeKind::Inside);
+        let inner = rect.shrink2(egui::vec2(10.0, 7.0));
+        let title = egui::WidgetText::from(RichText::new(nickname).strong()).into_galley(
+            ui,
+            Some(egui::TextWrapMode::Truncate),
+            inner.width(),
+            egui::TextStyle::Body,
+        );
+        let line = egui::WidgetText::from(RichText::new(address).size(12.0)).into_galley(
+            ui,
+            Some(egui::TextWrapMode::Truncate),
+            inner.width(),
+            egui::TextStyle::Body,
+        );
+        let painter = ui.painter();
+        painter.galley(inner.left_top(), title, text_color);
+        painter.galley(
+            egui::pos2(inner.left(), inner.bottom() - line.size().y),
+            line,
+            weak_color,
+        );
+    }
+    response
 }
 
 impl eframe::App for OptiVncApp {
