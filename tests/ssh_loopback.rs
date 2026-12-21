@@ -4,7 +4,7 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use russh::server::{self, Auth, Msg, Server as _, Session};
+use russh::server::{self, Auth, ChannelOpenHandle, Msg, Server as _, Session};
 use russh::{Channel, ChannelId};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -46,24 +46,29 @@ impl server::Handler for TestServer {
         port: u32,
         _oa: &str,
         _op: u32,
+        reply: ChannelOpenHandle,
         _session: &mut Session,
-    ) -> Result<bool, Self::Error> {
+    ) -> Result<(), Self::Error> {
+        // Dropping `reply` unanswered rejects the channel.
         let Ok(mut target) = TcpStream::connect((host, port as u16)).await else {
-            return Ok(false);
+            return Ok(());
         };
+        reply.accept().await;
         tokio::spawn(async move {
             let mut s = channel.into_stream();
             let _ = tokio::io::copy_bidirectional(&mut s, &mut target).await;
         });
-        Ok(true)
+        Ok(())
     }
 
     async fn channel_open_session(
         &mut self,
         _channel: Channel<Msg>,
+        reply: ChannelOpenHandle,
         _session: &mut Session,
-    ) -> Result<bool, Self::Error> {
-        Ok(true)
+    ) -> Result<(), Self::Error> {
+        reply.accept().await;
+        Ok(())
     }
 
     async fn data(
