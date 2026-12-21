@@ -563,12 +563,9 @@ mod event_tx_tests {
         let (tx, bridge) = setup();
         for step in 0..50u8 {
             tx.send(frame(step)).unwrap();
-            tx.send(BridgeEvent::PlaybackStep {
-                index: step as usize,
-                total: 50,
-                label: String::new(),
-            })
-            .unwrap();
+            // Any non-frame event will do; playback sends `PlaybackStep`, which
+            // only exists with the `macros` feature.
+            tx.send(BridgeEvent::Clipboard(step.to_string())).unwrap();
             assert!(frames_held(&bridge) <= MAX_QUEUED_FRAMES + 1);
         }
         tx.send(frame(99)).unwrap();
@@ -578,7 +575,7 @@ mod event_tx_tests {
         let mut frames = Vec::new();
         while let Some(e) = bridge.try_event() {
             match e {
-                BridgeEvent::PlaybackStep { index, .. } => steps.push(index),
+                BridgeEvent::Clipboard(step) => steps.push(step.parse::<usize>().unwrap()),
                 // A frame sent at step N comes after every step event before N.
                 BridgeEvent::Frame { data, .. } => {
                     let tag = data[0] as usize;
