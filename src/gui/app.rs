@@ -235,6 +235,11 @@ pub struct OptiVncApp {
     auto_connect: bool,
     /// Text typed into the saved-hosts filter on the start page.
     host_filter: String,
+    /// The host has rolled the bars up (see [`Self::set_bars_rolled_up`]).
+    bars_rolled_up: bool,
+    /// True only while the docked session's UI is drawn with its bars
+    /// rolled up; detached windows are drawn with it false.
+    drawing_rolled_up: bool,
     /// Set for exactly one frame on launch to fire the automatic connect
     connect_on_first_frame: bool,
 
@@ -459,6 +464,8 @@ impl OptiVncApp {
         Self {
             auto_connect,
             host_filter: String::new(),
+            bars_rolled_up: false,
+            drawing_rolled_up: false,
             connect_on_first_frame,
             hosts,
             rules: Rules::default(),
@@ -2150,6 +2157,12 @@ impl OptiVncApp {
     /// One tab per docked session, a chip per detached one, plus New /
     /// Detach / Close (mirrors the CommCenterII sFTP strip).
     fn session_strip(&mut self, ui: &mut egui::Ui) {
+        egui::Panel::top("vnc_sessions").show(ui, |ui| self.session_strip_row(ui));
+    }
+
+    /// The session tabs and their buttons, in whatever `ui` the caller gives:
+    /// the tab panel, or the rolled-down bars (see [`Self::rolled_bars`]).
+    fn session_strip_row(&mut self, ui: &mut egui::Ui) {
         let current = self.sessions.active_docked();
         let docked = self.sessions.docked_ids();
         let detached = self.sessions.detached_ids();
@@ -2159,7 +2172,7 @@ impl OptiVncApp {
         let mut close = None;
         let mut dock = None;
         let mut new = false;
-        egui::Panel::top("vnc_sessions").show(ui, |ui| {
+        {
             ui.horizontal_wrapped(|ui| {
                 for id in &docked {
                     let Some(s) = self.sessions.get(*id) else { continue };
@@ -2213,7 +2226,7 @@ impl OptiVncApp {
                     }
                 }
             });
-        });
+        }
         if new {
             self.open_blank_session();
         }
@@ -2241,7 +2254,9 @@ impl OptiVncApp {
 
         // Toolbar. Without macros it only holds the connected-state controls, so
         // it would be an empty strip otherwise.
-        if cfg!(feature = "macros") || self.s.conn == ConnState::Connected {
+        // Rolled up, the host draws both in its rolled-down bars instead.
+        let bars = !self.drawing_rolled_up;
+        if bars && (cfg!(feature = "macros") || self.s.conn == ConnState::Connected) {
             egui::Panel::top("toolbar").min_size(32.0).show(ui, |ui| {
                 ui.add_space(4.0);
                 self.toolbar(ui);
@@ -2250,11 +2265,13 @@ impl OptiVncApp {
         }
 
         // Status bar
-        let status = self.s.status.clone();
-        egui::Panel::bottom("status").show(ui, |ui| {
-            ui.add_space(2.0);
-            ui.label(RichText::new(&status).weak().small());
-        });
+        if bars {
+            let status = self.s.status.clone();
+            egui::Panel::bottom("status").show(ui, |ui| {
+                ui.add_space(2.0);
+                ui.label(RichText::new(&status).weak().small());
+            });
+        }
 
         // Sidebar / flow panel
         #[cfg(feature = "macros")]
@@ -2318,6 +2335,37 @@ impl OptiVncApp {
 
     }
 
+    /// Whether the session in the docked tab is connected: what the host
+    /// checks before rolling its bars up.
+    pub fn docked_session_connected(&self) -> bool {
+        self.sessions
+            .active_docked()
+            .and_then(|id| self.sessions.get(id))
+            .is_some_and(|session| session.state.conn == ConnState::Connected)
+    }
+
+    /// Roll the session tabs, toolbar and status line of the docked session
+    /// up (or not) from this frame on. While rolled up, [`Self::ui`] leaves
+    /// them out so the remote screen gets the room, and the host shows them
+    /// on demand with [`Self::rolled_bars`].
+    pub fn set_bars_rolled_up(&mut self, rolled_up: bool) {
+        self.bars_rolled_up = rolled_up;
+    }
+
+    /// The rows [`Self::ui`] leaves out while rolled up, for the host's
+    /// rolled-down overlay: the session tabs, then the docked session's
+    /// toolbar and status line.
+    pub fn rolled_bars(&mut self, ui: &mut egui::Ui) {
+        self.session_strip_row(ui);
+        if let Some(id) = self.sessions.active_docked() {
+            self.with_session(id, |a| {
+                ui.separator();
+                a.toolbar(ui);
+                ui.label(RichText::new(&a.s.status).weak().small());
+            });
+        }
+    }
+
     /// Keeps the sessions alive on a frame where the host app is not showing
     /// [`Self::ui`] (another of its tabs is in front): polls every session and
     /// draws the detached windows. Call it instead of `ui`, never as well.
@@ -2330,13 +2378,19 @@ impl OptiVncApp {
     pub fn ui(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
         self.poll_session_events(&ctx);
-        self.session_strip(ui);
+        if !self.bars_rolled_up {
+            self.session_strip(ui);
+        }
         self.show_detached_sessions(&ctx);
 
         // Docked: the active tab fills the panel.
         match self.sessions.active_docked() {
             Some(id) => {
+                // Only the docked session gives up its bars; detached windows
+                // (drawn above) keep theirs.
+                self.drawing_rolled_up = self.bars_rolled_up;
                 self.with_session(id, |a| a.session_ui(ui));
+                self.drawing_rolled_up = false;
             }
             None => {
                 egui::CentralPanel::default().show(ui, |ui| {
