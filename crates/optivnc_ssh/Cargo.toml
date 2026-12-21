@@ -8,7 +8,7 @@ description = "Shared SSH, SFTP and port forwarding transport for OptiVNC"
 [dependencies]
 cap-std = "4"
 cap-tempfile = "4"
-russh = "0.60.3"
+russh = "0.66.2"
 russh-sftp = "2"
 tempfile = "3"
 tokio = { version = "1", features = ["fs", "io-util", "macros", "net", "rt"] }

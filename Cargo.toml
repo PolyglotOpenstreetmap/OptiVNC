@@ -59,7 +59,7 @@ embed-resource = "3"
 
 [dev-dependencies]
 # The SSH loopback fixtures use russh's server API.
-russh = "0.60.3"
+russh = "0.66.2"
 rand = "0.10"
 
 # Credential storage

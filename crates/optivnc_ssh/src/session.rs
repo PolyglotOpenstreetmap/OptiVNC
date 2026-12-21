@@ -1,6 +1,7 @@
 use std::sync::Arc;
 
 use russh::client;
+use russh::keys::PublicKeyOrCertificate;
 
 pub use russh::keys::PublicKey;
 
@@ -33,11 +34,20 @@ pub struct ClientHandler {
 impl client::Handler for ClientHandler {
     type Error = russh::Error;
 
+    /// A server may present an OpenSSH host certificate instead of a bare key.
+    /// Every [`HostKeyPolicy`] here pins or accepts a specific key and trusts
+    /// no certificate authority, so a certificate is judged by the key inside
+    /// it; its CA signature is deliberately ignored. That is sound because
+    /// russh has already verified the key-exchange signature with that same
+    /// key, so the server has proven it holds it: a pin matches exactly as it
+    /// would for a bare key, and nothing is trusted on a CA's word.
     async fn check_server_key(
         &mut self,
-        server_public_key: &PublicKey,
+        server_key: &PublicKeyOrCertificate,
     ) -> Result<bool, Self::Error> {
-        Ok(self.policy.check(&self.host, self.port, server_public_key))
+        Ok(self
+            .policy
+            .check(&self.host, self.port, &server_key.public_key()))
     }
 }
 
