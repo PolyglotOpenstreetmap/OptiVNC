@@ -159,7 +159,7 @@ impl VncSession {
 
     /// Next pending bridge event, if any.
     fn try_event(&self) -> Option<BridgeEvent> {
-        self.bridge.as_ref().and_then(|b| b.event_rx.try_recv().ok())
+        self.bridge.as_ref().and_then(Bridge::try_event)
     }
 
     /// Cheap stand-in (no bridge thread) parked in `OptiVncApp::s` while no
@@ -513,7 +513,24 @@ impl OptiVncApp {
     // ── Bridge event pump ─────────────────────────────────────────────────────
 
     fn drain_events(&mut self, ctx: &egui::Context) {
+        // Of a run of back-to-back frames only the newest is shown, so only it
+        // is decoded and uploaded: after the window was hidden a while, the
+        // queue can hold several full-screen frames. A held frame is applied
+        // before any other event, keeping events in order.
+        let mut pending_frame: Option<(Vec<u8>, u16, u16)> = None;
         while let Some(evt) = self.s.try_event() {
+            if let BridgeEvent::Frame {
+                data,
+                width,
+                height,
+            } = evt
+            {
+                pending_frame = Some((data, width, height));
+                continue;
+            }
+            if let Some((data, width, height)) = pending_frame.take() {
+                self.apply_frame(ctx, data, width, height);
+            }
             match evt {
                 BridgeEvent::CertificateChanged {
                     host,
@@ -612,18 +629,7 @@ impl OptiVncApp {
                     self.s.texture = None;
                     self.s.status = "Disconnected".into();
                 }
-                BridgeEvent::Frame {
-                    data,
-                    width,
-                    height,
-                } => {
-                    self.s.last_frame = data.clone();
-                    let img = egui::ColorImage::from_rgba_unmultiplied(
-                        [width as usize, height as usize],
-                        &data,
-                    );
-                    self.s.texture = Some(ctx.load_texture("vnc-fb", img, TextureOptions::LINEAR));
-                }
+                BridgeEvent::Frame { .. } => unreachable!("frames are handled above"),
                 BridgeEvent::Clipboard(text) => {
                     // Mirror the remote's clipboard locally so a remote copy can be
                     // pasted back with Ctrl+V: egui only raises a Paste event (which
@@ -644,6 +650,17 @@ impl OptiVncApp {
                 }
             }
         }
+        if let Some((data, width, height)) = pending_frame {
+            self.apply_frame(ctx, data, width, height);
+        }
+    }
+
+    /// Show one remote-screen frame.
+    fn apply_frame(&mut self, ctx: &egui::Context, data: Vec<u8>, width: u16, height: u16) {
+        let img =
+            egui::ColorImage::from_rgba_unmultiplied([width as usize, height as usize], &data);
+        self.s.last_frame = data;
+        self.s.texture = Some(ctx.load_texture("vnc-fb", img, TextureOptions::LINEAR));
     }
 
     // ── Connect / disconnect ──────────────────────────────────────────────────
@@ -2460,7 +2477,11 @@ mod session_tests {
         first.connect_target = Some((host.into(), port));
         first.confirmed_target = Some((host.into(), port));
         first.conn = ConnState::Connected;
-        first.bridge = Some(Bridge { cmd_tx, event_rx });
+        first.bridge = Some(Bridge {
+            cmd_tx,
+            event_rx,
+            queue: Default::default(),
+        });
         let app = OptiVncApp::assemble(first, HostList::default(), TlsPolicy::default(), false, false);
         (app, cmd_rx)
     }
@@ -2591,7 +2612,11 @@ mod session_tests {
         first.host = host.into();
         first.port_str = port_str.into();
         first.password = password.into();
-        first.bridge = Some(Bridge { cmd_tx, event_rx });
+        first.bridge = Some(Bridge {
+            cmd_tx,
+            event_rx,
+            queue: Default::default(),
+        });
         let app = OptiVncApp::assemble(first, HostList::default(), TlsPolicy::default(), false, false);
         (app, cmd_rx)
     }

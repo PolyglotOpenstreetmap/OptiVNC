@@ -20,6 +20,8 @@ des = "0.8"
 flate2 = "1"
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
 sha2 = "0.10"
+# TCP keep-alive / user timeout on the VNC socket (see `configure_socket`).
+socket2 = { version = "0.6", features = ["all"] }
 
 [dev-dependencies]
 # Independent encoder used only to build fixtures for decoder round-trip tests.
