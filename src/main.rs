@@ -1,3 +1,7 @@
+// A GUI program on Windows: starting it opens no console window. Command-line
+// output still reaches a terminal it was run from (see `attach_parent_console`).
+#![cfg_attr(windows, windows_subsystem = "windows")]
+
 use clap::{Parser, Subcommand};
 use std::time::Duration;
 use tracing_subscriber::EnvFilter;
@@ -101,7 +105,37 @@ enum CliCommand {
 
 // ── Entry point ───────────────────────────────────────────────────────────────
 
+/// Print to the terminal this was run from, if any.
+///
+/// A Windows GUI program gets no console of its own, so without this
+/// `--help`, `info`, errors and logs would go nowhere when run from a
+/// terminal. Skipped when standard output or error already lead somewhere
+/// (a pipe or a file, as an AI client gives `mcp`), so those are left alone.
+/// Double-clicked or started from a link, there is no parent console and
+/// nothing happens. Output from a terminal may land after its next prompt:
+/// the terminal does not wait for a GUI program to finish.
+#[cfg(windows)]
+fn attach_parent_console() {
+    use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+    use windows_sys::Win32::System::Console::{
+        ATTACH_PARENT_PROCESS, AttachConsole, GetStdHandle, STD_ERROR_HANDLE, STD_OUTPUT_HANDLE,
+    };
+    let leads_somewhere = |which| {
+        // SAFETY: plain query of this process's standard handle.
+        let handle = unsafe { GetStdHandle(which) };
+        !handle.is_null() && handle != INVALID_HANDLE_VALUE
+    };
+    if leads_somewhere(STD_OUTPUT_HANDLE) || leads_somewhere(STD_ERROR_HANDLE) {
+        return;
+    }
+    // SAFETY: fails harmlessly when the parent has no console.
+    unsafe { AttachConsole(ATTACH_PARENT_PROCESS) };
+}
+
 fn main() -> anyhow::Result<()> {
+    #[cfg(windows)]
+    attach_parent_console();
+
     // Logs go to standard error: standard output carries results, and for
     // `mcp` nothing but protocol messages.
     tracing_subscriber::fmt()

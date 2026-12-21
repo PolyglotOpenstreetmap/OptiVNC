@@ -40,6 +40,10 @@ pub(super) struct DesktopApp {
     inbox: Option<Inbox>,
     /// When the hosts file that was last merged was written.
     hosts_file_seen: Option<std::time::SystemTime>,
+    /// Ask for the foreground on the first frame: a window opened from a
+    /// link or a file association can otherwise open behind the one that
+    /// was clicked.
+    focus_on_first_frame: bool,
     /// Outcome of the last "Register links" click, and whether it failed.
     #[cfg(target_os = "windows")]
     register_status: Option<(String, bool)>,
@@ -308,6 +312,7 @@ impl DesktopApp {
             pending_sftp,
             inbox,
             hosts_file_seen: None,
+            focus_on_first_frame: true,
             #[cfg(target_os = "windows")]
             register_status: None,
             modules_path,
@@ -640,6 +645,9 @@ impl DesktopApp {
 
 impl eframe::App for DesktopApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        if std::mem::take(&mut self.focus_on_first_frame) {
+            ui.ctx().send_viewport_cmd(egui::ViewportCommand::Focus);
+        }
         let before = self.workspace;
         egui::Panel::top("desktop_workspace").show(ui, |ui| {
             ui.horizontal(|ui| {
