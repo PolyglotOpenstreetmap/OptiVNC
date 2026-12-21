@@ -1200,7 +1200,9 @@ impl OptiVncApp {
             return;
         }
 
-        if self.hosts.hosts().len() >= FILTER_FROM {
+        // Also while a filter is active, so it can still be cleared after
+        // deleting hosts brought the count below the threshold.
+        if self.hosts.hosts().len() >= FILTER_FROM || !self.host_filter.is_empty() {
             ui.add(
                 egui::TextEdit::singleline(&mut self.host_filter)
                     .hint_text("🔍 Filter hosts")
@@ -1248,14 +1250,13 @@ impl OptiVncApp {
                                 let nickname = host.nickname.clone();
                                 let main = host.main_address();
                                 let others = host.other_addresses.clone();
-                                // The host picked, or else the one whose address is in the form.
-                                let selected = match self.s.selected_connection.as_deref() {
-                                    Some(picked) => picked == nickname,
-                                    None => {
-                                        crate::hosts::same_host(&self.s.host, &main.host)
-                                            && self.s.port_str.trim() == main.vnc_port.to_string()
-                                    }
-                                };
+                                // The host whose address (any of them) is in the form now,
+                                // so editing the form moves the highlight along.
+                                let port = self.s.port_str.trim();
+                                let selected = std::iter::once(&main).chain(&others).any(|address| {
+                                    crate::hosts::same_host(&self.s.host, &address.host)
+                                        && port == address.vnc_port.to_string()
+                                });
                                 let response = host_card(
                                     ui,
                                     CARD,

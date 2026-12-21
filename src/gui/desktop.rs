@@ -752,6 +752,8 @@ impl DesktopApp {
         let top = screen.top() - (1.0 - shown) * height;
         let response = egui::Area::new(egui::Id::unique("rolled_bars"))
             .order(egui::Order::Foreground)
+            // Not clamped into the window, or it could not slide up out of it.
+            .constrain(false)
             .fixed_pos(egui::pos2(screen.left(), top))
             .show(ctx, |ui| {
                 egui::Frame::side_top_panel(ui.style())
