@@ -136,6 +136,7 @@ impl VncClient {
         .await
         .map_err(|_| VncError::Timeout(format!("TCP connect to {host}:{port}")))??;
         debug!("Connected to {host}:{port}");
+        configure_socket(&stream);
 
         // Boxed as a type-erased stream from the start so a VeNCrypt (TLS)
         // upgrade mid-handshake can swap the underlying stream transparently.
@@ -468,6 +469,43 @@ impl VncClient {
     /// Take any clipboard text the server has pushed since the last call.
     pub fn take_server_clip(&self) -> Option<String> {
         self.server_clip.lock().ok().and_then(|mut s| s.take())
+    }
+}
+
+/// Make a dead peer show up as an error instead of a silent hang.
+///
+/// An idle VNC session can go minutes without a byte in either direction, and
+/// routers, VPNs and firewalls drop idle flows without telling either end. The
+/// next keypress then sits unacknowledged in the kernel's send buffer — our
+/// write "succeeds" — and nothing fails until the OS gives up retransmitting,
+/// which can take many minutes. TCP keep-alive probes the link while idle (and
+/// keeps NAT entries fresh); on Linux/Android `TCP_USER_TIMEOUT` also bounds how
+/// long sent data may stay unacknowledged. Both are best effort: a platform
+/// that refuses an option still gets a working, if slower-to-fail, connection.
+fn configure_socket(stream: &TcpStream) {
+    use socket2::{SockRef, TcpKeepalive};
+    use std::time::Duration;
+
+    let sock = SockRef::from(stream);
+    let ka = TcpKeepalive::new()
+        .with_time(Duration::from_secs(15))
+        .with_interval(Duration::from_secs(5));
+    // Windows has no per-socket probe count before Windows 10 1703; there the
+    // system default (10) applies.
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd"
+    ))]
+    let ka = ka.with_retries(3);
+    if let Err(e) = sock.set_tcp_keepalive(&ka) {
+        warn!("TCP keep-alive not enabled: {e}");
+    }
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    if let Err(e) = sock.set_tcp_user_timeout(Some(Duration::from_secs(30))) {
+        debug!("TCP_USER_TIMEOUT not set: {e}");
     }
 }
 

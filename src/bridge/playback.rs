@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use base64::Engine as _;
 
-use super::{BridgeEvent, VncCommand};
+use super::{BridgeEvent, EventTx, VncCommand};
 use crate::input::{button, keysym};
 use crate::macro_engine::{MacroStep, Sub};
 use crate::vnc::client::VncClient;
@@ -91,7 +91,7 @@ pub(super) async fn execute_macro(
     scale_x: f32,
     scale_y: f32,
     client: &mut Option<VncClient>,
-    event_tx: &mpsc::Sender<BridgeEvent>,
+    event_tx: &EventTx,
     cmd_rx: &mut mpsc::Receiver<VncCommand>,
 ) {
     let total = steps.len();
@@ -441,7 +441,7 @@ fn exec_nested<'a>(
     scale_y: f32,
     subs: &'a [Sub],
     client: &'a mut Option<VncClient>,
-    event_tx: &'a mpsc::Sender<BridgeEvent>,
+    event_tx: &'a EventTx,
     cmd_rx: &'a mut mpsc::Receiver<VncCommand>,
 ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Option<String>, String>> + 'a>> {
     exec_nested_depth(steps, scale_x, scale_y, subs, client, event_tx, cmd_rx, 0)
@@ -453,7 +453,7 @@ fn exec_nested_depth<'a>(
     scale_y: f32,
     subs: &'a [Sub],
     client: &'a mut Option<VncClient>,
-    event_tx: &'a mpsc::Sender<BridgeEvent>,
+    event_tx: &'a EventTx,
     cmd_rx: &'a mut mpsc::Receiver<VncCommand>,
     depth: usize,
 ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Option<String>, String>> + 'a>> {
@@ -677,7 +677,7 @@ async fn run_step(
     scale_x: f32,
     scale_y: f32,
     client: &mut Option<VncClient>,
-    event_tx: &mpsc::Sender<BridgeEvent>,
+    event_tx: &EventTx,
     cmd_rx: &mut mpsc::Receiver<VncCommand>,
 ) -> Result<(), String> {
     let c = client.as_ref().ok_or("Not connected")?;
@@ -1204,7 +1204,8 @@ mod stop_tests {
         stopped: Arc<AtomicBool>,
         on_event: impl Fn(&BridgeEvent, &mpsc::SyncSender<VncCommand>) + Send,
     ) -> Vec<String> {
-        let (event_tx, event_rx) = mpsc::channel();
+        let (tx, event_rx) = mpsc::channel();
+        let event_tx = EventTx::new(tx, Default::default());
         let (cmd_tx, mut cmd_rx) = mpsc::sync_channel(8);
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
