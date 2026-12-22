@@ -30,6 +30,9 @@ enum ConnState {
 }
 
 
+/// Storage key for [`OptiVncApp::vnc_file_password`].
+const VNC_FILE_PASSWORD_KEY: &str = "vnc_file_password";
+
 /// What the post-connect "save this connection?" prompt should offer.
 enum SaveConnectionPrompt {
     /// host:port isn't in the saved-connections list at all.
@@ -235,6 +238,9 @@ pub struct OptiVncApp {
     auto_connect: bool,
     /// Text typed into the saved-hosts filter on the start page.
     host_filter: String,
+    /// Whether a saved .vnc file carries the password (obfuscated as the
+    /// format requires, not encrypted). Remembered between runs.
+    vnc_file_password: bool,
     /// The host has rolled the bars up (see [`Self::set_bars_rolled_up`]).
     bars_rolled_up: bool,
     /// True only while the docked session's UI is drawn with its bars
@@ -393,6 +399,10 @@ impl OptiVncApp {
             .unwrap_or_default();
         let mut app = Self::assemble(s, hosts, tls_policy, auto_connect, connect_on_first_frame);
         app.rules = rules.clone();
+        app.vnc_file_password = cc
+            .storage
+            .and_then(|s| eframe::get_value::<bool>(s, VNC_FILE_PASSWORD_KEY))
+            .unwrap_or(true);
         if let Some(path) = vnc_file {
             app.with_focused(|a| a.note_vnc_file(&path));
         }
@@ -464,6 +474,7 @@ impl OptiVncApp {
         Self {
             auto_connect,
             host_filter: String::new(),
+            vnc_file_password: true,
             bars_rolled_up: false,
             drawing_rolled_up: false,
             connect_on_first_frame,
@@ -1545,6 +1556,16 @@ impl OptiVncApp {
                          working one you just entered has been saved."
                     ));
                 }
+                if !self.s.password.is_empty() {
+                    ui.add_space(4.0);
+                    ui.checkbox(&mut self.vnc_file_password, "Include password in .vnc file")
+                        .on_hover_text(
+                            "The .vnc format only obfuscates the password: anyone with the \
+                             file can read it. Leave this off to keep it out of the file; \
+                             OptiVNC then uses the password saved on this computer, and \
+                             other viewers ask for it.",
+                        );
+                }
                 ui.add_space(6.0);
                 ui.horizontal(|ui| {
                     if is_new && ui.button("💾 Save to list").clicked() {
@@ -1582,12 +1603,12 @@ impl OptiVncApp {
                         };
                         if let Some(path) = path {
                             let port = self.s.port_str.parse().unwrap_or(5900);
-                            let pw = if self.s.password.is_empty() {
-                                None
-                            } else {
-                                Some(self.s.password.as_str())
-                            };
-                            let content = crate::vnc_file::write_vnc_file(&self.s.host, port, pw);
+                            let content = vnc_file_content(
+                                &self.s.host,
+                                port,
+                                &self.s.password,
+                                self.vnc_file_password,
+                            );
                             match std::fs::write(&path, content) {
                                 Ok(()) => {
                                     self.s.status = format!("Saved {}", path.display());
@@ -2377,6 +2398,7 @@ impl eframe::App for OptiVncApp {
         }
         eframe::set_value(storage, "auto_connect", &self.auto_connect);
         eframe::set_value(storage, "tls_policy", &self.tls_policy);
+        eframe::set_value(storage, VNC_FILE_PASSWORD_KEY, &self.vnc_file_password);
         // The shared host list, plus `saved_connections` derived from it.
         self.hosts.store(storage);
         // Password is stored in the OS credential store, not here
@@ -2384,6 +2406,13 @@ impl eframe::App for OptiVncApp {
 }
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
+
+/// The .vnc file saved for `host:port`: with the password only when there
+/// is one and the user chose to include it.
+fn vnc_file_content(host: &str, port: u16, password: &str, include_password: bool) -> String {
+    let password = Some(password).filter(|_| include_password);
+    crate::vnc_file::write_vnc_file(host, port, password)
+}
 
 /// Returns true for keys that must always be forwarded to VNC (not printable chars).
 fn is_special_key(key: egui::Key) -> bool {
@@ -2499,6 +2528,18 @@ mod session_tests {
         first.host = "a.example".into();
         first.port_str = "5900".into();
         OptiVncApp::assemble(first, HostList::default(), TlsPolicy::default(), false, false)
+    }
+
+    #[test]
+    fn vnc_file_has_the_password_only_when_asked() {
+        let with = vnc_file_content("tower.lan", 5901, "secret", true);
+        let without = vnc_file_content("tower.lan", 5901, "secret", false);
+        assert!(with.contains("Password="));
+        assert!(!without.contains("Password"));
+        assert!(without.contains("Host=tower.lan") && without.contains("Port=5901"));
+        let parsed = crate::vnc_file::parse_vnc_file(&with).unwrap();
+        assert_eq!(parsed.password.as_deref(), Some("secret"));
+        assert_eq!(crate::vnc_file::parse_vnc_file(&without).unwrap().password, None);
     }
 
     #[test]
