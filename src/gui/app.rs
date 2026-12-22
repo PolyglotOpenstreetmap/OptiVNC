@@ -214,6 +214,15 @@ impl VncSession {
         }
     }
 
+    /// Release on the remote the keys whose press reached it and whose
+    /// release has not, past the read-only check.
+    fn release_keys_down(&self) {
+        let keys_down = self.keys_down.take();
+        for keysym in keys_down.into_iter().rev() {
+            self.send_past_read_only(VncCommand::Key { keysym, down: false }).ok();
+        }
+    }
+
     /// Whether the read-only notice shows at `now`.
     fn read_only_notice(&self, now: f64) -> bool {
         self.read_only && now < self.read_only_notice_until
@@ -224,15 +233,19 @@ impl VncSession {
     /// remote and stops a macro that is playing, also a paused one.
     fn set_read_only(&mut self, read_only: bool) {
         if read_only && !self.read_only {
-            let keys_down = self.keys_down.take();
-            for keysym in keys_down.into_iter().rev() {
-                self.send_past_read_only(VncCommand::Key { keysym, down: false }).ok();
-            }
+            // A playing macro is stopped first: its stop flag before any
+            // send that could wait for room in the command queue. While it
+            // plays the bridge drops everything but play controls, so the
+            // keys are released once it reports the end (see
+            // `release_keys_down`), not now.
             #[cfg(feature = "macros")]
             if self.mac.stop_playback() {
                 self.send_cmd(VncCommand::PlayStop).ok();
-                self.send_past_read_only(VncCommand::Pointer { x: 0, y: 0, buttons: 0 }).ok();
+            } else {
+                self.release_keys_down();
             }
+            #[cfg(not(feature = "macros"))]
+            self.release_keys_down();
         }
         self.read_only = read_only;
         self.blocked_input.clear();
@@ -1344,11 +1357,14 @@ impl OptiVncApp {
                         _ => false,
                     })
                     .count();
+                // A held key's repeats bring Key (repeat) and Text events,
+                // so a frame with any Key event never counts its Text.
+                let any_key = i.events.iter().any(|event| matches!(event, egui::Event::Key { .. }));
                 let text = i
                     .events
                     .iter()
                     .any(|event| matches!(event, egui::Event::Text(text) if !text.is_empty()));
-                if presses == 0 && text { 1 } else { presses }
+                if !any_key && text { 1 } else { presses }
             })
         };
         let now = ctx.input(|i| i.time);
@@ -2881,6 +2897,20 @@ mod session_tests {
         assert_eq!(*s.keys_down.borrow(), vec![0xff54]);
         s.set_read_only(true);
         assert!(s.keys_down.borrow().is_empty());
+        // With a macro playing, it is stopped, and the keys wait for the
+        // bridge to report the end of the playback.
+        #[cfg(feature = "macros")]
+        {
+            s.set_read_only(false);
+            s.send_cmd(VncCommand::Key { keysym: 0xff54, down: true }).unwrap();
+            s.mac.playing = true;
+            s.set_read_only(true);
+            assert!(!s.mac.playing);
+            assert!(s.mac.play_stop.load(std::sync::atomic::Ordering::Relaxed));
+            assert_eq!(*s.keys_down.borrow(), vec![0xff54]);
+            s.release_keys_down();
+            assert!(s.keys_down.borrow().is_empty());
+        }
         assert!(s.send_cmd(VncCommand::FullRefresh).is_ok());
         assert!(s.send_cmd(VncCommand::Disconnect).is_ok());
     }

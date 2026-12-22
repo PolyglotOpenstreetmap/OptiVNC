@@ -282,10 +282,10 @@ pub(super) struct MacroState {
     last_recorded_at: Option<std::time::Instant>,
 
     // ── Playback ──────────────────────────────────────────────────────────────
-    playing: bool,
+    pub(super) playing: bool,
     /// Set to drop what is left of the macro being played (see
     /// `VncCommand::PlayMacro`); each playback gets its own.
-    play_stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    pub(super) play_stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
     /// A playback was started and its last event (done, stopped or failed)
     /// has not come back yet. Play stays off until it has, so that event
     /// can never be taken for the end of a newer playback.
@@ -954,6 +954,8 @@ impl OptiVncApp {
                             buttons: 0,
                         })
                         .ok();
+                    // Keys read-only left down while the macro played.
+                    self.s.release_keys_down();
                 }
                 BridgeEvent::PlaybackStopped => {
                     self.s.mac.playing = false;
@@ -970,6 +972,8 @@ impl OptiVncApp {
                             buttons: 0,
                         })
                         .ok();
+                    // Keys read-only left down while the macro played.
+                    self.s.release_keys_down();
                 }
                 BridgeEvent::PlaybackFailed { step, reason } => {
                     self.s.mac.playing = false;
@@ -987,6 +991,8 @@ impl OptiVncApp {
                             buttons: 0,
                         })
                         .ok();
+                    // Keys read-only left down while the macro played.
+                    self.s.release_keys_down();
                 }
                 BridgeEvent::PlaybackPaused { step, reason } => {
                     self.s.mac.play_paused = true;
