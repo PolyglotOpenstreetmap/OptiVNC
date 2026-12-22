@@ -770,6 +770,15 @@ impl OptiVncApp {
     // ── Connection form (shown when not connected) ────────────────────────────
 
     fn connection_form(&mut self, ui: &mut egui::Ui) {
+        // Scrolls, so on a short window the cards cannot push the form's
+        // controls out of reach.
+        egui::ScrollArea::vertical()
+            .id_salt("connection_form")
+            .auto_shrink([false, false])
+            .show(ui, |ui| self.connection_form_contents(ui));
+    }
+
+    fn connection_form_contents(&mut self, ui: &mut egui::Ui) {
         ui.vertical_centered(|ui| {
             ui.add_space(40.0);
             ui.label(RichText::new("OptiVNC").size(28.0).strong());
