@@ -44,6 +44,8 @@ pub(super) struct DesktopApp {
     /// link or a file association can otherwise open behind the one that
     /// was clicked.
     focus_on_first_frame: bool,
+    /// The main window's title as last set.
+    title: String,
     /// The user pinned the bars down: they stay put during a live session
     /// instead of rolling up (see [`DesktopApp::rolled_up_bars`]). Saved.
     bars_pinned: bool,
@@ -320,6 +322,7 @@ impl DesktopApp {
             inbox,
             hosts_file_seen: None,
             focus_on_first_frame: true,
+            title: "OptiVNC".into(),
             bars_pinned: cc
                 .storage
                 .and_then(|storage| eframe::get_value(storage, BARS_PINNED_KEY))
@@ -852,6 +855,16 @@ impl eframe::App for DesktopApp {
         }
         self.rules_dialog(&ctx);
         self.modules_dialog(&ctx);
+
+        // The VNC session in view names itself in the title bar.
+        let title = match self.workspace {
+            Workspace::Vnc => self.vnc.window_title(),
+            Workspace::Sftp => "OptiVNC".to_string(),
+        };
+        if title != self.title {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Title(title.clone()));
+            self.title = title;
+        }
     }
 
     fn save(&mut self, storage: &mut dyn eframe::Storage) {

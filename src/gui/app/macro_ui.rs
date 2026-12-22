@@ -3136,6 +3136,10 @@ impl OptiVncApp {
     // ── Playback ──────────────────────────────────────────────────────────────
 
     fn start_playback(&mut self) {
+        if self.s.read_only {
+            self.s.status = "Read-only: untick Read-only in the toolbar to play a macro".into();
+            return;
+        }
         self.s.mac.playing = true;
         self.s.mac.play_paused = false;
         self.s.mac.play_paused_reason = String::new();

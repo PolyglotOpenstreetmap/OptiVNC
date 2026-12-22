@@ -41,7 +41,11 @@ pub fn show_detached<T>(
             continue;
         }
         let builder = ViewportBuilder::default()
-            .with_title(s.title.clone())
+            .with_title(if s.window_title.is_empty() {
+                s.title.clone()
+            } else {
+                s.window_title.clone()
+            })
             .with_inner_size(inner_size)
             .with_min_inner_size([480.0, 320.0]);
         let vp = viewport_id(namespace, id);

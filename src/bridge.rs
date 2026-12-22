@@ -65,6 +65,17 @@ pub enum VncCommand {
     PlaySkip,
 }
 
+impl VncCommand {
+    /// Mouse or keyboard input for the remote: what a read-only session
+    /// holds back.
+    pub fn is_remote_input(&self) -> bool {
+        matches!(
+            self,
+            VncCommand::Pointer { .. } | VncCommand::Key { .. } | VncCommand::TypeText { .. }
+        )
+    }
+}
+
 // ── Events: VNC thread → UI ──────────────────────────────────────────────────
 
 #[derive(Debug)]

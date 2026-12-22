@@ -43,8 +43,11 @@ pub struct Session<T> {
     /// Identity of the target (typically `host:port`); [`SessionManager::open_or_focus`]
     /// uses it to avoid opening the same host twice.
     pub key: String,
-    /// Human-readable title (tab label / window title).
+    /// Human-readable title (tab label, and window title unless
+    /// `window_title` is set).
     pub title: String,
+    /// Title of the session's own window when detached; empty for `title`.
+    pub window_title: String,
     pub placement: Placement,
     /// Set by [`SessionManager::focus`] on a detached session so the UI layer
     /// can bring its window to the front; consumed by `take_raise_request`.
@@ -94,6 +97,7 @@ impl<T> SessionManager<T> {
             id,
             key: key.into(),
             title: title.into(),
+            window_title: String::new(),
             placement: Placement::Docked,
             raise_requested: false,
             state,

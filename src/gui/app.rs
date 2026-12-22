@@ -125,10 +125,30 @@ pub struct VncSession {
     /// (egui reports `hovered()` every repaint, not just on movement).
     last_pointer_sent: Option<(u16, u16)>,
 
+    // ── Read-only ─────────────────────────────────────────────────────────────
+    /// View only: mouse and keyboard input is not sent to the remote.
+    read_only: bool,
+    /// When (in egui seconds) the latest clicks and key presses that
+    /// read-only held back happened, within [`BLOCKED_INPUT_WINDOW`].
+    blocked_input: Vec<f64>,
+    /// Until when the "not responding to input" notice shows.
+    read_only_notice_until: f64,
+
     // ── Status bar ────────────────────────────────────────────────────────────
     status: String,
 
 }
+
+/// Clicks and key presses on a read-only session this close together (in
+/// seconds) count as the user trying to control it.
+const BLOCKED_INPUT_WINDOW: f64 = 5.0;
+/// This many of them show the read-only notice.
+const BLOCKED_INPUT_LIMIT: usize = 3;
+/// How long the notice stays, in seconds; more attempts keep it up.
+const READ_ONLY_NOTICE_SECS: f64 = 8.0;
+/// What the read-only notice says, in the window title and on the screen.
+const READ_ONLY_NOTICE: &str =
+    "Read-only: not responding to your mouse and keyboard. Untick Read-only in the toolbar to control it";
 
 impl VncSession {
     /// Start a new connection attempt to the form's host on `port`: records the
@@ -153,10 +173,75 @@ impl VncSession {
 
     /// Send a command to this session's bridge. Errors (like a closed
     /// channel) are returned so call sites can keep their `.ok()`.
+    /// A read-only session refuses mouse and keyboard input this way.
     fn send_cmd(&self, cmd: VncCommand) -> Result<(), std::sync::mpsc::SendError<VncCommand>> {
+        if self.read_only && cmd.is_remote_input() {
+            return Err(std::sync::mpsc::SendError(cmd));
+        }
         match &self.bridge {
             Some(b) => b.cmd_tx.send(cmd),
             None => Err(std::sync::mpsc::SendError(cmd)),
+        }
+    }
+
+    /// A click or key press the read-only session held back, at `now`
+    /// (egui seconds). The third within [`BLOCKED_INPUT_WINDOW`] shows the
+    /// notice, and each later one keeps it up.
+    fn note_blocked_input(&mut self, now: f64) {
+        self.blocked_input.retain(|&t| now - t < BLOCKED_INPUT_WINDOW);
+        self.blocked_input.push(now);
+        if self.blocked_input.len() >= BLOCKED_INPUT_LIMIT {
+            self.read_only_notice_until = now + READ_ONLY_NOTICE_SECS;
+        }
+    }
+
+    /// Whether the read-only notice shows at `now`.
+    fn read_only_notice(&self, now: f64) -> bool {
+        self.read_only && now < self.read_only_notice_until
+    }
+
+    /// Switch read-only on or off; either way the count of held-back input
+    /// starts over.
+    fn set_read_only(&mut self, read_only: bool) {
+        self.read_only = read_only;
+        self.blocked_input.clear();
+        self.read_only_notice_until = 0.0;
+    }
+
+    /// The window title while connecting or connected (None otherwise):
+    /// the saved host's `nickname`, the address and the remote desktop's
+    /// own name, whether the connection is encrypted and read-only. While
+    /// the read-only notice shows, it comes first.
+    fn window_title(&self, nickname: Option<&str>, now: f64) -> Option<String> {
+        let (host, port) = match &self.confirmed_target {
+            Some((host, port)) => (host.clone(), port.to_string()),
+            None => (self.host.clone(), self.port_str.clone()),
+        };
+        let address = format!("{host}:{port}");
+        let mut parts: Vec<&str> = Vec::new();
+        // A nickname that is just the address again adds nothing.
+        if let Some(nickname) =
+            nickname.filter(|n| !n.is_empty() && !crate::hosts::same_host(n, &host))
+        {
+            parts.push(nickname);
+        }
+        parts.push(&address);
+        let desktop = self.vnc_name.trim();
+        match self.conn {
+            ConnState::Connecting => Some(format!("Connecting to {} — OptiVNC", parts.join(" · "))),
+            ConnState::Connected => {
+                if !desktop.is_empty() && !parts.contains(&desktop) {
+                    parts.push(desktop);
+                }
+                let label = parts.join(" · ");
+                if self.read_only_notice(now) {
+                    return Some(format!("{READ_ONLY_NOTICE} — {label} — OptiVNC"));
+                }
+                let security = if self.encrypted { "Encrypted" } else { "Not encrypted" };
+                let read_only = if self.read_only { " — Read-only" } else { "" };
+                Some(format!("{label} — {security}{read_only} — OptiVNC"))
+            }
+            _ => None,
         }
     }
 
@@ -197,6 +282,9 @@ impl VncSession {
             last_pointer_sent: None,
             #[cfg(feature = "macros")]
             mac: macro_ui::MacroState::default(),
+            read_only: false,
+            blocked_input: Vec::new(),
+            read_only_notice_until: 0.0,
             status: "Disconnected".into(),
         }
     }
@@ -268,6 +356,9 @@ pub struct OptiVncApp {
     s: VncSession,
     /// Id of the session currently swapped into `s` (None outside).
     cur_id: Option<SessionId>,
+    /// egui time (seconds) of the frame being drawn, for the read-only
+    /// notice in the window titles.
+    now: f64,
 }
 
 /// A refused certificate change awaiting the user's decision.
@@ -391,6 +482,9 @@ impl OptiVncApp {
             last_pointer_sent: None,
             #[cfg(feature = "macros")]
             mac: macro_ui::MacroState::default(),
+            read_only: false,
+            blocked_input: Vec::new(),
+            read_only_notice_until: 0.0,
             status: "Disconnected".into(),
         };
         let tls_policy = cc
@@ -492,6 +586,7 @@ impl OptiVncApp {
             sessions,
             s: VncSession::placeholder(),
             cur_id: None,
+            now: 0.0,
         }
     }
 
@@ -773,11 +868,32 @@ impl OptiVncApp {
                     ui.ctx().request_repaint();
                 }
             }
+            self.read_only_switch(ui);
             #[cfg(feature = "macros")]
             if self.macros_enabled {
                 self.macro_toolbar(ui, connected);
             }
         });
+    }
+
+    /// The Read-only checkbox, in the toolbar and on the connection form.
+    fn read_only_switch(&mut self, ui: &mut egui::Ui) {
+        let mut read_only = self.s.read_only;
+        if ui
+            .checkbox(&mut read_only, "👁 Read-only")
+            .on_hover_text(
+                "View only: your mouse and keyboard are not sent to the remote, \
+                 so nothing happens there by accident",
+            )
+            .changed()
+        {
+            self.s.set_read_only(read_only);
+            self.s.status = if read_only {
+                "Read-only: your mouse and keyboard are not sent to the remote".into()
+            } else {
+                "Read-only is off: your mouse and keyboard control the remote again".into()
+            };
+        }
     }
 
 
@@ -844,6 +960,10 @@ impl OptiVncApp {
                                     )
                                     .on_hover_text("Connect only over TLS; fail otherwise");
                                 });
+                            ui.end_row();
+
+                            ui.label("Input:");
+                            self.read_only_switch(ui);
                             ui.end_row();
 
                             ui.label("Password:");
@@ -1134,6 +1254,50 @@ impl OptiVncApp {
         // naturally avoids stealing those keystrokes.
         if !ctx.egui_wants_keyboard_input() {
             self.handle_keyboard(&ctx);
+        }
+
+        if self.s.read_only {
+            self.read_only_attempts(&ctx, &resp);
+            let now = ctx.input(|i| i.time);
+            if self.s.read_only_notice(now) {
+                read_only_banner(&painter, img);
+                ctx.request_repaint_after(Duration::from_secs_f64(
+                    (self.s.read_only_notice_until - now).max(0.0),
+                ));
+            }
+        }
+    }
+
+    /// Count the clicks and key presses read-only held back this frame: a
+    /// few in a row show the notice (see [`VncSession::note_blocked_input`]).
+    fn read_only_attempts(&mut self, ctx: &egui::Context, resp: &egui::Response) {
+        let clicks = [
+            resp.clicked(),
+            resp.secondary_clicked(),
+            resp.middle_clicked(),
+            resp.drag_started(),
+        ]
+        .into_iter()
+        .filter(|&attempt| attempt)
+        .count();
+        let keys = if ctx.egui_wants_keyboard_input() {
+            0
+        } else {
+            ctx.input(|i| {
+                i.events
+                    .iter()
+                    .filter(|event| match event {
+                        egui::Event::Text(text) => !text.is_empty(),
+                        egui::Event::Key { pressed, repeat, .. } => *pressed && !*repeat,
+                        egui::Event::Copy | egui::Event::Cut | egui::Event::Paste(_) => true,
+                        _ => false,
+                    })
+                    .count()
+            })
+        };
+        let now = ctx.input(|i| i.time);
+        for _ in 0..clicks + keys {
+            self.s.note_blocked_input(now);
         }
     }
 
@@ -1799,7 +1963,31 @@ impl OptiVncApp {
             if sess.key != label {
                 sess.key = label;
             }
+            let nickname = st
+                .port_str
+                .parse()
+                .ok()
+                .and_then(|port| self.hosts.find_vnc(&st.host, port))
+                .map(|host| host.nickname.as_str());
+            let window_title = st
+                .window_title(nickname, self.now)
+                .unwrap_or_else(|| format!("{} — OptiVNC", sess.title));
+            if sess.window_title != window_title {
+                sess.window_title = window_title;
+            }
         }
+    }
+
+    /// The main window's title for the docked session in view: what it is
+    /// connected to (see [`VncSession::window_title`]), or just "OptiVNC".
+    pub fn window_title(&self) -> String {
+        self.sessions
+            .active_docked()
+            .and_then(|id| self.sessions.get(id))
+            .filter(|session| {
+                matches!(session.state.conn, ConnState::Connecting | ConnState::Connected)
+            })
+            .map_or_else(|| "OptiVNC".to_string(), |session| session.window_title.clone())
     }
 
     /// Open (or focus, when `host:port` is already open) a session for
@@ -2281,6 +2469,7 @@ impl OptiVncApp {
             self.with_focused(|a| a.do_connect());
         }
 
+        self.now = ctx.input(|i| i.time);
         // Poll bridge events for ALL sessions, not just the visible one.
         for id in self.sessions.ids() {
             self.with_session(id, |a| a.drain_events(ctx));
@@ -2407,6 +2596,22 @@ impl eframe::App for OptiVncApp {
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
 
+/// The read-only notice, across the top of the remote screen `img`.
+fn read_only_banner(painter: &egui::Painter, img: Rect) {
+    let galley = painter.layout(
+        READ_ONLY_NOTICE.to_string(),
+        egui::FontId::proportional(15.0),
+        Color32::WHITE,
+        (img.width() - 32.0).max(120.0),
+    );
+    let rect = Rect::from_center_size(
+        egui::pos2(img.center().x, img.top() + 16.0 + galley.size().y / 2.0 + 8.0),
+        galley.size() + vec2(24.0, 16.0),
+    );
+    painter.rect_filled(rect, 8.0, Color32::from_rgba_unmultiplied(160, 60, 20, 235));
+    painter.galley(rect.min + vec2(12.0, 8.0), galley, Color32::WHITE);
+}
+
 /// The .vnc file saved for `host:port`: with the password only when there
 /// is one and the user chose to include it.
 fn vnc_file_content(host: &str, port: u16, password: &str, include_password: bool) -> String {
@@ -2528,6 +2733,79 @@ mod session_tests {
         first.host = "a.example".into();
         first.port_str = "5900".into();
         OptiVncApp::assemble(first, HostList::default(), TlsPolicy::default(), false, false)
+    }
+
+    fn connected(host: &str, port: u16, desktop: &str, encrypted: bool) -> VncSession {
+        let mut s = VncSession::placeholder();
+        s.host = host.into();
+        s.port_str = port.to_string();
+        s.confirmed_target = Some((host.into(), port));
+        s.vnc_name = desktop.into();
+        s.encrypted = encrypted;
+        s.conn = ConnState::Connected;
+        s
+    }
+
+    #[test]
+    fn the_window_title_names_the_host_and_says_whether_it_is_secure() {
+        let s = connected("10.0.0.5", 5901, "jo's desktop (tower:1)", true);
+        assert_eq!(
+            s.window_title(Some("Tower"), 0.0).unwrap(),
+            "Tower · 10.0.0.5:5901 · jo's desktop (tower:1) — Encrypted — OptiVNC"
+        );
+        let s = connected("tower.lan", 5900, "", false);
+        assert_eq!(
+            s.window_title(Some("tower.lan"), 0.0).unwrap(),
+            "tower.lan:5900 — Not encrypted — OptiVNC"
+        );
+
+        let mut s = VncSession::placeholder();
+        s.host = "tower.lan".into();
+        s.port_str = "5900".into();
+        assert_eq!(s.window_title(None, 0.0), None);
+        s.conn = ConnState::Connecting;
+        assert_eq!(s.window_title(Some("Tower"), 0.0).unwrap(), "Connecting to Tower · tower.lan:5900 — OptiVNC");
+    }
+
+    #[test]
+    fn a_few_clicks_on_a_read_only_session_put_the_notice_in_the_title() {
+        let mut s = connected("tower.lan", 5900, "", true);
+        s.set_read_only(true);
+        assert_eq!(
+            s.window_title(None, 0.0).unwrap(),
+            "tower.lan:5900 — Encrypted — Read-only — OptiVNC"
+        );
+        // Two attempts, then a third too late to count with the first.
+        s.note_blocked_input(1.0);
+        s.note_blocked_input(2.0);
+        s.note_blocked_input(1.0 + BLOCKED_INPUT_WINDOW + 0.1);
+        assert!(!s.read_only_notice(6.2));
+        // A third within the window of the other two shows it, for a while.
+        s.note_blocked_input(6.5);
+        assert!(s.read_only_notice(7.0));
+        let title = s.window_title(None, 7.0).unwrap();
+        assert!(title.starts_with(READ_ONLY_NOTICE), "{title}");
+        assert!(title.contains("Untick Read-only"));
+        assert!(!s.read_only_notice(6.5 + READ_ONLY_NOTICE_SECS));
+        // Switching read-only off clears it at once.
+        s.note_blocked_input(8.0);
+        s.set_read_only(false);
+        assert!(!s.read_only_notice(8.0));
+        assert!(!s.window_title(None, 8.0).unwrap().contains("Read-only"));
+    }
+
+    #[test]
+    fn a_read_only_session_sends_no_mouse_or_keyboard_input() {
+        let mut s = VncSession::fresh("tower.lan".into(), "5900".into(), String::new());
+        let pointer = || VncCommand::Pointer { x: 1, y: 1, buttons: 0 };
+        assert!(s.send_cmd(pointer()).is_ok());
+        s.set_read_only(true);
+        assert!(s.send_cmd(pointer()).is_err());
+        assert!(s.send_cmd(VncCommand::Key { keysym: 0x61, down: true }).is_err());
+        assert!(s.send_cmd(VncCommand::TypeText { text: "x".into() }).is_err());
+        // Everything else still goes through.
+        assert!(s.send_cmd(VncCommand::FullRefresh).is_ok());
+        assert!(s.send_cmd(VncCommand::Disconnect).is_ok());
     }
 
     #[test]
