@@ -2915,6 +2915,21 @@ mod session_tests {
         assert!(s.send_cmd(VncCommand::Disconnect).is_ok());
     }
 
+    #[cfg(feature = "macros")]
+    #[test]
+    fn keys_held_while_a_macro_plays_are_released_when_it_ends() {
+        let mut app = app();
+        app.with_focused(|a| {
+            a.s.send_cmd(VncCommand::Key { keysym: 0xff54, down: true }).ok();
+            a.s.mac.playing = true;
+            a.s.set_read_only(true);
+            assert!(!a.s.mac.playing);
+            assert_eq!(*a.s.keys_down.borrow(), vec![0xff54]);
+            a.on_playback_event(BridgeEvent::PlaybackStopped);
+            assert!(a.s.keys_down.borrow().is_empty());
+        });
+    }
+
     #[test]
     fn vnc_file_has_the_password_only_when_asked() {
         let with = vnc_file_content("tower.lan", 5901, "secret", true);

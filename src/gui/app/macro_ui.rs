@@ -918,6 +918,11 @@ impl OptiVncApp {
                 | BridgeEvent::PlaybackFailed { .. }
         ) {
             self.s.mac.play_ending = false;
+            // Keys read-only left down while the macro played: the bridge
+            // takes ordinary commands again. Also when the playback was
+            // stopped here (switching read-only on does), so before the
+            // early return below.
+            self.s.release_keys_down();
         }
         // The user (or switching macros off) already ended this playback:
         // what is left of it says nothing about the state now.
@@ -954,8 +959,6 @@ impl OptiVncApp {
                             buttons: 0,
                         })
                         .ok();
-                    // Keys read-only left down while the macro played.
-                    self.s.release_keys_down();
                 }
                 BridgeEvent::PlaybackStopped => {
                     self.s.mac.playing = false;
@@ -972,8 +975,6 @@ impl OptiVncApp {
                             buttons: 0,
                         })
                         .ok();
-                    // Keys read-only left down while the macro played.
-                    self.s.release_keys_down();
                 }
                 BridgeEvent::PlaybackFailed { step, reason } => {
                     self.s.mac.playing = false;
@@ -991,8 +992,6 @@ impl OptiVncApp {
                             buttons: 0,
                         })
                         .ok();
-                    // Keys read-only left down while the macro played.
-                    self.s.release_keys_down();
                 }
                 BridgeEvent::PlaybackPaused { step, reason } => {
                     self.s.mac.play_paused = true;
