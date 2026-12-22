@@ -40,6 +40,17 @@ pub(super) struct DesktopApp {
     inbox: Option<Inbox>,
     /// When the hosts file that was last merged was written.
     hosts_file_seen: Option<std::time::SystemTime>,
+    /// Ask for the foreground on the first frame: a window opened from a
+    /// link or a file association can otherwise open behind the one that
+    /// was clicked.
+    focus_on_first_frame: bool,
+    /// The user pinned the bars down: they stay put during a live session
+    /// instead of rolling up (see [`DesktopApp::rolled_up_bars`]). Saved.
+    bars_pinned: bool,
+    /// Until when the rolled-down bars stay open after the pointer left them.
+    bars_open_until: f64,
+    /// The rolled-down bars as last drawn, to tell when the pointer is on them.
+    bars_rect: egui::Rect,
     /// Outcome of the last "Register links" click, and whether it failed.
     #[cfg(target_os = "windows")]
     register_status: Option<(String, bool)>,
@@ -308,6 +319,13 @@ impl DesktopApp {
             pending_sftp,
             inbox,
             hosts_file_seen: None,
+            focus_on_first_frame: true,
+            bars_pinned: cc
+                .storage
+                .and_then(|storage| eframe::get_value(storage, BARS_PINNED_KEY))
+                .unwrap_or(false),
+            bars_open_until: 0.0,
+            bars_rect: egui::Rect::NOTHING,
             #[cfg(target_os = "windows")]
             register_status: None,
             modules_path,
@@ -638,26 +656,165 @@ impl DesktopApp {
     }
 }
 
+/// Storage key for [`DesktopApp::bars_pinned`].
+const BARS_PINNED_KEY: &str = "bars_pinned";
+/// How close to the window's top edge the pointer must come to roll the
+/// bars down.
+const BARS_EDGE: f32 = 4.0;
+/// How long rolled-down bars stay after the pointer leaves them, in seconds,
+/// so that a pointer brushing past the edge does not make them flicker.
+const BARS_LINGER: f64 = 0.6;
+/// Size of the tab that marks where the rolled-up bars are.
+const BARS_TAB: egui::Vec2 = egui::vec2(56.0, 12.0);
+
+impl DesktopApp {
+    /// The workspace toggle and the app-wide buttons: the top bar's contents.
+    fn workspace_bar(&mut self, ui: &mut egui::Ui) {
+        ui.selectable_value(&mut self.workspace, Workspace::Vnc, "VNC");
+        ui.selectable_value(&mut self.workspace, Workspace::Sftp, "SFTP");
+        ui.separator();
+        self.modules_controls(ui);
+        ui.separator();
+        self.rules_controls(ui);
+        #[cfg(target_os = "windows")]
+        {
+            ui.separator();
+            self.register_controls(ui);
+        }
+    }
+
+    /// Whether the bars roll up this frame: during a live session in the VNC
+    /// tab, unless the user pinned them down.
+    fn bars_roll_up(&self) -> bool {
+        !self.bars_pinned
+            && self.workspace == Workspace::Vnc
+            && self.vnc.docked_session_connected()
+    }
+
+    /// While rolled up: a small tab at the top edge, and the bars sliding
+    /// down over the remote screen when the pointer reaches the edge (or the
+    /// tab). They stay while the pointer is on them or one of their menus is
+    /// open, then roll back up a moment after it leaves.
+    fn rolled_up_bars(&mut self, ctx: &egui::Context) {
+        let screen = ctx.content_rect();
+        let now = ctx.input(|input| input.time);
+        let pointer = ctx.input(|input| input.pointer.latest_pos());
+        let tab = egui::Rect::from_min_size(
+            egui::pos2(screen.center().x - BARS_TAB.x / 2.0, screen.top()),
+            BARS_TAB,
+        );
+        let was_open = now < self.bars_open_until;
+        let wanted = pointer.is_some_and(|pos| {
+            pos.y <= screen.top() + BARS_EDGE
+                || tab.contains(pos)
+                || (was_open && self.bars_rect.expand(8.0).contains(pos))
+        }) || (was_open && egui::Popup::is_any_open(ctx));
+        if wanted {
+            self.bars_open_until = now + BARS_LINGER;
+        }
+        let open = now < self.bars_open_until;
+        if open && !wanted {
+            // Wake up to roll them back up even if nothing else moves.
+            ctx.request_repaint_after(std::time::Duration::from_secs_f64(
+                (self.bars_open_until - now).max(0.0),
+            ));
+        }
+        let shown = ctx.animate_bool_with_time(egui::Id::unique("rolled_bars_anim"), open, 0.15);
+
+        if shown < 1.0 {
+            egui::Area::new(egui::Id::unique("rolled_bars_tab"))
+                .order(egui::Order::Foreground)
+                .fixed_pos(tab.min)
+                .interactable(false)
+                .show(ctx, |ui| {
+                    let visuals = ui.visuals();
+                    let painter = ui.painter();
+                    painter.rect_filled(
+                        tab,
+                        egui::CornerRadius { nw: 0, ne: 0, sw: 6, se: 6 },
+                        visuals.window_fill.gamma_multiply(0.85),
+                    );
+                    painter.text(
+                        tab.center(),
+                        egui::Align2::CENTER_CENTER,
+                        "▾",
+                        egui::FontId::proportional(11.0),
+                        visuals.weak_text_color(),
+                    );
+                    ui.allocate_rect(tab, egui::Sense::hover());
+                });
+        }
+        if shown <= 0.0 {
+            return;
+        }
+        // Slides down from above the window as `shown` goes 0 → 1.
+        let height = if self.bars_rect.is_positive() { self.bars_rect.height() } else { 100.0 };
+        let top = screen.top() - (1.0 - shown) * height;
+        let response = egui::Area::new(egui::Id::unique("rolled_bars"))
+            .order(egui::Order::Foreground)
+            // Not clamped into the window, or it could not slide up out of it.
+            .constrain(false)
+            .fixed_pos(egui::pos2(screen.left(), top))
+            .show(ctx, |ui| {
+                egui::Frame::side_top_panel(ui.style())
+                    .shadow(ui.visuals().popup_shadow)
+                    .show(ui, |ui| {
+                        ui.set_width(screen.width() - 16.0);
+                        ui.horizontal(|ui| {
+                            self.workspace_bar(ui);
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if ui
+                                    .button("📌")
+                                    .on_hover_text("Pin the bars: keep them open during sessions")
+                                    .clicked()
+                                {
+                                    self.bars_pinned = true;
+                                }
+                            });
+                        });
+                        ui.separator();
+                        self.vnc.rolled_bars(ui);
+                    });
+            });
+        self.bars_rect = response.response.rect;
+    }
+}
+
 impl eframe::App for DesktopApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        if std::mem::take(&mut self.focus_on_first_frame) {
+            ui.ctx().send_viewport_cmd(egui::ViewportCommand::Focus);
+        }
         let before = self.workspace;
-        egui::Panel::top("desktop_workspace").show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.selectable_value(&mut self.workspace, Workspace::Vnc, "VNC");
-                ui.selectable_value(&mut self.workspace, Workspace::Sftp, "SFTP");
-                ui.separator();
-                self.modules_controls(ui);
-                ui.separator();
-                self.rules_controls(ui);
-                #[cfg(target_os = "windows")]
-                {
-                    ui.separator();
-                    self.register_controls(ui);
-                }
-            });
-        });
-
         let ctx = ui.ctx().clone();
+        let roll_up = self.bars_roll_up();
+        self.vnc.set_bars_rolled_up(roll_up);
+        if roll_up {
+            self.rolled_up_bars(&ctx);
+        } else {
+            self.bars_open_until = 0.0;
+            let live = self.workspace == Workspace::Vnc && self.vnc.docked_session_connected();
+            egui::Panel::top("desktop_workspace").show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    self.workspace_bar(ui);
+                    if live {
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui
+                                .button("⏶")
+                                .on_hover_text(
+                                    "Roll the bars up during sessions; bring them back \
+                                     by moving the mouse to the top edge",
+                                )
+                                .clicked()
+                            {
+                                self.bars_pinned = false;
+                            }
+                        });
+                    }
+                });
+            });
+        }
+
         if let Some(target) = self.pending_sftp.take() {
             self.sftp.open(&ctx, target);
         }
@@ -698,6 +855,7 @@ impl eframe::App for DesktopApp {
     }
 
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
+        eframe::set_value(storage, BARS_PINNED_KEY, &self.bars_pinned);
         eframe::App::save(&mut self.vnc, storage);
         self.sftp.save(storage);
     }

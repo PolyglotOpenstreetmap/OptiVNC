@@ -9,7 +9,7 @@ use tracing::{debug, warn};
 
 use crate::bridge::{Bridge, BridgeEvent, TlsPolicy, VncCommand};
 use crate::connections::SavedConnection;
-use crate::hosts::HostList;
+use crate::hosts::{HostAddress, HostList};
 use crate::rules::Rules;
 use crate::gui::overlay::screen_to_vnc;
 use crate::input::{button, keysym};
@@ -29,6 +29,9 @@ enum ConnState {
     Error(String),
 }
 
+
+/// Storage key for [`OptiVncApp::vnc_file_password`].
+const VNC_FILE_PASSWORD_KEY: &str = "vnc_file_password";
 
 /// What the post-connect "save this connection?" prompt should offer.
 enum SaveConnectionPrompt {
@@ -233,6 +236,16 @@ pub struct OptiVncApp {
     // ── Connection persistence ────────────────────────────────────────────────
     /// Auto-connect to the last host on startup
     auto_connect: bool,
+    /// Text typed into the saved-hosts filter on the start page.
+    host_filter: String,
+    /// Whether a saved .vnc file carries the password (obfuscated as the
+    /// format requires, not encrypted). Remembered between runs.
+    vnc_file_password: bool,
+    /// The host has rolled the bars up (see [`Self::set_bars_rolled_up`]).
+    bars_rolled_up: bool,
+    /// True only while the docked session's UI is drawn with its bars
+    /// rolled up; detached windows are drawn with it false.
+    drawing_rolled_up: bool,
     /// Set for exactly one frame on launch to fire the automatic connect
     connect_on_first_frame: bool,
 
@@ -386,6 +399,10 @@ impl OptiVncApp {
             .unwrap_or_default();
         let mut app = Self::assemble(s, hosts, tls_policy, auto_connect, connect_on_first_frame);
         app.rules = rules.clone();
+        app.vnc_file_password = cc
+            .storage
+            .and_then(|s| eframe::get_value::<bool>(s, VNC_FILE_PASSWORD_KEY))
+            .unwrap_or(true);
         if let Some(path) = vnc_file {
             app.with_focused(|a| a.note_vnc_file(&path));
         }
@@ -456,6 +473,10 @@ impl OptiVncApp {
         sessions.open(label.clone(), label, first);
         Self {
             auto_connect,
+            host_filter: String::new(),
+            vnc_file_password: true,
+            bars_rolled_up: false,
+            drawing_rolled_up: false,
             connect_on_first_frame,
             hosts,
             rules: Rules::default(),
@@ -673,9 +694,12 @@ impl OptiVncApp {
         // Is the password we're about to try different from (or better than)
         // what the keyring already has on file? If so, a successful connect
         // is worth prompting to save — even for an already-saved connection
-        // whose stored credential was missing or stale.
+        // whose stored credential was missing or stale. Not for a host
+        // without a password: there is no password to tell the user about
+        // (the no-auth marker is still stored once connected).
         let (keyring_password, keyring_ready) = Self::keyring_lookup(&self.s.host, &self.s.port_str);
-        self.s.connecting_with_new_credential = !keyring_ready || keyring_password != self.s.password;
+        self.s.connecting_with_new_credential = !self.s.password.is_empty()
+            && (!keyring_ready || keyring_password != self.s.password);
 
         // NOTE: we do NOT write to the keyring here.  We write only on a
         // *successful* connection (BridgeEvent::Connected) so that failed
@@ -760,10 +784,21 @@ impl OptiVncApp {
     // ── Connection form (shown when not connected) ────────────────────────────
 
     fn connection_form(&mut self, ui: &mut egui::Ui) {
+        // Scrolls, so on a short window the cards cannot push the form's
+        // controls out of reach.
+        egui::ScrollArea::vertical()
+            .id_salt("connection_form")
+            .auto_shrink([false, false])
+            .show(ui, |ui| self.connection_form_contents(ui));
+    }
+
+    fn connection_form_contents(&mut self, ui: &mut egui::Ui) {
         ui.vertical_centered(|ui| {
-            ui.add_space(60.0);
+            ui.add_space(40.0);
             ui.label(RichText::new("OptiVNC").size(28.0).strong());
-            ui.add_space(24.0);
+            ui.add_space(20.0);
+            self.host_cards(ui);
+            ui.add_space(20.0);
 
             egui::Frame::NONE
                 .inner_margin(egui::Margin::symmetric(20, 16))
@@ -836,62 +871,6 @@ impl OptiVncApp {
                     }
 
                     ui.add_space(8.0);
-                    ui.label(RichText::new("Saved connections").small());
-                    // Show up to 20 rows before the dropdown scrolls internally.
-                    // If 20 rows wouldn't fit before the bottom of the window,
-                    // egui's ComboBox already flips to open upward instead, so
-                    // this alone covers "or the bottom of the window" too.
-                    let combo_row_height = ui.spacing().interact_size.y;
-                    egui::ComboBox::from_id_salt("saved_connections_combo")
-                        .height(combo_row_height * 20.0)
-                        .selected_text(
-                            self.s
-                                .selected_connection
-                                .as_deref()
-                                .filter(|nickname| self.hosts.get(nickname).is_some())
-                                .unwrap_or("— select —"),
-                        )
-                        .show_ui(ui, |ui| {
-                            for i in 0..self.hosts.hosts().len() {
-                                let nickname = self.hosts.hosts()[i].nickname.clone();
-                                let picked = ui
-                                    .selectable_value(
-                                        &mut self.s.selected_connection,
-                                        Some(nickname.clone()),
-                                        nickname.as_str(),
-                                    )
-                                    .clicked();
-                                let mut chosen =
-                                    picked.then(|| self.hosts.hosts()[i].main_address());
-                                // The machine's other addresses, under its name.
-                                for address in self.hosts.hosts()[i].other_addresses.clone() {
-                                    let shown = self.s.selected_connection.as_deref()
-                                        == Some(nickname.as_str())
-                                        && crate::hosts::same_host(&self.s.host, &address.host)
-                                        && self.s.port_str == address.vnc_port.to_string();
-                                    let label =
-                                        format!("      ↳ {}:{}", address.host, address.vnc_port);
-                                    if ui
-                                        .selectable_label(shown, label)
-                                        .on_hover_text(format!("Another address of \"{nickname}\""))
-                                        .clicked()
-                                    {
-                                        self.s.selected_connection = Some(nickname.clone());
-                                        chosen = Some(address);
-                                    }
-                                }
-                                if let Some(address) = chosen {
-                                    self.s.host = address.host;
-                                    self.s.port_str = address.vnc_port.to_string();
-                                    let (pw, _ready) =
-                                        Self::keyring_lookup(&self.s.host, &self.s.port_str);
-                                    self.s.password = pw;
-                                    // Switching to a list-backed connection — any previously
-                                    // opened .vnc file no longer applies.
-                                    self.s.current_vnc_path = None;
-                                }
-                            }
-                        });
                     self.address_controls(ui);
                     ui.horizontal(|ui| {
                         ui.add(
@@ -1220,7 +1199,110 @@ impl OptiVncApp {
         }
     }
 
-    /// Under the saved-connections list: record the address in the form as
+    /// Saved hosts as a grid of cards above the connection form: click one to
+    /// fill in the form, double-click to connect, right-click for its other
+    /// addresses and Delete. With many hosts a filter box appears, and the
+    /// grid scrolls past a few rows so the form stays in view.
+    fn host_cards(&mut self, ui: &mut egui::Ui) {
+        // What the user did to a card, acted on once the grid is drawn.
+        enum Action {
+            Fill(String, HostAddress),
+            Connect(String, HostAddress),
+            Delete(usize),
+        }
+        let mut action = None;
+        super::host_cards::host_grid(
+            ui,
+            &self.hosts,
+            &mut self.host_filter,
+            5,
+            super::host_cards::rows_height(3.0),
+            "Saved hosts appear here. Connect to a host and save it, \
+             or type a nickname below and click Save as…",
+            |ui, i| {
+                let host = &self.hosts.hosts()[i];
+                let nickname = host.nickname.clone();
+                let main = host.main_address();
+                let others = host.other_addresses.clone();
+                // The host whose address (any of them) is in the form now,
+                // so editing the form moves the highlight along.
+                let port = self.s.port_str.trim();
+                let selected = std::iter::once(&main).chain(&others).any(|address| {
+                    crate::hosts::same_host(&self.s.host, &address.host)
+                        && port == address.vnc_port.to_string()
+                });
+                let response = super::host_cards::host_card(
+                    ui,
+                    &nickname,
+                    &format!("{}:{}", main.host, main.vnc_port),
+                    selected,
+                )
+                .on_hover_text(format!(
+                    "{}:{}\nClick to fill in, double-click to connect, right-click for more",
+                    main.host, main.vnc_port
+                ));
+                if response.double_clicked() {
+                    action = Some(Action::Connect(nickname.clone(), main.clone()));
+                } else if response.clicked() {
+                    action = Some(Action::Fill(nickname.clone(), main.clone()));
+                }
+                response.context_menu(|ui| {
+                    if ui.button("Connect").clicked() {
+                        action = Some(Action::Connect(nickname.clone(), main.clone()));
+                        ui.close();
+                    }
+                    if !others.is_empty() {
+                        ui.separator();
+                        ui.label(RichText::new("Other addresses").small().weak());
+                        for address in &others {
+                            let label = format!("{}:{}", address.host, address.vnc_port);
+                            if ui.button(label).clicked() {
+                                action = Some(Action::Fill(nickname.clone(), address.clone()));
+                                ui.close();
+                            }
+                        }
+                    }
+                    ui.separator();
+                    if ui
+                        .button("🗑 Delete…")
+                        .on_hover_text("Delete this host from the VNC and SFTP lists")
+                        .clicked()
+                    {
+                        action = Some(Action::Delete(i));
+                        ui.close();
+                    }
+                });
+            },
+        );
+
+        match action {
+            Some(Action::Fill(nickname, address)) => self.use_saved_address(nickname, address),
+            Some(Action::Connect(nickname, address)) => {
+                self.use_saved_address(nickname, address);
+                if self.s.conn != ConnState::Connecting {
+                    self.do_connect();
+                }
+            }
+            Some(Action::Delete(i)) => {
+                self.s.pending_delete = Some(self.hosts.hosts()[i].shown());
+            }
+            None => {}
+        }
+    }
+
+    /// Fill in the form from one of a saved host's addresses, with the
+    /// password the keyring holds for it.
+    fn use_saved_address(&mut self, nickname: String, address: HostAddress) {
+        self.s.selected_connection = Some(nickname);
+        self.s.host = address.host;
+        self.s.port_str = address.vnc_port.to_string();
+        let (pw, _ready) = Self::keyring_lookup(&self.s.host, &self.s.port_str);
+        self.s.password = pw;
+        // A list-backed connection: a .vnc file opened earlier no longer applies.
+        self.s.current_vnc_path = None;
+    }
+
+    /// Under the host cards: record the address in the form as
     /// another address of the selected host, or forget / promote one.
     fn address_controls(&mut self, ui: &mut egui::Ui) {
         let Some(selected) = self
@@ -1474,6 +1556,16 @@ impl OptiVncApp {
                          working one you just entered has been saved."
                     ));
                 }
+                if !self.s.password.is_empty() {
+                    ui.add_space(4.0);
+                    ui.checkbox(&mut self.vnc_file_password, "Include password in .vnc file")
+                        .on_hover_text(
+                            "The .vnc format only obfuscates the password: anyone with the \
+                             file can read it. Leave this off to keep it out of the file; \
+                             OptiVNC then uses the password saved on this computer, and \
+                             other viewers ask for it.",
+                        );
+                }
                 ui.add_space(6.0);
                 ui.horizontal(|ui| {
                     if is_new && ui.button("💾 Save to list").clicked() {
@@ -1511,12 +1603,12 @@ impl OptiVncApp {
                         };
                         if let Some(path) = path {
                             let port = self.s.port_str.parse().unwrap_or(5900);
-                            let pw = if self.s.password.is_empty() {
-                                None
-                            } else {
-                                Some(self.s.password.as_str())
-                            };
-                            let content = crate::vnc_file::write_vnc_file(&self.s.host, port, pw);
+                            let content = vnc_file_content(
+                                &self.s.host,
+                                port,
+                                &self.s.password,
+                                self.vnc_file_password,
+                            );
                             match std::fs::write(&path, content) {
                                 Ok(()) => {
                                     self.s.status = format!("Saved {}", path.display());
@@ -2043,6 +2135,12 @@ impl OptiVncApp {
     /// One tab per docked session, a chip per detached one, plus New /
     /// Detach / Close (mirrors the CommCenterII sFTP strip).
     fn session_strip(&mut self, ui: &mut egui::Ui) {
+        egui::Panel::top("vnc_sessions").show(ui, |ui| self.session_strip_row(ui));
+    }
+
+    /// The session tabs and their buttons, in whatever `ui` the caller gives:
+    /// the tab panel, or the rolled-down bars (see [`Self::rolled_bars`]).
+    fn session_strip_row(&mut self, ui: &mut egui::Ui) {
         let current = self.sessions.active_docked();
         let docked = self.sessions.docked_ids();
         let detached = self.sessions.detached_ids();
@@ -2052,7 +2150,7 @@ impl OptiVncApp {
         let mut close = None;
         let mut dock = None;
         let mut new = false;
-        egui::Panel::top("vnc_sessions").show(ui, |ui| {
+        {
             ui.horizontal_wrapped(|ui| {
                 for id in &docked {
                     let Some(s) = self.sessions.get(*id) else { continue };
@@ -2106,7 +2204,7 @@ impl OptiVncApp {
                     }
                 }
             });
-        });
+        }
         if new {
             self.open_blank_session();
         }
@@ -2134,7 +2232,9 @@ impl OptiVncApp {
 
         // Toolbar. Without macros it only holds the connected-state controls, so
         // it would be an empty strip otherwise.
-        if cfg!(feature = "macros") || self.s.conn == ConnState::Connected {
+        // Rolled up, the host draws both in its rolled-down bars instead.
+        let bars = !self.drawing_rolled_up;
+        if bars && (cfg!(feature = "macros") || self.s.conn == ConnState::Connected) {
             egui::Panel::top("toolbar").min_size(32.0).show(ui, |ui| {
                 ui.add_space(4.0);
                 self.toolbar(ui);
@@ -2143,11 +2243,13 @@ impl OptiVncApp {
         }
 
         // Status bar
-        let status = self.s.status.clone();
-        egui::Panel::bottom("status").show(ui, |ui| {
-            ui.add_space(2.0);
-            ui.label(RichText::new(&status).weak().small());
-        });
+        if bars {
+            let status = self.s.status.clone();
+            egui::Panel::bottom("status").show(ui, |ui| {
+                ui.add_space(2.0);
+                ui.label(RichText::new(&status).weak().small());
+            });
+        }
 
         // Sidebar / flow panel
         #[cfg(feature = "macros")]
@@ -2211,6 +2313,37 @@ impl OptiVncApp {
 
     }
 
+    /// Whether the session in the docked tab is connected: what the host
+    /// checks before rolling its bars up.
+    pub fn docked_session_connected(&self) -> bool {
+        self.sessions
+            .active_docked()
+            .and_then(|id| self.sessions.get(id))
+            .is_some_and(|session| session.state.conn == ConnState::Connected)
+    }
+
+    /// Roll the session tabs, toolbar and status line of the docked session
+    /// up (or not) from this frame on. While rolled up, [`Self::ui`] leaves
+    /// them out so the remote screen gets the room, and the host shows them
+    /// on demand with [`Self::rolled_bars`].
+    pub fn set_bars_rolled_up(&mut self, rolled_up: bool) {
+        self.bars_rolled_up = rolled_up;
+    }
+
+    /// The rows [`Self::ui`] leaves out while rolled up, for the host's
+    /// rolled-down overlay: the session tabs, then the docked session's
+    /// toolbar and status line.
+    pub fn rolled_bars(&mut self, ui: &mut egui::Ui) {
+        self.session_strip_row(ui);
+        if let Some(id) = self.sessions.active_docked() {
+            self.with_session(id, |a| {
+                ui.separator();
+                a.toolbar(ui);
+                ui.label(RichText::new(&a.s.status).weak().small());
+            });
+        }
+    }
+
     /// Keeps the sessions alive on a frame where the host app is not showing
     /// [`Self::ui`] (another of its tabs is in front): polls every session and
     /// draws the detached windows. Call it instead of `ui`, never as well.
@@ -2223,13 +2356,19 @@ impl OptiVncApp {
     pub fn ui(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
         self.poll_session_events(&ctx);
-        self.session_strip(ui);
+        if !self.bars_rolled_up {
+            self.session_strip(ui);
+        }
         self.show_detached_sessions(&ctx);
 
         // Docked: the active tab fills the panel.
         match self.sessions.active_docked() {
             Some(id) => {
+                // Only the docked session gives up its bars; detached windows
+                // (drawn above) keep theirs.
+                self.drawing_rolled_up = self.bars_rolled_up;
                 self.with_session(id, |a| a.session_ui(ui));
+                self.drawing_rolled_up = false;
             }
             None => {
                 egui::CentralPanel::default().show(ui, |ui| {
@@ -2259,6 +2398,7 @@ impl eframe::App for OptiVncApp {
         }
         eframe::set_value(storage, "auto_connect", &self.auto_connect);
         eframe::set_value(storage, "tls_policy", &self.tls_policy);
+        eframe::set_value(storage, VNC_FILE_PASSWORD_KEY, &self.vnc_file_password);
         // The shared host list, plus `saved_connections` derived from it.
         self.hosts.store(storage);
         // Password is stored in the OS credential store, not here
@@ -2266,6 +2406,13 @@ impl eframe::App for OptiVncApp {
 }
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
+
+/// The .vnc file saved for `host:port`: with the password only when there
+/// is one and the user chose to include it.
+fn vnc_file_content(host: &str, port: u16, password: &str, include_password: bool) -> String {
+    let password = include_password.then_some(password);
+    crate::vnc_file::write_vnc_file(host, port, password)
+}
 
 /// Returns true for keys that must always be forwarded to VNC (not printable chars).
 fn is_special_key(key: egui::Key) -> bool {
@@ -2381,6 +2528,18 @@ mod session_tests {
         first.host = "a.example".into();
         first.port_str = "5900".into();
         OptiVncApp::assemble(first, HostList::default(), TlsPolicy::default(), false, false)
+    }
+
+    #[test]
+    fn vnc_file_has_the_password_only_when_asked() {
+        let with = vnc_file_content("tower.lan", 5901, "secret", true);
+        let without = vnc_file_content("tower.lan", 5901, "secret", false);
+        assert!(with.contains("Password="));
+        assert!(!without.contains("Password"));
+        assert!(without.contains("Host=tower.lan") && without.contains("Port=5901"));
+        let parsed = crate::vnc_file::parse_vnc_file(&with).unwrap();
+        assert_eq!(parsed.password.as_deref(), Some("secret"));
+        assert_eq!(crate::vnc_file::parse_vnc_file(&without).unwrap().password, None);
     }
 
     #[test]

@@ -121,7 +121,9 @@ fn listen(dir: &Path, lock: File) -> std::io::Result<Inbox> {
     let token: String = random.iter().map(|byte| format!("{byte:02x}")).collect();
     // Written beside the lock, then renamed, so a reader never sees half.
     let partial = dir.join(format!("{ADDRESS_FILE}.{}", std::process::id()));
-    write_private(&partial, &format!("{port}\n{token}\n"))?;
+    // The process id lets a later copy allow this one to the foreground.
+    let pid = std::process::id();
+    write_private(&partial, &format!("{port}\n{token}\n{pid}\n"))?;
     std::fs::rename(&partial, dir.join(ADDRESS_FILE))?;
 
     let (sender, targets) = mpsc::channel();
@@ -218,20 +220,41 @@ fn receive(mut stream: TcpStream, token: &str) -> Option<String> {
     Some(target.trim_end_matches('\r').to_string())
 }
 
-fn address(dir: &Path) -> Option<(u16, String)> {
+/// The primary's port, token and (when it wrote one) process id.
+fn address(dir: &Path) -> Option<(u16, String, Option<u32>)> {
     let text = std::fs::read_to_string(dir.join(ADDRESS_FILE)).ok()?;
     let mut lines = text.lines();
     let port = lines.next()?.trim().parse().ok()?;
     let token = lines.next()?.trim().to_string();
-    (!token.is_empty()).then_some((port, token))
+    let pid = lines.next().and_then(|line| line.trim().parse().ok());
+    (!token.is_empty()).then_some((port, token, pid))
 }
+
+/// Let the primary bring its window to the front when it takes the target.
+///
+/// Windows only lets the process the user just started take the foreground;
+/// the primary has been running in the background, so its request to come
+/// forward would just flash its taskbar button. This copy, started by the
+/// user, passes that right on before it exits.
+#[cfg(windows)]
+fn allow_to_front(pid: Option<u32>) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{ASFW_ANY, AllowSetForegroundWindow};
+    // A primary from an older build wrote no id: allow whichever process
+    // asks next, which is the primary acting on this hand-over.
+    // SAFETY: plain call; failure only means the window stays behind.
+    unsafe { AllowSetForegroundWindow(pid.unwrap_or(ASFW_ANY)) };
+}
+
+#[cfg(not(windows))]
+fn allow_to_front(_pid: Option<u32>) {}
 
 /// Give `target` to the primary and wait for it to accept.
 fn hand_over(dir: &Path, target: &str) -> Result<(), String> {
     if target.contains(['\r', '\n']) {
         return Err("a target cannot span lines".into());
     }
-    let (port, token) = address(dir).ok_or("no primary address")?;
+    let (port, token, pid) = address(dir).ok_or("no primary address")?;
+    allow_to_front(pid);
     let primary = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
     let mut stream =
         TcpStream::connect_timeout(&primary, IO_TIMEOUT).map_err(|error| error.to_string())?;
@@ -313,7 +336,7 @@ mod tests {
         let Claim::Primary(inbox) = claim(&dir, "") else {
             panic!("primary");
         };
-        let (port, token) = address(&dir).unwrap();
+        let (port, token, _) = address(&dir).unwrap();
         let send = |text: String| {
             let mut stream = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).unwrap();
             stream.write_all(text.as_bytes()).unwrap();
@@ -344,7 +367,7 @@ mod tests {
         let Claim::Primary(inbox) = claim(&dir, "") else {
             panic!("primary");
         };
-        let (port, token) = address(&dir).unwrap();
+        let (port, token, _) = address(&dir).unwrap();
         // Sends half the token, then nothing.
         let mut slow = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).unwrap();
         slow.write_all(&token.as_bytes()[..4]).unwrap();
