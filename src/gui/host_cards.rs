@@ -41,6 +41,9 @@ pub(super) fn host_grid(
         });
         ui.add_space(6.0);
     }
+    // What is left below the filter, so the grid's last row can be
+    // scrolled into view.
+    let max_height = max_height.min(ui.available_height());
     let needle = filter.trim().to_lowercase();
     let shown: Vec<usize> = hosts
         .hosts()
@@ -90,6 +93,15 @@ pub(super) fn rows_height(rows: f32) -> f32 {
 /// the host in the form.
 pub(super) fn host_card(ui: &mut Ui, nickname: &str, address: &str, selected: bool) -> egui::Response {
     let (rect, response) = ui.allocate_exact_size(CARD, egui::Sense::click());
+    // For screen readers: a selectable button named after the host.
+    response.widget_info(|| {
+        egui::WidgetInfo::selected(
+            egui::Role::Button,
+            ui.is_enabled(),
+            selected,
+            format!("{nickname}, {address}"),
+        )
+    });
     if ui.is_rect_visible(rect) {
         let visuals = ui.visuals();
         let (fill, stroke) = if selected {
