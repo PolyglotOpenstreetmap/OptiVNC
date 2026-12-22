@@ -289,7 +289,7 @@ pub(super) struct MacroState {
     /// A playback was started and its last event (done, stopped or failed)
     /// has not come back yet. Play stays off until it has, so that event
     /// can never be taken for the end of a newer playback.
-    play_ending: bool,
+    pub(super) play_ending: bool,
     play_status: String,
     /// Index of the step currently executing during playback
     playing_step: Option<usize>,

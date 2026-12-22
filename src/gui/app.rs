@@ -234,15 +234,19 @@ impl VncSession {
     fn set_read_only(&mut self, read_only: bool) {
         if read_only && !self.read_only {
             // A playing macro is stopped first: its stop flag before any
-            // send that could wait for room in the command queue. While it
-            // plays the bridge drops everything but play controls, so the
-            // keys are released once it reports the end (see
-            // `release_keys_down`), not now.
+            // send that could wait for room in the command queue. Until the
+            // bridge reports the end of a playback (`play_ending`, also after
+            // the macro module stopped it) it drops everything but play
+            // controls, so the keys are released then (see
+            // `on_playback_event`), not now.
             #[cfg(feature = "macros")]
-            if self.mac.stop_playback() {
-                self.send_cmd(VncCommand::PlayStop).ok();
-            } else {
-                self.release_keys_down();
+            {
+                if self.mac.stop_playback() {
+                    self.send_cmd(VncCommand::PlayStop).ok();
+                }
+                if !self.mac.play_ending {
+                    self.release_keys_down();
+                }
             }
             #[cfg(not(feature = "macros"))]
             self.release_keys_down();
@@ -2904,6 +2908,7 @@ mod session_tests {
             s.set_read_only(false);
             s.send_cmd(VncCommand::Key { keysym: 0xff54, down: true }).unwrap();
             s.mac.playing = true;
+            s.mac.play_ending = true;
             s.set_read_only(true);
             assert!(!s.mac.playing);
             assert!(s.mac.play_stop.load(std::sync::atomic::Ordering::Relaxed));
@@ -2922,8 +2927,21 @@ mod session_tests {
         app.with_focused(|a| {
             a.s.send_cmd(VncCommand::Key { keysym: 0xff54, down: true }).ok();
             a.s.mac.playing = true;
+            a.s.mac.play_ending = true;
             a.s.set_read_only(true);
             assert!(!a.s.mac.playing);
+            assert_eq!(*a.s.keys_down.borrow(), vec![0xff54]);
+            a.on_playback_event(BridgeEvent::PlaybackStopped);
+            assert!(a.s.keys_down.borrow().is_empty());
+
+            // Switching macros off ends the playback here, not yet in the
+            // bridge: the keys still wait for its end.
+            a.s.set_read_only(false);
+            a.s.send_cmd(VncCommand::Key { keysym: 0xff54, down: true }).ok();
+            a.s.mac.playing = true;
+            a.s.mac.play_ending = true;
+            a.s.mac.switch_off();
+            a.s.set_read_only(true);
             assert_eq!(*a.s.keys_down.borrow(), vec![0xff54]);
             a.on_playback_event(BridgeEvent::PlaybackStopped);
             assert!(a.s.keys_down.borrow().is_empty());
