@@ -405,6 +405,20 @@ impl Default for MacroState {
 
 impl MacroState {
     /// Stop recording and playback (the session is disconnecting).
+    /// Stop a playing (or paused) macro: nothing more of it is sent after
+    /// the step it is at. Returns whether one was playing.
+    pub(super) fn stop_playback(&mut self) -> bool {
+        if !self.playing {
+            return false;
+        }
+        self.play_stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        self.playing = false;
+        self.play_paused = false;
+        self.playing_step = None;
+        self.playback_step_start = None;
+        true
+    }
+
     pub(super) fn halt(&mut self) {
         self.recording = false;
         self.playing = false;
@@ -934,7 +948,7 @@ impl OptiVncApp {
                         o.status = RegionStatus::Pending;
                     }
                     // Release all mouse buttons so the VNC server doesn't see a stuck button.
-                    self.s.send_cmd(VncCommand::Pointer {
+                    self.s.send_past_read_only(VncCommand::Pointer {
                             x: 0,
                             y: 0,
                             buttons: 0,
@@ -950,7 +964,7 @@ impl OptiVncApp {
                     for o in &mut self.s.mac.overlays {
                         o.status = RegionStatus::Pending;
                     }
-                    self.s.send_cmd(VncCommand::Pointer {
+                    self.s.send_past_read_only(VncCommand::Pointer {
                             x: 0,
                             y: 0,
                             buttons: 0,
@@ -967,7 +981,7 @@ impl OptiVncApp {
                         o.status = RegionStatus::Fail;
                     }
                     // Release all mouse buttons so the VNC server doesn't see a stuck button.
-                    self.s.send_cmd(VncCommand::Pointer {
+                    self.s.send_past_read_only(VncCommand::Pointer {
                             x: 0,
                             y: 0,
                             buttons: 0,
@@ -987,19 +1001,19 @@ impl OptiVncApp {
     // ── Recording ────────────────────────────────────────────────────────────
 
     pub(super) fn record_click(&mut self, vx: u16, vy: u16) {
-            if self.s.mac.recording {
+            if self.s.mac.recording && !self.s.read_only {
                 self.push_recorded_step(MacroStep::Click { x: vx, y: vy });
             }
     }
 
     pub(super) fn record_right_click(&mut self, vx: u16, vy: u16) {
-            if self.s.mac.recording {
+            if self.s.mac.recording && !self.s.read_only {
                 self.push_recorded_step(MacroStep::RightClick { x: vx, y: vy });
             }
     }
 
     pub(super) fn record_double_click(&mut self, vx: u16, vy: u16) {
-        if self.s.mac.recording {
+        if self.s.mac.recording && !self.s.read_only {
             // Replace the single-click (and its preceding WaitMs) with a double-click
             if matches!(self.s.mac.steps.last(), Some(MacroStep::Click { .. })) {
                 self.s.mac.steps.pop();
@@ -1013,7 +1027,7 @@ impl OptiVncApp {
 
     pub(super) fn record_text(&mut self, text: &str) {
                     // Record: merge consecutive characters into one TypeText step
-                    if self.s.mac.recording {
+                    if self.s.mac.recording && !self.s.read_only {
                         match self.s.mac.steps.last_mut() {
                             Some(MacroStep::TypeText { text: existing }) => {
                                 // Extend the existing TypeText — no timing gap for continued typing
@@ -1027,7 +1041,7 @@ impl OptiVncApp {
     }
 
     pub(super) fn record_key(&mut self, modifiers: egui::Modifiers, has_mod: bool, sym: u32) {
-                        if self.s.mac.recording {
+                        if self.s.mac.recording && !self.s.read_only {
                             if has_mod {
                                 let mut mods = Vec::new();
                                 if modifiers.shift {
