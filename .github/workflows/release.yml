@@ -12,6 +12,10 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
+  # The builds a release cannot go without. The others (macos-aarch64, whose
+  # hosted runners are often unavailable) are added when they build, and the
+  # draft is made without them when they do not.
+  REQUIRED_PLATFORMS: linux-x86_64 linux-aarch64 windows-x64 windows-arm64 macos-x86_64
 
 jobs:
   build:
@@ -54,7 +58,9 @@ jobs:
   release:
     name: Draft release
     needs: build
-    if: github.ref_type == 'tag'
+    # Also after a failed or cancelled build: the step below checks that every
+    # required platform is there.
+    if: ${{ !cancelled() && github.ref_type == 'tag' }}
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -64,6 +70,18 @@ jobs:
           path: dist
           pattern: release-*
           merge-multiple: true
+      - name: Every required platform was built
+        working-directory: dist
+        run: |
+          ls -1
+          for platform in $REQUIRED_PLATFORMS; do
+            ls optivnc-*-"$platform"[.-]* >/dev/null 2>&1 \
+              || { echo "::error::No $platform build: not making the draft"; exit 1; }
+          done
+          for platform in macos-aarch64; do
+            ls optivnc-*-"$platform"[.-]* >/dev/null 2>&1 \
+              || echo "::warning::No $platform build: the draft goes without it"
+          done
       - name: Checksums
         working-directory: dist
         run: sha256sum optivnc-* > SHA256SUMS.txt
