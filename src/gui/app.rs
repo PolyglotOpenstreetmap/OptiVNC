@@ -683,9 +683,12 @@ impl OptiVncApp {
         // Is the password we're about to try different from (or better than)
         // what the keyring already has on file? If so, a successful connect
         // is worth prompting to save — even for an already-saved connection
-        // whose stored credential was missing or stale.
+        // whose stored credential was missing or stale. Not for a host
+        // without a password: there is no password to tell the user about
+        // (the no-auth marker is still stored once connected).
         let (keyring_password, keyring_ready) = Self::keyring_lookup(&self.s.host, &self.s.port_str);
-        self.s.connecting_with_new_credential = !keyring_ready || keyring_password != self.s.password;
+        self.s.connecting_with_new_credential = !self.s.password.is_empty()
+            && (!keyring_ready || keyring_password != self.s.password);
 
         // NOTE: we do NOT write to the keyring here.  We write only on a
         // *successful* connection (BridgeEvent::Connected) so that failed
