@@ -282,14 +282,14 @@ pub(super) struct MacroState {
     last_recorded_at: Option<std::time::Instant>,
 
     // ── Playback ──────────────────────────────────────────────────────────────
-    playing: bool,
+    pub(super) playing: bool,
     /// Set to drop what is left of the macro being played (see
     /// `VncCommand::PlayMacro`); each playback gets its own.
-    play_stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    pub(super) play_stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
     /// A playback was started and its last event (done, stopped or failed)
     /// has not come back yet. Play stays off until it has, so that event
     /// can never be taken for the end of a newer playback.
-    play_ending: bool,
+    pub(super) play_ending: bool,
     play_status: String,
     /// Index of the step currently executing during playback
     playing_step: Option<usize>,
@@ -405,6 +405,20 @@ impl Default for MacroState {
 
 impl MacroState {
     /// Stop recording and playback (the session is disconnecting).
+    /// Stop a playing (or paused) macro: nothing more of it is sent after
+    /// the step it is at. Returns whether one was playing.
+    pub(super) fn stop_playback(&mut self) -> bool {
+        if !self.playing {
+            return false;
+        }
+        self.play_stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        self.playing = false;
+        self.play_paused = false;
+        self.playing_step = None;
+        self.playback_step_start = None;
+        true
+    }
+
     pub(super) fn halt(&mut self) {
         self.recording = false;
         self.playing = false;
@@ -904,6 +918,11 @@ impl OptiVncApp {
                 | BridgeEvent::PlaybackFailed { .. }
         ) {
             self.s.mac.play_ending = false;
+            // Keys read-only left down while the macro played: the bridge
+            // takes ordinary commands again. Also when the playback was
+            // stopped here (switching read-only on does), so before the
+            // early return below.
+            self.s.release_keys_down();
         }
         // The user (or switching macros off) already ended this playback:
         // what is left of it says nothing about the state now.
@@ -934,7 +953,7 @@ impl OptiVncApp {
                         o.status = RegionStatus::Pending;
                     }
                     // Release all mouse buttons so the VNC server doesn't see a stuck button.
-                    self.s.send_cmd(VncCommand::Pointer {
+                    self.s.send_past_read_only(VncCommand::Pointer {
                             x: 0,
                             y: 0,
                             buttons: 0,
@@ -950,7 +969,7 @@ impl OptiVncApp {
                     for o in &mut self.s.mac.overlays {
                         o.status = RegionStatus::Pending;
                     }
-                    self.s.send_cmd(VncCommand::Pointer {
+                    self.s.send_past_read_only(VncCommand::Pointer {
                             x: 0,
                             y: 0,
                             buttons: 0,
@@ -967,7 +986,7 @@ impl OptiVncApp {
                         o.status = RegionStatus::Fail;
                     }
                     // Release all mouse buttons so the VNC server doesn't see a stuck button.
-                    self.s.send_cmd(VncCommand::Pointer {
+                    self.s.send_past_read_only(VncCommand::Pointer {
                             x: 0,
                             y: 0,
                             buttons: 0,
@@ -987,19 +1006,19 @@ impl OptiVncApp {
     // ── Recording ────────────────────────────────────────────────────────────
 
     pub(super) fn record_click(&mut self, vx: u16, vy: u16) {
-            if self.s.mac.recording {
+            if self.s.mac.recording && !self.s.read_only {
                 self.push_recorded_step(MacroStep::Click { x: vx, y: vy });
             }
     }
 
     pub(super) fn record_right_click(&mut self, vx: u16, vy: u16) {
-            if self.s.mac.recording {
+            if self.s.mac.recording && !self.s.read_only {
                 self.push_recorded_step(MacroStep::RightClick { x: vx, y: vy });
             }
     }
 
     pub(super) fn record_double_click(&mut self, vx: u16, vy: u16) {
-        if self.s.mac.recording {
+        if self.s.mac.recording && !self.s.read_only {
             // Replace the single-click (and its preceding WaitMs) with a double-click
             if matches!(self.s.mac.steps.last(), Some(MacroStep::Click { .. })) {
                 self.s.mac.steps.pop();
@@ -1013,7 +1032,7 @@ impl OptiVncApp {
 
     pub(super) fn record_text(&mut self, text: &str) {
                     // Record: merge consecutive characters into one TypeText step
-                    if self.s.mac.recording {
+                    if self.s.mac.recording && !self.s.read_only {
                         match self.s.mac.steps.last_mut() {
                             Some(MacroStep::TypeText { text: existing }) => {
                                 // Extend the existing TypeText — no timing gap for continued typing
@@ -1027,7 +1046,7 @@ impl OptiVncApp {
     }
 
     pub(super) fn record_key(&mut self, modifiers: egui::Modifiers, has_mod: bool, sym: u32) {
-                        if self.s.mac.recording {
+                        if self.s.mac.recording && !self.s.read_only {
                             if has_mod {
                                 let mut mods = Vec::new();
                                 if modifiers.shift {
@@ -3136,6 +3155,10 @@ impl OptiVncApp {
     // ── Playback ──────────────────────────────────────────────────────────────
 
     fn start_playback(&mut self) {
+        if self.s.read_only {
+            self.s.status = "Read-only: untick Read-only in the toolbar to play a macro".into();
+            return;
+        }
         self.s.mac.playing = true;
         self.s.mac.play_paused = false;
         self.s.mac.play_paused_reason = String::new();
