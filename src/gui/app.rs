@@ -2410,7 +2410,7 @@ impl eframe::App for OptiVncApp {
 /// The .vnc file saved for `host:port`: with the password only when there
 /// is one and the user chose to include it.
 fn vnc_file_content(host: &str, port: u16, password: &str, include_password: bool) -> String {
-    let password = Some(password).filter(|_| include_password);
+    let password = include_password.then_some(password);
     crate::vnc_file::write_vnc_file(host, port, password)
 }
 
