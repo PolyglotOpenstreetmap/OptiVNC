@@ -436,6 +436,8 @@ struct Tab {
     vnc_request: bool,
     /// Id and nickname of the saved host a delete prompt shows.
     pending_delete: Option<crate::hosts::ShownHost>,
+    /// What the host cards in the remote pane are filtered by.
+    host_filter: String,
     trust_request: Option<String>,
     /// Saved and presented fingerprints of a server whose key changed.
     key_change: Option<(String, String)>,
@@ -473,6 +475,7 @@ impl Tab {
             focus: None,
             vnc_request: false,
             pending_delete: None,
+            host_filter: String::new(),
             trust_request: None,
             key_change: None,
             worker: None,
@@ -983,7 +986,6 @@ impl Tab {
                     if ui.checkbox(&mut self.remember, "Remember password").changed() {
                         self.remember_chosen = true;
                     }
-                    self.host_combo(ui, &ctx, env);
                     self.account_combo(ui, &ctx, env);
                 });
             });
@@ -1071,46 +1073,112 @@ impl Tab {
         });
     }
 
-    fn host_combo(&mut self, ui: &mut Ui, ctx: &Context, env: &mut Env) {
-        let selected = self
-            .selected_host
-            .and_then(|id| env.hosts.get_id(id))
-            .filter(|host| same_host(&host.host, &self.host))
-            .map_or_else(|| "Saved hosts".to_string(), |host| host.nickname.clone());
-        let mut picked = None;
-        egui::ComboBox::from_id_salt("sftp_hosts")
-            .selected_text(selected)
-            .height(ui.spacing().interact_size.y * 20.0)
-            .show_ui(ui, |ui| {
-                if env.hosts.is_empty() {
-                    ui.weak("No hosts saved");
+    /// Fill in the form from a saved host's main address, with `account`,
+    /// else its first account (saved, or from the rules).
+    fn use_saved_host(
+        &mut self,
+        ctx: &Context,
+        host: &HostProfile,
+        rules: &Rules,
+        account: Option<SftpAccount>,
+    ) {
+        self.host = host.host.clone();
+        self.port = host.effective_sftp_port(rules).to_string();
+        self.selected_host = Some(host.id);
+        self.password.clear();
+        self.reset_remember();
+        match account.or_else(|| host.accounts_or_defaults(rules).into_iter().next()) {
+            Some(account) => self.apply_account(ctx, &account),
+            None => {
+                self.username.clear();
+                self.start_remote.clear();
+                self.start_local.clear();
+                self.focus = Some(FocusField::Username);
+            }
+        }
+    }
+
+    /// Before connecting, the remote pane shows the saved hosts as cards:
+    /// click one to fill in the form, double-click to connect, right-click
+    /// to connect with another of its accounts or delete it.
+    fn host_cards(&mut self, ui: &mut Ui, env: &mut Env) {
+        enum Action {
+            Fill(usize),
+            Connect(usize, Option<SftpAccount>),
+            Delete(usize),
+        }
+        let mut action = None;
+        let port: Option<u16> = self.port.trim().parse().ok();
+        ui.label(RichText::new("Saved hosts").weak());
+        let max_height = ui.available_height().max(super::host_cards::rows_height(1.0));
+        super::host_cards::host_grid(
+            ui,
+            env.hosts,
+            &mut self.host_filter,
+            usize::MAX,
+            max_height,
+            "Saved hosts appear here. Fill in the form above and select Save.",
+            |ui, i| {
+                let host = &env.hosts.hosts()[i];
+                let accounts = host.accounts_or_defaults(env.rules);
+                let sftp_port = host.effective_sftp_port(env.rules);
+                let address = match accounts.first() {
+                    Some(account) => format!("{}@{}:{sftp_port}", account.username, host.host),
+                    None => format!("{}:{sftp_port}", host.host),
+                };
+                // The host whose SFTP endpoint (of any address) is in the form.
+                let selected = port.is_some_and(|port| {
+                    host.sftp_address(self.host.trim(), port, env.rules).is_some()
+                });
+                let response = super::host_cards::host_card(ui, &host.nickname, &address, selected)
+                    .on_hover_text(format!(
+                        "{address}\nClick to fill in, double-click to connect, right-click for more"
+                    ));
+                if response.double_clicked() {
+                    action = Some(Action::Connect(i, None));
+                } else if response.clicked() {
+                    action = Some(Action::Fill(i));
                 }
-                for host in env.hosts.hosts() {
-                    let current = self.selected_host == Some(host.id);
+                response.context_menu(|ui| {
+                    if ui.button("Connect").clicked() {
+                        action = Some(Action::Connect(i, None));
+                        ui.close();
+                    }
+                    if accounts.len() > 1 {
+                        ui.separator();
+                        ui.label(RichText::new("Connect as").small().weak());
+                        for account in &accounts {
+                            if ui.button(&account.username).clicked() {
+                                action = Some(Action::Connect(i, Some(account.clone())));
+                                ui.close();
+                            }
+                        }
+                    }
+                    ui.separator();
                     if ui
-                        .selectable_label(current, &host.nickname)
-                        .on_hover_text(format!("{}:{}", host.host, host.effective_sftp_port(env.rules)))
+                        .button("🗑 Delete…")
+                        .on_hover_text("Delete this host from the VNC and SFTP lists")
                         .clicked()
                     {
-                        picked = Some(host.clone());
+                        action = Some(Action::Delete(i));
+                        ui.close();
                     }
-                }
-            });
-        if let Some(host) = picked {
-            self.host = host.host.clone();
-            self.port = host.effective_sftp_port(env.rules).to_string();
-            self.selected_host = Some(host.id);
-            self.password.clear();
-            self.reset_remember();
-            match host.accounts_or_defaults(env.rules).first() {
-                Some(account) => self.apply_account(ctx, account),
-                None => {
-                    self.username.clear();
-                    self.start_remote.clear();
-                    self.start_local.clear();
-                    self.focus = Some(FocusField::Username);
-                }
+                });
+            },
+        );
+        let ctx = ui.ctx().clone();
+        match action {
+            Some(Action::Fill(i)) => {
+                let host = env.hosts.hosts()[i].clone();
+                self.use_saved_host(&ctx, &host, env.rules, None);
             }
+            Some(Action::Connect(i, account)) => {
+                let host = env.hosts.hosts()[i].clone();
+                self.use_saved_host(&ctx, &host, env.rules, account);
+                self.connect_or_ask(&ctx, env.prefs);
+            }
+            Some(Action::Delete(i)) => self.pending_delete = Some(env.hosts.hosts()[i].shown()),
+            None => {}
         }
     }
 
@@ -1303,13 +1371,18 @@ impl Tab {
         });
     }
 
-    fn remote_ui(&mut self, ui: &mut Ui, height: f32) {
+    fn remote_ui(&mut self, ui: &mut Ui, height: f32, env: &mut Env) {
         let subtitle = self
             .profile
             .as_ref()
             .filter(|_| self.connected)
             .map_or_else(|| "SFTP server".into(), Profile::label);
         pane(ui, "Remote", &subtitle, height, |ui| {
+            // Nothing to browse yet: offer the saved hosts instead.
+            if !self.connected && self.worker.is_none() && self.trust_request.is_none() {
+                self.host_cards(ui, env);
+                return;
+            }
             ui.add_enabled_ui(self.connected && self.activity.is_none(), |ui| {
                 ui.horizontal(|ui| {
                     if ui.button("Up").clicked() {
@@ -1661,7 +1734,7 @@ impl Tab {
         let height = ui.available_height().max(108.0);
         ui.columns(2, |panes| {
             self.local_ui(&mut panes[0], height);
-            self.remote_ui(&mut panes[1], height);
+            self.remote_ui(&mut panes[1], height, env);
         });
         self.dialogs(ui.ctx(), id, env);
     }
