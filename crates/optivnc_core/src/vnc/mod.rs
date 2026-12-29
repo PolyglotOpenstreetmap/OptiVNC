@@ -1,8 +1,11 @@
+mod anon_tls;
+pub mod apple_auth;
 pub mod auth;
 pub mod client;
 pub mod encodings;
 pub mod pin_store;
 pub mod protocol;
+pub mod ra2;
 pub mod stream;
 pub mod tight_auth;
 pub mod vencrypt;

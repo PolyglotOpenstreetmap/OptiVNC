@@ -152,7 +152,19 @@ impl Session {
         password: Option<&str>,
         policy: TlsPolicy,
     ) -> Result<Self> {
-        let client = VncClient::connect_with_policy(host, port, password, policy).await?;
+        Self::connect_as(host, port, None, password, policy).await
+    }
+
+    /// Like [`Self::connect_with_policy`], for servers that may ask for a
+    /// user name too.
+    pub async fn connect_as(
+        host: &str,
+        port: u16,
+        username: Option<&str>,
+        password: Option<&str>,
+        policy: TlsPolicy,
+    ) -> Result<Self> {
+        let client = VncClient::connect_as(host, port, username, password, policy).await?;
         let seen = client.update_count();
         client.request_update(false).await?;
         client.wait_for_update_after(seen, 15_000).await?;

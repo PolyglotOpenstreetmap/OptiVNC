@@ -2,8 +2,10 @@
 //! protocol extension. Supported subtypes (wire values in brackets):
 //!
 //! - **X509Vnc** (261) / **X509None** (260): certificate TLS, with / without VNC-Auth inside.
-//! - **TLSVnc** (258) / **TLSNone** (257): anonymous-DH TLS; rustls has no
-//!   anonymous suites, so these will fail the handshake in practice.
+//! - **TLSVnc** (258) / **TLSNone** (257): TLS without a certificate. Nobody
+//!   can listen in, but the server is not identified; see `anon_tls`.
+//! - **X509Plain** (262) / **TLSPlain** (259): the same two kinds of TLS with
+//!   a user name and password inside.
 //!
 //! The server certificate is verified via **trust-on-first-use (TOFU)**:
 //! since these subtypes have no CA chain to check against, we pin the
@@ -35,6 +37,7 @@ use tokio_rustls::rustls::{
 };
 use tracing::{info, warn};
 
+use super::anon_tls;
 use super::pin_store::pin_store;
 use super::stream::{BoxedStream, VncReader, VncWriter};
 use crate::error::{Result, VncError};
@@ -64,12 +67,49 @@ const PIN_MISMATCH_MARKER: &str = "certificate does not match the previously pin
 // VeNCrypt subtype numbers as defined by the protocol (not small integers).
 pub const SUBTYPE_TLS_NONE: u32 = 257;
 pub const SUBTYPE_TLS_VNC: u32 = 258;
+pub const SUBTYPE_TLS_PLAIN: u32 = 259;
 pub const SUBTYPE_X509_NONE: u32 = 260;
 pub const SUBTYPE_X509_VNC: u32 = 261;
+pub const SUBTYPE_X509_PLAIN: u32 = 262;
+
+/// Stands in for a fingerprint when the server shows no certificate. It is
+/// never pinned unasked, but a user may accept it in place of a certificate.
+const NO_CERTIFICATE: &str = "no certificate";
 
 /// Subtypes after which VNC-Auth runs inside the tunnel.
 pub fn subtype_uses_vnc_auth(subtype: u32) -> bool {
     matches!(subtype, SUBTYPE_TLS_VNC | SUBTYPE_X509_VNC)
+}
+
+/// Subtypes after which a user name and password are sent as they are.
+pub fn subtype_uses_plain(subtype: u32) -> bool {
+    matches!(subtype, SUBTYPE_TLS_PLAIN | SUBTYPE_X509_PLAIN)
+}
+
+fn is_anonymous(subtype: u32) -> bool {
+    matches!(
+        subtype,
+        SUBTYPE_TLS_NONE | SUBTYPE_TLS_VNC | SUBTYPE_TLS_PLAIN
+    )
+}
+
+/// Send the login of the Plain subtypes, inside the TLS session.
+pub async fn plain_login(
+    writer: &mut (impl AsyncWrite + Unpin),
+    username: Option<&str>,
+    password: &str,
+) -> Result<()> {
+    let username = username
+        .filter(|name| !name.is_empty())
+        .ok_or_else(|| VncError::AuthFailed("a user name is required".into()))?;
+    let mut login = Vec::with_capacity(8 + username.len() + password.len());
+    login.extend_from_slice(&(username.len() as u32).to_be_bytes());
+    login.extend_from_slice(&(password.len() as u32).to_be_bytes());
+    login.extend_from_slice(username.as_bytes());
+    login.extend_from_slice(password.as_bytes());
+    writer.write_all(&login).await?;
+    writer.flush().await?;
+    Ok(())
 }
 
 /// Result of a successful VeNCrypt negotiation: the new (TLS-wrapped) reader
@@ -90,6 +130,7 @@ static INSTALL_CRYPTO_PROVIDER: Once = Once::new();
 async fn negotiate_subtype(
     reader: &mut (impl AsyncRead + Unpin),
     writer: &mut (impl AsyncWrite + Unpin),
+    has_username: bool,
 ) -> Result<u32> {
     let major = reader.read_u8().await?;
     let minor = reader.read_u8().await?;
@@ -113,21 +154,30 @@ async fn negotiate_subtype(
     for _ in 0..num_subtypes {
         subtypes.push(reader.read_u32().await?);
     }
-    // Prefer certificate-based (X509) TLS: it is what rustls can actually
-    // speak (the TLS* subtypes need anonymous-DH cipher suites), and the
-    // *Vnc variants keep password authentication.
-    let subtype = [
+    // Prefer TLS with a certificate, which can be pinned, and a login over
+    // none. The Plain subtypes come first or last, depending on whether there
+    // is a user name to log in with.
+    let plain = [SUBTYPE_X509_PLAIN, SUBTYPE_TLS_PLAIN];
+    let others = [
         SUBTYPE_X509_VNC,
         SUBTYPE_TLS_VNC,
         SUBTYPE_X509_NONE,
         SUBTYPE_TLS_NONE,
-    ]
+    ];
+    let order = if has_username {
+        [&plain[..], &others[..]]
+    } else {
+        [&others[..], &plain[..]]
+    };
+    let subtype = order
     .into_iter()
-    .find(|s| subtypes.contains(s))
+    .flatten()
+    .copied()
+    .find(|s| subtypes.contains(s) && (anon_tls::AVAILABLE || !is_anonymous(*s)))
     .ok_or_else(|| {
         VncError::TlsError(format!(
             "server only offers unsupported VeNCrypt subtypes {subtypes:?} \
-             (need X509Vnc/X509None/TLSVnc/TLSNone)"
+             (need X509 or TLS with Vnc, Plain or None)"
         ))
     })?;
     writer.write_u32(subtype).await?;
@@ -152,11 +202,31 @@ pub async fn negotiate(
     mut writer: VncWriter,
     host: &str,
     port: u16,
+    has_username: bool,
 ) -> Result<Negotiated> {
-    let subtype = negotiate_subtype(&mut reader, &mut writer).await?;
+    let subtype = negotiate_subtype(&mut reader, &mut writer, has_username).await?;
 
     // Reunite the halves so we can wrap the whole stream in TLS.
     let stream: BoxedStream = reader.unsplit(writer);
+
+    if is_anonymous(subtype) {
+        // A server that had a certificate before must not lose it silently:
+        // that is what an interceptor would make it look like.
+        let known = TofuVerifier::new(host, port).stored_fingerprint();
+        if let Some(stored) = known.filter(|pin| pin != NO_CERTIFICATE) {
+            return Err(VncError::CertificateChanged {
+                target: format!("{host}:{port}"),
+                stored,
+                presented: NO_CERTIFICATE.into(),
+            });
+        }
+        let (reader, writer) = tokio::io::split(anon_tls::connect(stream).await?);
+        return Ok(Negotiated {
+            reader,
+            writer,
+            subtype,
+        });
+    }
 
     INSTALL_CRYPTO_PROVIDER.call_once(|| {
         let _ = tokio_rustls::rustls::crypto::ring::default_provider().install_default();
@@ -243,6 +313,41 @@ pub fn forget_pin(host: &str, port: u16) -> bool {
     existed && cleared
 }
 
+/// Trust on first use for a bare server key, sharing the pins of certificates.
+pub(super) struct KeyPin {
+    verifier: TofuVerifier,
+    fingerprint: String,
+    known: bool,
+}
+
+impl KeyPin {
+    /// Refuse a `key` other than the one pinned for `host:port`.
+    pub(super) fn check(host: &str, port: u16, key: &[u8]) -> Result<Self> {
+        let verifier = TofuVerifier::new(host, port);
+        let fingerprint = TofuVerifier::fingerprint_hex(key);
+        let stored = verifier.stored_fingerprint();
+        match stored {
+            Some(stored) if stored != fingerprint => Err(VncError::CertificateChanged {
+                target: verifier.target,
+                stored,
+                presented: fingerprint,
+            }),
+            stored => Ok(Self {
+                verifier,
+                fingerprint,
+                known: stored.is_some(),
+            }),
+        }
+    }
+
+    /// Pin the key if it is new.
+    pub(super) fn remember(self) {
+        if !self.known {
+            self.verifier.store_fingerprint(&self.fingerprint);
+        }
+    }
+}
+
 impl TofuVerifier {
     fn new(host: &str, port: u16) -> Self {
         Self {
@@ -253,8 +358,8 @@ impl TofuVerifier {
         }
     }
 
-    fn fingerprint_hex(cert: &CertificateDer<'_>) -> String {
-        let digest = Sha256::digest(cert.as_ref());
+    fn fingerprint_hex(cert: &[u8]) -> String {
+        let digest = Sha256::digest(cert);
         digest.iter().map(|b| format!("{b:02x}")).collect()
     }
 
@@ -342,6 +447,18 @@ impl ServerCertVerifier for TofuVerifier {
     }
 }
 
+/// The pin store is process-global; tests that swap it take this lock.
+#[cfg(test)]
+static STORE_LOCK: Mutex<()> = Mutex::new(());
+
+/// An empty in-memory pin store, kept from other tests while the guard lives.
+#[cfg(test)]
+pub(super) fn test_store() -> std::sync::MutexGuard<'static, ()> {
+    let guard = STORE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    super::pin_store::set_pin_store(Arc::new(super::pin_store::MemoryPinStore::new()));
+    guard
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -359,9 +476,6 @@ mod tests {
             Err("denied".into())
         }
     }
-
-    /// The pin store is process-global; tests that swap it take this lock.
-    static STORE_LOCK: Mutex<()> = Mutex::new(());
 
     struct RefusingStore;
     impl super::super::pin_store::PinStore for RefusingStore {
@@ -408,7 +522,7 @@ mod tests {
         let (client_side, server_side) = tokio::io::duplex(256);
         let server_task = server(server_side);
         let (mut r, mut w) = tokio::io::split(client_side);
-        let result = negotiate_subtype(&mut r, &mut w).await;
+        let result = negotiate_subtype(&mut r, &mut w, false).await;
         server_task.await.unwrap();
         result
     }

@@ -38,6 +38,15 @@ pub fn check_dims(w: u16, h: u16, what: &str) -> Result<()> {
 // Security types
 pub const SECURITY_NONE: u8 = 1;
 pub const SECURITY_VNC_AUTH: u8 = 2;
+/// RSA-AES types (see `ra2`); "NE" ones encrypt only the login,
+/// "R" ones change keys after it.
+pub const SECURITY_RA2: u8 = 5;
+pub const SECURITY_RA2NE: u8 = 6;
+pub const SECURITY_RA2R: u8 = 13;
+pub const SECURITY_APPLE: u8 = 30;
+pub const SECURITY_RA2_256: u8 = 129;
+pub const SECURITY_RA2NE_256: u8 = 130;
+pub const SECURITY_RA2R_256: u8 = 133;
 pub const SECURITY_TIGHT: u8 = 16;
 pub const SECURITY_VENCRYPT: u8 = 19;
 

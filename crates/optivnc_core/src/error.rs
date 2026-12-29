@@ -8,7 +8,7 @@ pub enum VncError {
     Protocol(String),
     #[error("Authentication failed: {0}")]
     AuthFailed(String),
-    #[error("Unsupported security type: {0}")]
+    #[error("The server only offers login types OptiVNC does not support (first: {0})")]
     UnsupportedSecurity(u8),
     #[error("Unsupported encoding: {0}")]
     UnsupportedEncoding(i32),
