@@ -84,33 +84,51 @@ int? specialKeysym(LogicalKeyboardKey key) => _special[key];
 /// threads, so without this a button release could overtake a move. Moves
 /// still waiting are replaced by newer ones.
 class InputQueue {
-  final _waiting = <({bool move, Future<void> Function() send})>[];
+  final _waiting = <_Input>[];
   bool _running = false;
   bool _closed = false;
 
-  void add(Future<void> Function() send, {bool move = false}) {
-    if (_closed) return;
+  /// Completes with whether [send] ran without an error. A move replaced by a
+  /// newer one, and input left when the queue closes, count as not sent.
+  Future<bool> add(Future<void> Function() send, {bool move = false}) {
+    if (_closed) return Future.value(false);
     if (move && _waiting.isNotEmpty && _waiting.last.move) {
-      _waiting.removeLast();
+      _waiting.removeLast().done.complete(false);
     }
-    _waiting.add((move: move, send: send));
+    final input = _Input(send, move: move);
+    _waiting.add(input);
     if (!_running) unawaited(_run());
+    return input.done.future;
   }
 
   void close() {
     _closed = true;
+    for (final input in _waiting) {
+      input.done.complete(false);
+    }
     _waiting.clear();
   }
 
   Future<void> _run() async {
     _running = true;
     while (_waiting.isNotEmpty) {
+      final input = _waiting.removeAt(0);
       try {
-        await _waiting.removeAt(0).send();
+        await input.send();
+        input.done.complete(true);
       } catch (_) {
         // A dead connection is reported by the session's event stream.
+        input.done.complete(false);
       }
     }
     _running = false;
   }
+}
+
+class _Input {
+  _Input(this.send, {required this.move});
+
+  final Future<void> Function() send;
+  final bool move;
+  final done = Completer<bool>();
 }

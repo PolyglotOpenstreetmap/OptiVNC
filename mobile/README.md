@@ -41,6 +41,12 @@ The bar at the bottom opens the keyboard, switches one finger to scrolling
 and has the keys a phone keyboard lacks. Ctrl, Alt, Shift and Win apply to
 the next key.
 
+**View only**, the open lock in that bar or the switch in the form, stops
+everything OptiVNC sends to the remote desktop: touches, scrolling, keys and the
+clipboard. You can still zoom, and move the view with one finger. Hold
+**Hold to unlock** to send input again; a tap is not enough. The app remembers
+the choice for each server.
+
 On Android the app opens `vnc://host[:port]` links. It connects at once to
 a saved server; for any other it fills in the form and waits. A password in
 a link is ignored.

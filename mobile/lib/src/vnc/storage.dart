@@ -11,6 +11,7 @@ class VncHost {
     this.port, {
     this.username = '',
     this.requireTls = true,
+    this.viewOnly = false,
     this.name = '',
   })
     // Host names ignore case; one spelling keeps one password and one pin.
@@ -25,6 +26,9 @@ class VncHost {
   /// Refuse a connection the server does not encrypt.
   final bool requireTls;
 
+  /// Watch without sending touches, keys or the clipboard.
+  final bool viewOnly;
+
   /// The desktop name the server gave last time.
   final String name;
 
@@ -34,12 +38,16 @@ class VncHost {
 
   String get passwordKey => 'vnc.password.${jsonEncode([host, port])}';
 
-  VncHost named(String name) => VncHost(
+  VncHost named(String name) => _with(name: name);
+  VncHost withViewOnly(bool viewOnly) => _with(viewOnly: viewOnly);
+
+  VncHost _with({String? name, bool? viewOnly}) => VncHost(
     host,
     port,
     username: username,
     requireTls: requireTls,
-    name: name,
+    viewOnly: viewOnly ?? this.viewOnly,
+    name: name ?? this.name,
   );
 
   Map<String, Object> toJson() => {
@@ -47,6 +55,7 @@ class VncHost {
     'port': port,
     'username': username,
     'requireTls': requireTls,
+    'viewOnly': viewOnly,
     'name': name,
   };
 
@@ -57,6 +66,7 @@ class VncHost {
       username: json['username'] is String ? json['username'] as String : '',
       // Anything but an explicit opt-out keeps encryption required.
       requireTls: json['requireTls'] != false,
+      viewOnly: json['viewOnly'] == true,
       name: json['name'] is String ? json['name'] as String : '',
     ),
     _ => null,

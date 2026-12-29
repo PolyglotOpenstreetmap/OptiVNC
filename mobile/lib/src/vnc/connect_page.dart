@@ -29,6 +29,10 @@ class _VncConnectPageState extends State<VncConnectPage> {
   final _storage = const VncStorage();
   List<VncHost> get _hosts => savedVncHosts.value;
   bool _requireTls = true;
+  bool _viewOnly = false;
+
+  /// The server whose password and settings are in the form.
+  VncHost? _filled;
   bool _rememberPassword = false;
   bool _showPassword = false;
   bool _busy = true;
@@ -73,11 +77,26 @@ class _VncConnectPageState extends State<VncConnectPage> {
     _user.text = host.username;
     _password.clear();
     _requireTls = host.requireTls;
+    _viewOnly = host.viewOnly;
     final password = await _storage.readPassword(host);
     if (!mounted) return;
     _password.text = password ?? '';
     _rememberPassword = password != null;
+    _filled = host;
     setState(() {});
+  }
+
+  /// A password and the choice to go without encryption belong to one server:
+  /// do not take them along to another address.
+  void _addressEdited() {
+    final filled = _filled;
+    if (filled == null || (_readForm()?.sameServer(filled) ?? false)) return;
+    _filled = null;
+    _password.clear();
+    setState(() {
+      _rememberPassword = false;
+      _requireTls = true;
+    });
   }
 
   void _onLink(String link) {
@@ -109,8 +128,10 @@ class _VncConnectPageState extends State<VncConnectPage> {
     _port.text = '${target.port}';
     _user.clear();
     _password.clear();
+    _filled = null;
     setState(() {
       _requireTls = true;
+      _viewOnly = false;
       _rememberPassword = false;
       _error = null;
       _message = 'Check the server from the link, then tap Connect.';
@@ -119,13 +140,18 @@ class _VncConnectPageState extends State<VncConnectPage> {
 
   Future<void> _connectSaved(VncHost host) async {
     if (_busy) return;
+    // Nothing else may use the form until the connection has started.
+    setState(() => _busy = true);
     try {
       await _fill(host);
     } catch (error) {
-      if (mounted) setState(() => _error = 'Could not read the password.');
+      _error = 'Could not read the password.';
+      await _finish();
       return;
     }
-    if (mounted) await _connect();
+    if (!mounted) return;
+    _busy = false;
+    await _connect();
   }
 
   VncHost? _readForm() {
@@ -142,16 +168,18 @@ class _VncConnectPageState extends State<VncConnectPage> {
       port,
       username: _user.text.trim(),
       requireTls: _requireTls,
+      viewOnly: _viewOnly,
     );
   }
 
   Future<void> _connect() async {
     if (_busy) return;
-    final host = _readForm();
-    if (host == null) {
+    final form = _readForm();
+    if (form == null) {
       setState(() => _error = 'Enter a host and a port from 1 to 65535.');
       return;
     }
+    var host = form;
     _host.text = host.host;
     _port.text = '${host.port}';
     FocusScope.of(context).unfocus();
@@ -184,7 +212,16 @@ class _VncConnectPageState extends State<VncConnectPage> {
         again =
             await Navigator.of(context).push<bool>(
               MaterialPageRoute(
-                builder: (_) => VncViewer(session: session, host: host),
+                builder: (_) => VncViewer(
+                  session: session,
+                  host: host,
+                  onViewOnly: (on) {
+                    // Also for connecting again.
+                    host = host.withViewOnly(on);
+                    _viewOnly = on;
+                    unawaited(_rememberViewOnly(host));
+                  },
+                ),
               ),
             ) ??
             false;
@@ -194,6 +231,11 @@ class _VncConnectPageState extends State<VncConnectPage> {
         _error = describeVncError(error, requireTls: host.requireTls);
       }
     }
+    await _finish();
+  }
+
+  /// Free the form, or go on with a link that arrived meanwhile.
+  Future<void> _finish() async {
     if (!mounted) return;
     setState(() => _busy = false);
     final link = _pendingLink;
@@ -246,6 +288,7 @@ class _VncConnectPageState extends State<VncConnectPage> {
   Future<void> _remember(VncHost host, String password, bool remember) async {
     final hosts = [host, ..._hosts.where((other) => !host.sameServer(other))];
     if (mounted) setState(() => savedVncHosts.value = hosts);
+    _filled = host;
     try {
       await _storage.writeHosts(hosts);
       if (remember) {
@@ -255,6 +298,19 @@ class _VncConnectPageState extends State<VncConnectPage> {
       }
     } catch (_) {
       _error = 'Could not save this server or its password.';
+    }
+  }
+
+  Future<void> _rememberViewOnly(VncHost host) async {
+    final hosts = [
+      for (final other in _hosts)
+        host.sameServer(other) ? other.withViewOnly(host.viewOnly) : other,
+    ];
+    savedVncHosts.value = hosts;
+    try {
+      await _storage.writeHosts(hosts);
+    } catch (_) {
+      // It still applies to this session.
     }
   }
 
@@ -268,11 +324,16 @@ class _VncConnectPageState extends State<VncConnectPage> {
     final hosts = _hosts.where((other) => !host.sameServer(other)).toList();
     try {
       await _storage.forgetPassword(host);
-      await forgetCertificate(host: host.host, port: host.port);
+      if (!await forgetCertificate(host: host.host, port: host.port)) {
+        throw StateError('The identity is still stored.');
+      }
       await _storage.writeHosts(hosts);
       if (mounted) setState(() => savedVncHosts.value = hosts);
     } catch (_) {
-      if (mounted) setState(() => _error = 'Could not remove this server.');
+      if (mounted)
+        setState(
+          () => _error = 'Could not remove this server completely. Try again.',
+        );
     }
   }
 
@@ -420,6 +481,7 @@ class _VncConnectPageState extends State<VncConnectPage> {
                 child: TextField(
                   controller: _host,
                   enabled: !_busy,
+                  onChanged: (_) => _addressEdited(),
                   autocorrect: false,
                   keyboardType: TextInputType.url,
                   textInputAction: TextInputAction.next,
@@ -432,6 +494,7 @@ class _VncConnectPageState extends State<VncConnectPage> {
                 child: TextField(
                   controller: _port,
                   enabled: !_busy,
+                  onChanged: (_) => _addressEdited(),
                   keyboardType: TextInputType.number,
                   textInputAction: TextInputAction.next,
                   decoration: const InputDecoration(labelText: 'Port'),
@@ -491,6 +554,17 @@ class _VncConnectPageState extends State<VncConnectPage> {
             onChanged: _busy
                 ? null
                 : (value) => setState(() => _requireTls = value),
+          ),
+          SwitchListTile(
+            contentPadding: EdgeInsets.zero,
+            title: const Text('View only'),
+            subtitle: _viewOnly
+                ? const Text('Touches and keys are not sent to the server.')
+                : null,
+            value: _viewOnly,
+            onChanged: _busy
+                ? null
+                : (value) => setState(() => _viewOnly = value),
           ),
           const SizedBox(height: 8),
           FilledButton.icon(

@@ -18,6 +18,9 @@ Future<void> openSftp(BuildContext context, VncHost host) => Navigator.of(
   context,
 ).push<void>(MaterialPageRoute(builder: (_) => SftpWorkspace(host: host)));
 
+/// The one key of this phone, shared by all open SFTP pages.
+final _savedKey = ValueNotifier<SshKeyPair?>(null);
+
 class SftpWorkspace extends StatefulWidget {
   const SftpWorkspace({super.key, this.host});
 
@@ -43,7 +46,9 @@ class _SftpWorkspaceState extends State<SftpWorkspace> {
   List<_FileRow> _remoteFiles = [];
   _FileRow? _localSelected;
   _FileRow? _remoteSelected;
-  SshKeyPair? _key;
+
+  /// The account the password in the form belongs to.
+  Endpoint? _filled;
   bool _useKey = true;
   bool _rememberPassword = false;
   bool _showPassword = false;
@@ -51,18 +56,16 @@ class _SftpWorkspaceState extends State<SftpWorkspace> {
   String? _error;
   String? _message;
 
+  SshKeyPair? get _key => _savedKey.value;
   bool get _busy => _activity != null;
 
   @override
   void initState() {
     super.initState();
+    _savedKey.addListener(_onKey);
     unawaited(
       _run('Loading saved connection', () async {
-        final key = await _storage.readKey();
-        if (key != null) {
-          final pair = await readSshKey(text: key);
-          _update(() => _key = pair);
-        }
+        await _loadKey();
         final host = widget.host;
         if (host != null) return _fillFrom(host);
         final saved = await _storage.readLastEndpoint();
@@ -74,12 +77,14 @@ class _SftpWorkspaceState extends State<SftpWorkspace> {
         if (!mounted || password == null) return;
         _password.text = password;
         _rememberPassword = true;
+        _filled = saved;
       }),
     );
   }
 
   @override
   void dispose() {
+    _savedKey.removeListener(_onKey);
     _host.dispose();
     _port.dispose();
     _user.dispose();
@@ -87,6 +92,14 @@ class _SftpWorkspaceState extends State<SftpWorkspace> {
     // An in-flight Dart call retains its own Rust reference.
     _session?.dispose();
     super.dispose();
+  }
+
+  void _onKey() => _update(() {});
+
+  Future<void> _loadKey() async {
+    if (_key != null) return;
+    final text = await _storage.readKey();
+    if (text != null) _savedKey.value = await readSshKey(text: text);
   }
 
   void _update(VoidCallback update) {
@@ -136,7 +149,24 @@ class _SftpWorkspaceState extends State<SftpWorkspace> {
     _port.text = '${endpoint.port}';
     _user.text = endpoint.username;
     _password.text = own ?? (host.username.isEmpty ? '' : shared ?? '');
+    _filled = endpoint;
     setState(() => _rememberPassword = own != null);
+  }
+
+  /// Do not take a password along to another account or server.
+  void _addressEdited() {
+    final filled = _filled;
+    if (filled == null) return;
+    try {
+      if (_readEndpoint(requireUser: false).passwordKey == filled.passwordKey) {
+        return;
+      }
+    } on FormatException {
+      // Incomplete, so another address.
+    }
+    _filled = null;
+    _password.clear();
+    setState(() => _rememberPassword = false);
   }
 
   Endpoint _readEndpoint({bool requireUser = true}) {
@@ -292,12 +322,14 @@ class _SftpWorkspaceState extends State<SftpWorkspace> {
   }
 
   Future<SshKeyPair> _createKey() async {
+    // Never replace a key that servers may already know.
+    await _loadKey();
+    final existing = _key;
+    if (existing != null) return existing;
     final pair = await createSshKey(comment: 'OptiVNC on Android');
     await _storage.saveKey(pair.privateText);
-    _update(() {
-      _key = pair;
-      _useKey = true;
-    });
+    _savedKey.value = pair;
+    _update(() => _useKey = true);
     return pair;
   }
 
@@ -320,8 +352,8 @@ class _SftpWorkspaceState extends State<SftpWorkspace> {
       if (passphrase == null) return;
     }
     await _storage.saveKey(pair.privateText);
+    _savedKey.value = pair;
     _update(() {
-      _key = pair;
       _useKey = true;
       _message = 'SSH key imported.';
     });
@@ -337,10 +369,8 @@ class _SftpWorkspaceState extends State<SftpWorkspace> {
       return;
     }
     await _storage.forgetKey();
-    _update(() {
-      _key = null;
-      _message = 'SSH key removed.';
-    });
+    _savedKey.value = null;
+    _update(() => _message = 'SSH key removed.');
   }
 
   Future<void> _shareKey(SshKeyPair key) async {
@@ -409,12 +439,14 @@ class _SftpWorkspaceState extends State<SftpWorkspace> {
   }
 
   Future<void> _useSavedPassword() async {
-    final password = await _storage.readPassword(_readEndpoint());
+    final endpoint = _readEndpoint();
+    final password = await _storage.readPassword(endpoint);
     if (!mounted) return;
     if (password == null) {
       setState(() => _message = 'No password is saved for this account.');
     } else {
       _password.text = password;
+      _filled = endpoint;
       setState(() => _rememberPassword = true);
     }
   }
@@ -767,6 +799,7 @@ class _SftpWorkspaceState extends State<SftpWorkspace> {
                         child: TextField(
                           controller: _host,
                           enabled: !_busy,
+                          onChanged: (_) => _addressEdited(),
                           autocorrect: false,
                           textInputAction: TextInputAction.next,
                           decoration: const InputDecoration(labelText: 'Host'),
@@ -778,6 +811,7 @@ class _SftpWorkspaceState extends State<SftpWorkspace> {
                         child: TextField(
                           controller: _port,
                           enabled: !_busy,
+                          onChanged: (_) => _addressEdited(),
                           keyboardType: TextInputType.number,
                           textInputAction: TextInputAction.next,
                           decoration: const InputDecoration(labelText: 'Port'),
@@ -789,6 +823,7 @@ class _SftpWorkspaceState extends State<SftpWorkspace> {
                   TextField(
                     controller: _user,
                     enabled: !_busy,
+                    onChanged: (_) => _addressEdited(),
                     autocorrect: false,
                     textInputAction: TextInputAction.next,
                     decoration: const InputDecoration(labelText: 'Username'),

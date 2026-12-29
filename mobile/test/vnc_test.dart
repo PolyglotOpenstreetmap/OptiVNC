@@ -1,7 +1,14 @@
 import 'dart:async';
+import 'dart:convert';
 
+// ignore: deprecated_member_use
+import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
+import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:optivnc_mobile/src/platform.dart';
 import 'package:optivnc_mobile/src/vnc/address.dart';
+import 'package:optivnc_mobile/src/vnc/connect_page.dart';
 import 'package:optivnc_mobile/src/vnc/input.dart';
 import 'package:optivnc_mobile/src/vnc/storage.dart';
 
@@ -54,6 +61,13 @@ void main() {
     expect(VncHost.fromJson(plain)!.host, 'a');
   });
 
+  test('view only is remembered with a server', () {
+    expect(VncHost.fromJson({'host': 'a', 'port': 1})!.viewOnly, false);
+    final host = VncHost('a', 1, username: 'pi').withViewOnly(true);
+    expect(host.username, 'pi');
+    expect(VncHost.fromJson(host.named('Pi').toJson())!.viewOnly, true);
+  });
+
   test('input stays in order and waiting moves collapse', () async {
     final sent = <String>[];
     final gate = Completer<void>();
@@ -68,5 +82,74 @@ void main() {
     gate.complete();
     await pumpEventQueue();
     expect(sent, ['m2', 'up', 'm3']);
+  });
+
+  test('input tells whether it was sent', () async {
+    final queue = InputQueue();
+    final gate = Completer<void>();
+    final first = queue.add(() => gate.future);
+    final failed = queue.add(() async => throw StateError('broken'));
+    final replaced = queue.add(() async {}, move: true);
+    final kept = queue.add(() async {}, move: true);
+    gate.complete();
+    expect(await Future.wait([first, failed, replaced, kept]), [
+      true,
+      false,
+      false,
+      true,
+    ]);
+    final held = Completer<void>();
+    unawaited(queue.add(() => held.future));
+    final left = queue.add(() async {});
+    queue.close();
+    expect(await left, false);
+    expect(await queue.add(() async {}), false);
+  });
+
+  test('a link that arrives later wins over the first one', () async {
+    TestWidgetsFlutterBinding.ensureInitialized();
+    const channel = MethodChannel('optivnc/app');
+    final messenger =
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+    messenger.setMockMethodCallHandler(channel, (call) async {
+      await messenger.handlePlatformMessage(
+        channel.name,
+        channel.codec.encodeMethodCall(const MethodCall('link', 'vnc://new')),
+        (_) {},
+      );
+      return 'vnc://old';
+    });
+    addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+    final links = <String>[];
+    await AppPlatform.listenForLinks(links.add);
+    expect(links, ['vnc://new']);
+  });
+
+  testWidgets('a password does not move to another server', (tester) async {
+    final saved = VncHost('box', 5901, requireTls: false);
+    FlutterSecureStorage.setMockInitialValues({
+      'vnc.hosts': jsonEncode([saved]),
+      saved.passwordKey: 'secret',
+    });
+    await tester.pumpWidget(MaterialApp(home: VncConnectPage(onLink: () {})));
+    await tester.pumpAndSettle();
+    String field(String label) => tester
+        .widget<TextField>(find.widgetWithText(TextField, label))
+        .controller!
+        .text;
+    bool encryption() => tester
+        .widget<SwitchListTile>(
+          find.widgetWithText(SwitchListTile, 'Require encryption'),
+        )
+        .value;
+    expect((field('Host'), field('Password')), ('box', 'secret'));
+    expect(encryption(), false);
+    // The same server in another spelling keeps them.
+    await tester.enterText(find.widgetWithText(TextField, 'Host'), 'BOX');
+    expect(field('Password'), 'secret');
+    await tester.enterText(find.widgetWithText(TextField, 'Host'), 'other');
+    await tester.pump();
+    expect(field('Password'), '');
+    expect(encryption(), true);
   });
 }

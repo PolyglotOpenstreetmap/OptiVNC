@@ -106,4 +106,11 @@ void main() {
     await tester.pumpAndSettle();
     expect(imported, 'the key');
   });
+
+  testWidgets('a password does not move to another account', (tester) async {
+    await tester.pumpWidget(MaterialApp(home: SftpWorkspace(host: pi)));
+    expect(await form(tester), ['192.0.2.1', '22', 'pi', 'account']);
+    await tester.enterText(find.widgetWithText(TextField, 'Host'), 'other');
+    expect(await form(tester), ['other', '22', 'pi', '']);
+  });
 }

@@ -36,10 +36,18 @@ enum _Gesture {
 /// Shows one connected session and closes it when removed. Pops with true
 /// when the user wants to connect again after the connection was lost.
 class VncViewer extends StatefulWidget {
-  const VncViewer({super.key, required this.session, required this.host});
+  const VncViewer({
+    super.key,
+    required this.session,
+    required this.host,
+    this.onViewOnly,
+  });
 
   final VncSession session;
   final VncHost host;
+
+  /// Called when the user switches view only on or off.
+  final ValueChanged<bool>? onViewOnly;
 
   @override
   State<VncViewer> createState() => _VncViewerState();
@@ -75,6 +83,7 @@ class _VncViewerState extends State<VncViewer> with WidgetsBindingObserver {
   String? _closed;
   final _modifiers = <int>{};
   bool _scrollMode = false;
+  late bool _viewOnly = widget.host.viewOnly;
 
   final _fingers = <int, Offset>{};
   _Gesture _gesture = _Gesture.none;
@@ -245,22 +254,41 @@ class _VncViewerState extends State<VncViewer> with WidgetsBindingObserver {
     );
   }
 
+  // Input
+
+  /// The only way input reaches the server, so that view only stops it all.
+  /// Completes with whether the event was sent.
+  Future<bool> _send(Future<void> Function() event, {bool move = false}) =>
+      _viewOnly ? Future.value(false) : _input.add(event, move: move);
+
+  void _setViewOnly(bool on) {
+    if (on) {
+      // Let go of a held button while that can still be sent.
+      _cancelGesture();
+      _screenFocus.requestFocus();
+      _resetText();
+    }
+    setState(() {
+      _viewOnly = on;
+      _modifiers.clear();
+    });
+    widget.onViewOnly?.call(on);
+  }
+
   // Pointer
 
   void _move(Offset at) {
     _cursor = at;
     _repaint.value++;
     final (x, y) = (at.dx.round(), at.dy.round());
-    _input.add(() => _session.pointerMove(x: x, y: y), move: true);
+    _send(() => _session.pointerMove(x: x, y: y), move: true);
   }
 
   void _button(PointerButton button, bool down) {
     final at = _cursor;
     if (at == null) return;
     final (x, y) = (at.dx.round(), at.dy.round());
-    _input.add(
-      () => _session.pointerButton(x: x, y: y, button: button, down: down),
-    );
+    _send(() => _session.pointerButton(x: x, y: y, button: button, down: down));
   }
 
   void _click(Offset at, PointerButton button) {
@@ -294,6 +322,7 @@ class _VncViewerState extends State<VncViewer> with WidgetsBindingObserver {
       _fingers.values.reduce((a, b) => a + b) / _fingers.length.toDouble();
 
   double get _span {
+    if (_fingers.length < 2) return 0;
     final points = _fingers.values.toList();
     return (points[0] - points[1]).distance;
   }
@@ -305,6 +334,7 @@ class _VncViewerState extends State<VncViewer> with WidgetsBindingObserver {
       _gesture = _Gesture.one;
       _start = event.localPosition;
       _longPress?.cancel();
+      if (_viewOnly) return;
       _longPress = Timer(const Duration(milliseconds: 500), () {
         if (_gesture != _Gesture.one) return;
         _gesture = _Gesture.done;
@@ -327,7 +357,12 @@ class _VncViewerState extends State<VncViewer> with WidgetsBindingObserver {
     if (_gesture == _Gesture.one &&
         (event.localPosition - _start).distance > _slop) {
       _longPress?.cancel();
-      if (_scrollMode) {
+      if (_viewOnly) {
+        // With nothing to drag over there, one finger moves the view.
+        _gesture = _Gesture.view;
+        _lastFocal = _start;
+        _lastSpan = 0;
+      } else if (_scrollMode) {
         _startWheel(_start);
       } else {
         _gesture = _Gesture.drag;
@@ -339,7 +374,7 @@ class _VncViewerState extends State<VncViewer> with WidgetsBindingObserver {
       if ((_span - _startSpan).abs() > 2 * _slop) {
         _gesture = _Gesture.view;
       } else if ((_focal - _start).distance > _slop) {
-        if (_allVisible) {
+        if (_allVisible && !_viewOnly) {
           _startWheel(_start);
         } else {
           _gesture = _Gesture.view;
@@ -368,7 +403,7 @@ class _VncViewerState extends State<VncViewer> with WidgetsBindingObserver {
         _wheel -= steps * _wheelStep;
         final at = _cursor!;
         final (x, y) = (at.dx.round(), at.dy.round());
-        _input.add(() => _session.pointerScroll(x: x, y: y, steps: steps));
+        _send(() => _session.pointerScroll(x: x, y: y, steps: steps));
       case _Gesture.none || _Gesture.one || _Gesture.two || _Gesture.done:
         break;
     }
@@ -384,7 +419,9 @@ class _VncViewerState extends State<VncViewer> with WidgetsBindingObserver {
   void _onUp(PointerEvent event) {
     if (_fingers.remove(event.pointer) == null) return;
     _longPress?.cancel();
-    if (_gesture == _Gesture.one && event is PointerUpEvent) _tap(_start);
+    if (_gesture == _Gesture.one && event is PointerUpEvent && !_viewOnly) {
+      _tap(_start);
+    }
     if (_gesture == _Gesture.drag && event is PointerUpEvent) {
       _move(_toDesktop(event.localPosition));
     }
@@ -400,7 +437,7 @@ class _VncViewerState extends State<VncViewer> with WidgetsBindingObserver {
     if (modifiers == null && _modifiers.isNotEmpty) {
       setState(_modifiers.clear);
     }
-    _input.add(() async {
+    _send(() async {
       final down = <int>[];
       try {
         for (final key in [...held, keysym]) {
@@ -418,7 +455,7 @@ class _VncViewerState extends State<VncViewer> with WidgetsBindingObserver {
   void _type(String text) {
     if (text.isEmpty) return;
     if (_modifiers.isEmpty) {
-      _input.add(() => _session.typeText(text: text));
+      _send(() => _session.typeText(text: text));
       return;
     }
     // Shortcuts are named by the unshifted key; Shift is its own button.
@@ -454,6 +491,16 @@ class _VncViewerState extends State<VncViewer> with WidgetsBindingObserver {
       return KeyEventResult.ignored;
     }
     if (_closed != null || event is KeyUpEvent) return KeyEventResult.ignored;
+    if (_viewOnly) {
+      // Not for the server, and not for the buttons of the app either. Leave
+      // the phone its own keys, such as Back and volume.
+      final typed = event.character?.isNotEmpty ?? false;
+      return typed ||
+              specialKeysym(event.logicalKey) != null ||
+              event.logicalKey == LogicalKeyboardKey.select
+          ? KeyEventResult.handled
+          : KeyEventResult.ignored;
+    }
     final keyboard = HardwareKeyboard.instance;
     final held = {
       ..._modifiers,
@@ -500,13 +547,18 @@ class _VncViewerState extends State<VncViewer> with WidgetsBindingObserver {
 
   Future<void> _sendClipboard() async {
     final text = (await Clipboard.getData(Clipboard.kTextPlain))?.text;
-    if (!mounted) return;
+    if (!mounted || _viewOnly) return;
     if (text == null || text.isEmpty) {
       _notify('The phone clipboard has no text.');
       return;
     }
-    _input.add(() => _session.setClipboard(text: text));
-    _notify('Clipboard sent. Paste it on the remote desktop.');
+    final sent = await _send(() => _session.setClipboard(text: text));
+    if (!mounted) return;
+    _notify(
+      sent
+          ? 'Clipboard sent. Paste it on the remote desktop.'
+          : 'Could not send the clipboard.',
+    );
   }
 
   Future<void> _copyRemoteClipboard() async {
@@ -595,7 +647,8 @@ class _VncViewerState extends State<VncViewer> with WidgetsBindingObserver {
                     ],
                   ),
                 ),
-                if (_closed == null) _keyBar(keyboard > 0),
+                if (_closed == null)
+                  _viewOnly ? _viewOnlyBar() : _keyBar(keyboard > 0),
               ],
             ),
           ),
@@ -671,6 +724,26 @@ class _VncViewerState extends State<VncViewer> with WidgetsBindingObserver {
     ),
   );
 
+  Widget _bar(List<Widget> children) => Material(
+    color: Theme.of(context).colorScheme.surfaceContainer,
+    child: SizedBox(height: 52, child: Row(children: children)),
+  );
+
+  Widget _viewOnlyBar() => _bar([
+    const SizedBox(width: 16),
+    const Icon(Icons.visibility_outlined),
+    const SizedBox(width: 8),
+    const Expanded(child: Text('View only', overflow: TextOverflow.ellipsis)),
+    // A tap is too easy to make by accident.
+    TextButton.icon(
+      onPressed: () => _notify('Hold the button to send input again.'),
+      onLongPress: () => _setViewOnly(false),
+      icon: const Icon(Icons.lock_outline),
+      label: const Text('Hold to unlock'),
+    ),
+    _menu(),
+  ]);
+
   Widget _keyBar(bool keyboardShown) {
     Widget key(String label, int keysym, {IconData? icon}) => icon == null
         ? TextButton(onPressed: () => _key(keysym), child: Text(label))
@@ -690,93 +763,92 @@ class _VncViewerState extends State<VncViewer> with WidgetsBindingObserver {
         ),
       ),
     );
-    return Material(
-      color: Theme.of(context).colorScheme.surfaceContainer,
-      child: SizedBox(
-        height: 52,
-        child: Row(
+    return _bar([
+      IconButton(
+        tooltip: keyboardShown ? 'Hide keyboard' : 'Show keyboard',
+        onPressed: () => _toggleKeyboard(keyboardShown),
+        icon: Icon(
+          keyboardShown ? Icons.keyboard_hide : Icons.keyboard_outlined,
+        ),
+      ),
+      IconButton(
+        tooltip: 'Scroll with one finger',
+        isSelected: _scrollMode,
+        onPressed: () => setState(() => _scrollMode = !_scrollMode),
+        icon: const Icon(Icons.swipe_vertical_outlined),
+        selectedIcon: const Icon(Icons.swipe_vertical),
+      ),
+      IconButton(
+        tooltip: 'View only',
+        onPressed: () => _setViewOnly(true),
+        icon: const Icon(Icons.lock_open_outlined),
+      ),
+      Expanded(
+        child: ListView(
+          scrollDirection: Axis.horizontal,
           children: [
-            IconButton(
-              tooltip: keyboardShown ? 'Hide keyboard' : 'Show keyboard',
-              onPressed: () => _toggleKeyboard(keyboardShown),
-              icon: Icon(
-                keyboardShown ? Icons.keyboard_hide : Icons.keyboard_outlined,
-              ),
-            ),
-            IconButton(
-              tooltip: 'Scroll with one finger',
-              isSelected: _scrollMode,
-              onPressed: () => setState(() => _scrollMode = !_scrollMode),
-              icon: const Icon(Icons.swipe_vertical_outlined),
-              selectedIcon: const Icon(Icons.swipe_vertical),
-            ),
-            Expanded(
-              child: ListView(
-                scrollDirection: Axis.horizontal,
-                children: [
-                  modifier('Ctrl', Keysym.control),
-                  modifier('Alt', Keysym.alt),
-                  modifier('Shift', Keysym.shift),
-                  modifier('Win', Keysym.meta),
-                  key('Esc', Keysym.escape),
-                  key('Tab', Keysym.tab),
-                  key('Left', Keysym.left, icon: Icons.arrow_back),
-                  key('Up', Keysym.up, icon: Icons.arrow_upward),
-                  key('Down', Keysym.down, icon: Icons.arrow_downward),
-                  key('Right', Keysym.right, icon: Icons.arrow_forward),
-                  key('Del', Keysym.delete),
-                  key('Home', Keysym.home),
-                  key('End', Keysym.end),
-                  key('PgUp', Keysym.pageUp),
-                  key('PgDn', Keysym.pageDown),
-                  for (var n = 0; n < 12; n++) key('F${n + 1}', Keysym.f1 + n),
-                ],
-              ),
-            ),
-            PopupMenuButton<VoidCallback>(
-              tooltip: 'More',
-              onSelected: (action) => action(),
-              itemBuilder: (_) => [
-                PopupMenuItem(
-                  // The desktop stays connected underneath.
-                  value: () => unawaited(openSftp(context, widget.host)),
-                  child: const Text('Files on this server (SFTP)'),
-                ),
-                PopupMenuItem(
-                  value: () => unawaited(_sendClipboard()),
-                  child: const Text('Send phone clipboard'),
-                ),
-                PopupMenuItem(
-                  enabled: _remoteClipboard != null,
-                  value: () => unawaited(_copyRemoteClipboard()),
-                  child: const Text('Copy remote clipboard'),
-                ),
-                PopupMenuItem(
-                  value: () => _key(
-                    Keysym.delete,
-                    modifiers: const [Keysym.control, Keysym.alt],
-                  ),
-                  child: const Text('Send Ctrl+Alt+Del'),
-                ),
-                PopupMenuItem(
-                  value: () => setState(() => _zoom = 1),
-                  child: const Text('Fit to screen'),
-                ),
-                PopupMenuItem(
-                  value: () => _input.add(_session.requestFullRefresh),
-                  child: const Text('Refresh'),
-                ),
-                PopupMenuItem(
-                  value: () => unawaited(_leave()),
-                  child: const Text('Disconnect'),
-                ),
-              ],
-            ),
+            modifier('Ctrl', Keysym.control),
+            modifier('Alt', Keysym.alt),
+            modifier('Shift', Keysym.shift),
+            modifier('Win', Keysym.meta),
+            key('Esc', Keysym.escape),
+            key('Tab', Keysym.tab),
+            key('Left', Keysym.left, icon: Icons.arrow_back),
+            key('Up', Keysym.up, icon: Icons.arrow_upward),
+            key('Down', Keysym.down, icon: Icons.arrow_downward),
+            key('Right', Keysym.right, icon: Icons.arrow_forward),
+            key('Del', Keysym.delete),
+            key('Home', Keysym.home),
+            key('End', Keysym.end),
+            key('PgUp', Keysym.pageUp),
+            key('PgDn', Keysym.pageDown),
+            for (var n = 0; n < 12; n++) key('F${n + 1}', Keysym.f1 + n),
           ],
         ),
       ),
-    );
+      _menu(),
+    ]);
   }
+
+  Widget _menu() => PopupMenuButton<VoidCallback>(
+    tooltip: 'More',
+    onSelected: (action) => action(),
+    itemBuilder: (_) => [
+      PopupMenuItem(
+        // The desktop stays connected underneath.
+        value: () => unawaited(openSftp(context, widget.host)),
+        child: const Text('Files on this server (SFTP)'),
+      ),
+      PopupMenuItem(
+        enabled: !_viewOnly,
+        value: () => unawaited(_sendClipboard()),
+        child: const Text('Send phone clipboard'),
+      ),
+      PopupMenuItem(
+        enabled: _remoteClipboard != null,
+        value: () => unawaited(_copyRemoteClipboard()),
+        child: const Text('Copy remote clipboard'),
+      ),
+      PopupMenuItem(
+        enabled: !_viewOnly,
+        value: () =>
+            _key(Keysym.delete, modifiers: const [Keysym.control, Keysym.alt]),
+        child: const Text('Send Ctrl+Alt+Del'),
+      ),
+      PopupMenuItem(
+        value: () => setState(() => _zoom = 1),
+        child: const Text('Fit to screen'),
+      ),
+      PopupMenuItem(
+        value: () => _input.add(_session.requestFullRefresh),
+        child: const Text('Refresh'),
+      ),
+      PopupMenuItem(
+        value: () => unawaited(_leave()),
+        child: const Text('Disconnect'),
+      ),
+    ],
+  );
 }
 
 class _DesktopPainter extends CustomPainter {
