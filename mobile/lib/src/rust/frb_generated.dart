@@ -72,7 +72,7 @@ class OptiVncRust
   String get codegenVersion => '2.13.0';
 
   @override
-  int get rustContentHash => 472404364;
+  int get rustContentHash => 394100558;
 
   static const kDefaultExternalLibraryLoaderConfig =
       ExternalLibraryLoaderConfig(
@@ -89,6 +89,7 @@ abstract class OptiVncRustApi extends BaseApi {
     required int port,
     required String username,
     required String password,
+    String? privateKey,
     String? pinnedFingerprint,
   });
 
@@ -103,6 +104,11 @@ abstract class OptiVncRustApi extends BaseApi {
     required SftpSession that,
     required String remotePath,
     required String localPath,
+  });
+
+  Future<bool> crateApiSftpSftpSessionInstallKey({
+    required SftpSession that,
+    required String privateKey,
   });
 
   Future<List<SftpFileEntry>> crateApiSftpSftpSessionListDir({
@@ -131,6 +137,7 @@ abstract class OptiVncRustApi extends BaseApi {
   Future<VncSession> crateApiVncSessionConnect({
     required String host,
     required int port,
+    String? username,
     String? password,
     required TlsMode tlsPolicy,
   });
@@ -184,12 +191,19 @@ abstract class OptiVncRustApi extends BaseApi {
     required String text,
   });
 
+  Future<SshKeyPair> crateApiSftpCreateSshKey({required String comment});
+
   Future<bool> crateApiForgetCertificate({
     required String host,
     required int port,
   });
 
   Future<void> crateApiInitApp();
+
+  Future<SshKeyPair> crateApiSftpReadSshKey({
+    required String text,
+    String? passphrase,
+  });
 
   Future<void> crateApiSetPinStoreCallbacks({
     required FutureOr<String?> Function(String) get_,
@@ -237,6 +251,7 @@ class OptiVncRustApiImpl extends OptiVncRustApiImplPlatform
     required int port,
     required String username,
     required String password,
+    String? privateKey,
     String? pinnedFingerprint,
   }) {
     return handler.executeNormal(
@@ -247,6 +262,7 @@ class OptiVncRustApiImpl extends OptiVncRustApiImplPlatform
           sse_encode_u_16(port, serializer);
           sse_encode_String(username, serializer);
           sse_encode_String(password, serializer);
+          sse_encode_opt_String(privateKey, serializer);
           sse_encode_opt_String(pinnedFingerprint, serializer);
           pdeCallFfi(
             generalizedFrbRustBinding,
@@ -261,7 +277,14 @@ class OptiVncRustApiImpl extends OptiVncRustApiImplPlatform
           decodeErrorData: sse_decode_sftp_ffi_error,
         ),
         constMeta: kCrateApiSftpSftpSessionConnectConstMeta,
-        argValues: [host, port, username, password, pinnedFingerprint],
+        argValues: [
+          host,
+          port,
+          username,
+          password,
+          privateKey,
+          pinnedFingerprint,
+        ],
         apiImpl: this,
       ),
     );
@@ -270,7 +293,14 @@ class OptiVncRustApiImpl extends OptiVncRustApiImplPlatform
   TaskConstMeta get kCrateApiSftpSftpSessionConnectConstMeta =>
       const TaskConstMeta(
         debugName: "SftpSession_connect",
-        argNames: ["host", "port", "username", "password", "pinnedFingerprint"],
+        argNames: [
+          "host",
+          "port",
+          "username",
+          "password",
+          "privateKey",
+          "pinnedFingerprint",
+        ],
       );
 
   @override
@@ -386,6 +416,44 @@ class OptiVncRustApiImpl extends OptiVncRustApiImplPlatform
       );
 
   @override
+  Future<bool> crateApiSftpSftpSessionInstallKey({
+    required SftpSession that,
+    required String privateKey,
+  }) {
+    return handler.executeNormal(
+      NormalTask(
+        callFfi: (port_) {
+          final serializer = SseSerializer(generalizedFrbRustBinding);
+          sse_encode_Auto_Ref_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerSftpSession(
+            that,
+            serializer,
+          );
+          sse_encode_String(privateKey, serializer);
+          pdeCallFfi(
+            generalizedFrbRustBinding,
+            serializer,
+            funcId: 5,
+            port: port_,
+          );
+        },
+        codec: SseCodec(
+          decodeSuccessData: sse_decode_bool,
+          decodeErrorData: sse_decode_sftp_ffi_error,
+        ),
+        constMeta: kCrateApiSftpSftpSessionInstallKeyConstMeta,
+        argValues: [that, privateKey],
+        apiImpl: this,
+      ),
+    );
+  }
+
+  TaskConstMeta get kCrateApiSftpSftpSessionInstallKeyConstMeta =>
+      const TaskConstMeta(
+        debugName: "SftpSession_install_key",
+        argNames: ["that", "privateKey"],
+      );
+
+  @override
   Future<List<SftpFileEntry>> crateApiSftpSftpSessionListDir({
     required SftpSession that,
     required String remotePath,
@@ -402,7 +470,7 @@ class OptiVncRustApiImpl extends OptiVncRustApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 5,
+            funcId: 6,
             port: port_,
           );
         },
@@ -440,7 +508,7 @@ class OptiVncRustApiImpl extends OptiVncRustApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 6,
+            funcId: 7,
             port: port_,
           );
         },
@@ -478,7 +546,7 @@ class OptiVncRustApiImpl extends OptiVncRustApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 7,
+            funcId: 8,
             port: port_,
           );
         },
@@ -518,7 +586,7 @@ class OptiVncRustApiImpl extends OptiVncRustApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 8,
+            funcId: 9,
             port: port_,
           );
         },
@@ -549,7 +617,7 @@ class OptiVncRustApiImpl extends OptiVncRustApiImplPlatform
             that,
             serializer,
           );
-          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 9)!;
+          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 10)!;
         },
         codec: SseCodec(
           decodeSuccessData: sse_decode_unit,
@@ -571,6 +639,7 @@ class OptiVncRustApiImpl extends OptiVncRustApiImplPlatform
   Future<VncSession> crateApiVncSessionConnect({
     required String host,
     required int port,
+    String? username,
     String? password,
     required TlsMode tlsPolicy,
   }) {
@@ -580,12 +649,13 @@ class OptiVncRustApiImpl extends OptiVncRustApiImplPlatform
           final serializer = SseSerializer(generalizedFrbRustBinding);
           sse_encode_String(host, serializer);
           sse_encode_u_16(port, serializer);
+          sse_encode_opt_String(username, serializer);
           sse_encode_opt_String(password, serializer);
           sse_encode_tls_mode(tlsPolicy, serializer);
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 10,
+            funcId: 11,
             port: port_,
           );
         },
@@ -595,7 +665,7 @@ class OptiVncRustApiImpl extends OptiVncRustApiImplPlatform
           decodeErrorData: sse_decode_vnc_ffi_error,
         ),
         constMeta: kCrateApiVncSessionConnectConstMeta,
-        argValues: [host, port, password, tlsPolicy],
+        argValues: [host, port, username, password, tlsPolicy],
         apiImpl: this,
       ),
     );
@@ -603,7 +673,7 @@ class OptiVncRustApiImpl extends OptiVncRustApiImplPlatform
 
   TaskConstMeta get kCrateApiVncSessionConnectConstMeta => const TaskConstMeta(
     debugName: "VncSession_connect",
-    argNames: ["host", "port", "password", "tlsPolicy"],
+    argNames: ["host", "port", "username", "password", "tlsPolicy"],
   );
 
   @override
@@ -619,7 +689,7 @@ class OptiVncRustApiImpl extends OptiVncRustApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 11,
+            funcId: 12,
             port: port_,
           );
         },
@@ -650,7 +720,7 @@ class OptiVncRustApiImpl extends OptiVncRustApiImplPlatform
             that,
             serializer,
           );
-          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 12)!;
+          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 13)!;
         },
         codec: SseCodec(
           decodeSuccessData: sse_decode_bool,
@@ -688,7 +758,7 @@ class OptiVncRustApiImpl extends OptiVncRustApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 13,
+            funcId: 14,
             port: port_,
           );
         },
@@ -724,7 +794,7 @@ class OptiVncRustApiImpl extends OptiVncRustApiImplPlatform
             pdeCallFfi(
               generalizedFrbRustBinding,
               serializer,
-              funcId: 14,
+              funcId: 15,
               port: port_,
             );
           },
@@ -769,7 +839,7 @@ class OptiVncRustApiImpl extends OptiVncRustApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 15,
+            funcId: 16,
             port: port_,
           );
         },
@@ -809,7 +879,7 @@ class OptiVncRustApiImpl extends OptiVncRustApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 16,
+            funcId: 17,
             port: port_,
           );
         },
@@ -851,7 +921,7 @@ class OptiVncRustApiImpl extends OptiVncRustApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 17,
+            funcId: 18,
             port: port_,
           );
         },
@@ -887,7 +957,7 @@ class OptiVncRustApiImpl extends OptiVncRustApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 18,
+            funcId: 19,
             port: port_,
           );
         },
@@ -918,7 +988,7 @@ class OptiVncRustApiImpl extends OptiVncRustApiImplPlatform
             that,
             serializer,
           );
-          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 19)!;
+          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 20)!;
         },
         codec: SseCodec(
           decodeSuccessData: sse_decode_String,
@@ -954,7 +1024,7 @@ class OptiVncRustApiImpl extends OptiVncRustApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 20,
+            funcId: 21,
             port: port_,
           );
         },
@@ -985,7 +1055,7 @@ class OptiVncRustApiImpl extends OptiVncRustApiImplPlatform
             that,
             serializer,
           );
-          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 21)!;
+          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 22)!;
         },
         codec: SseCodec(
           decodeSuccessData: sse_decode_opt_String,
@@ -1021,7 +1091,7 @@ class OptiVncRustApiImpl extends OptiVncRustApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 22,
+            funcId: 23,
             port: port_,
           );
         },
@@ -1042,6 +1112,34 @@ class OptiVncRustApiImpl extends OptiVncRustApiImplPlatform
   );
 
   @override
+  Future<SshKeyPair> crateApiSftpCreateSshKey({required String comment}) {
+    return handler.executeNormal(
+      NormalTask(
+        callFfi: (port_) {
+          final serializer = SseSerializer(generalizedFrbRustBinding);
+          sse_encode_String(comment, serializer);
+          pdeCallFfi(
+            generalizedFrbRustBinding,
+            serializer,
+            funcId: 24,
+            port: port_,
+          );
+        },
+        codec: SseCodec(
+          decodeSuccessData: sse_decode_ssh_key_pair,
+          decodeErrorData: sse_decode_ssh_key_ffi_error,
+        ),
+        constMeta: kCrateApiSftpCreateSshKeyConstMeta,
+        argValues: [comment],
+        apiImpl: this,
+      ),
+    );
+  }
+
+  TaskConstMeta get kCrateApiSftpCreateSshKeyConstMeta =>
+      const TaskConstMeta(debugName: "create_ssh_key", argNames: ["comment"]);
+
+  @override
   Future<bool> crateApiForgetCertificate({
     required String host,
     required int port,
@@ -1055,7 +1153,7 @@ class OptiVncRustApiImpl extends OptiVncRustApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 23,
+            funcId: 25,
             port: port_,
           );
         },
@@ -1084,7 +1182,7 @@ class OptiVncRustApiImpl extends OptiVncRustApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 24,
+            funcId: 26,
             port: port_,
           );
         },
@@ -1101,6 +1199,40 @@ class OptiVncRustApiImpl extends OptiVncRustApiImplPlatform
 
   TaskConstMeta get kCrateApiInitAppConstMeta =>
       const TaskConstMeta(debugName: "init_app", argNames: []);
+
+  @override
+  Future<SshKeyPair> crateApiSftpReadSshKey({
+    required String text,
+    String? passphrase,
+  }) {
+    return handler.executeNormal(
+      NormalTask(
+        callFfi: (port_) {
+          final serializer = SseSerializer(generalizedFrbRustBinding);
+          sse_encode_String(text, serializer);
+          sse_encode_opt_String(passphrase, serializer);
+          pdeCallFfi(
+            generalizedFrbRustBinding,
+            serializer,
+            funcId: 27,
+            port: port_,
+          );
+        },
+        codec: SseCodec(
+          decodeSuccessData: sse_decode_ssh_key_pair,
+          decodeErrorData: sse_decode_ssh_key_ffi_error,
+        ),
+        constMeta: kCrateApiSftpReadSshKeyConstMeta,
+        argValues: [text, passphrase],
+        apiImpl: this,
+      ),
+    );
+  }
+
+  TaskConstMeta get kCrateApiSftpReadSshKeyConstMeta => const TaskConstMeta(
+    debugName: "read_ssh_key",
+    argNames: ["text", "passphrase"],
+  );
 
   @override
   Future<void> crateApiSetPinStoreCallbacks({
@@ -1127,7 +1259,7 @@ class OptiVncRustApiImpl extends OptiVncRustApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 25,
+            funcId: 28,
             port: port_,
           );
         },
@@ -1164,7 +1296,7 @@ class OptiVncRustApiImpl extends OptiVncRustApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 26,
+            funcId: 29,
             port: port_,
           );
         },
@@ -1190,7 +1322,7 @@ class OptiVncRustApiImpl extends OptiVncRustApiImplPlatform
       SyncTask(
         callFfi: () {
           final serializer = SseSerializer(generalizedFrbRustBinding);
-          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 27)!;
+          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 30)!;
         },
         codec: SseCodec(
           decodeSuccessData: sse_decode_unit,
@@ -1571,6 +1703,34 @@ class OptiVncRustApiImpl extends OptiVncRustApiImplPlatform
   }
 
   @protected
+  SshKeyFfiError dco_decode_ssh_key_ffi_error(dynamic raw) {
+    // Codec=Dco (DartCObject based), see doc to use other codecs
+    switch (raw[0]) {
+      case 0:
+        return SshKeyFfiError_PassphraseNeeded();
+      case 1:
+        return SshKeyFfiError_WrongPassphrase();
+      case 2:
+        return SshKeyFfiError_Unusable(message: dco_decode_String(raw[1]));
+      default:
+        throw Exception("unreachable");
+    }
+  }
+
+  @protected
+  SshKeyPair dco_decode_ssh_key_pair(dynamic raw) {
+    // Codec=Dco (DartCObject based), see doc to use other codecs
+    final arr = raw as List<dynamic>;
+    if (arr.length != 3)
+      throw Exception('unexpected arr length: expect 3 but see ${arr.length}');
+    return SshKeyPair(
+      privateText: dco_decode_String(arr[0]),
+      publicLine: dco_decode_String(arr[1]),
+      fingerprint: dco_decode_String(arr[2]),
+    );
+  }
+
+  @protected
   TlsMode dco_decode_tls_mode(dynamic raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     return TlsMode.values[raw as int];
@@ -1920,6 +2080,37 @@ class OptiVncRustApiImpl extends OptiVncRustApiImplPlatform
       size: var_size,
       isDirectory: var_isDirectory,
       modifiedAt: var_modifiedAt,
+    );
+  }
+
+  @protected
+  SshKeyFfiError sse_decode_ssh_key_ffi_error(SseDeserializer deserializer) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+
+    var tag_ = sse_decode_i_32(deserializer);
+    switch (tag_) {
+      case 0:
+        return SshKeyFfiError_PassphraseNeeded();
+      case 1:
+        return SshKeyFfiError_WrongPassphrase();
+      case 2:
+        var var_message = sse_decode_String(deserializer);
+        return SshKeyFfiError_Unusable(message: var_message);
+      default:
+        throw UnimplementedError('');
+    }
+  }
+
+  @protected
+  SshKeyPair sse_decode_ssh_key_pair(SseDeserializer deserializer) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    var var_privateText = sse_decode_String(deserializer);
+    var var_publicLine = sse_decode_String(deserializer);
+    var var_fingerprint = sse_decode_String(deserializer);
+    return SshKeyPair(
+      privateText: var_privateText,
+      publicLine: var_publicLine,
+      fingerprint: var_fingerprint,
     );
   }
 
@@ -2336,6 +2527,31 @@ class OptiVncRustApiImpl extends OptiVncRustApiImplPlatform
   }
 
   @protected
+  void sse_encode_ssh_key_ffi_error(
+    SshKeyFfiError self,
+    SseSerializer serializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    switch (self) {
+      case SshKeyFfiError_PassphraseNeeded():
+        sse_encode_i_32(0, serializer);
+      case SshKeyFfiError_WrongPassphrase():
+        sse_encode_i_32(1, serializer);
+      case SshKeyFfiError_Unusable(message: final message):
+        sse_encode_i_32(2, serializer);
+        sse_encode_String(message, serializer);
+    }
+  }
+
+  @protected
+  void sse_encode_ssh_key_pair(SshKeyPair self, SseSerializer serializer) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    sse_encode_String(self.privateText, serializer);
+    sse_encode_String(self.publicLine, serializer);
+    sse_encode_String(self.fingerprint, serializer);
+  }
+
+  @protected
   void sse_encode_tls_mode(TlsMode self, SseSerializer serializer) {
     // Codec=Sse (Serialization based), see doc to use other codecs
     sse_encode_i_32(self.index, serializer);
@@ -2460,6 +2676,14 @@ class SftpSessionImpl extends RustOpaque implements SftpSession {
     remotePath: remotePath,
     localPath: localPath,
   );
+
+  /// Allow the key to log in to this account by adding it to
+  /// `.ssh/authorized_keys`. Returns whether it had to be added. Connect
+  /// with the key to find out whether the server accepts it.
+  Future<bool> installKey({required String privateKey}) => OptiVncRust
+      .instance
+      .api
+      .crateApiSftpSftpSessionInstallKey(that: this, privateKey: privateKey);
 
   Future<List<SftpFileEntry>> listDir({required String remotePath}) =>
       OptiVncRust.instance.api.crateApiSftpSftpSessionListDir(

@@ -144,6 +144,12 @@ abstract class OptiVncRustApiImplPlatform extends BaseApiImpl<OptiVncRustWire> {
   SftpFileEntry dco_decode_sftp_file_entry(dynamic raw);
 
   @protected
+  SshKeyFfiError dco_decode_ssh_key_ffi_error(dynamic raw);
+
+  @protected
+  SshKeyPair dco_decode_ssh_key_pair(dynamic raw);
+
+  @protected
   TlsMode dco_decode_tls_mode(dynamic raw);
 
   @protected
@@ -267,6 +273,12 @@ abstract class OptiVncRustApiImplPlatform extends BaseApiImpl<OptiVncRustWire> {
 
   @protected
   SftpFileEntry sse_decode_sftp_file_entry(SseDeserializer deserializer);
+
+  @protected
+  SshKeyFfiError sse_decode_ssh_key_ffi_error(SseDeserializer deserializer);
+
+  @protected
+  SshKeyPair sse_decode_ssh_key_pair(SseDeserializer deserializer);
 
   @protected
   TlsMode sse_decode_tls_mode(SseDeserializer deserializer);
@@ -426,6 +438,15 @@ abstract class OptiVncRustApiImplPlatform extends BaseApiImpl<OptiVncRustWire> {
 
   @protected
   void sse_encode_sftp_file_entry(SftpFileEntry self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_ssh_key_ffi_error(
+    SshKeyFfiError self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_ssh_key_pair(SshKeyPair self, SseSerializer serializer);
 
   @protected
   void sse_encode_tls_mode(TlsMode self, SseSerializer serializer);

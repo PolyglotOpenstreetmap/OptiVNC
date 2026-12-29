@@ -6,8 +6,9 @@ import 'package:flutter/material.dart';
 import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart'
     show ExternalLibrary;
 
+import 'src/home.dart';
 import 'src/rust/frb_generated.dart';
-import 'src/sftp/workspace.dart';
+import 'src/vnc/storage.dart';
 
 void main() {
   WidgetsFlutterBinding.ensureInitialized();
@@ -22,6 +23,7 @@ Future<void> _initializeRust() async {
     _ => throw UnsupportedError('OptiVNC mobile requires Android or iOS.'),
   };
   await OptiVncRust.init(externalLibrary: library);
+  await installPinStore();
 }
 
 class OptiVncMobile extends StatelessWidget {
@@ -73,7 +75,7 @@ class OptiVncMobile extends StatelessWidget {
             body: Center(child: CircularProgressIndicator()),
           );
         }
-        return const SftpWorkspace();
+        return const Home();
       },
     ),
   );

@@ -1,9 +1,11 @@
 use std::sync::Arc;
 
 use russh::client;
-use russh::keys::PublicKeyOrCertificate;
+use russh::keys::{HashAlg, PrivateKeyWithHashAlg, PublicKeyOrCertificate};
 
 pub use russh::keys::PublicKey;
+
+use crate::SshKey;
 
 /// Decides whether a server's host key is trusted.
 ///
@@ -58,6 +60,8 @@ pub struct SshConnectOptions {
     pub username: String,
     /// Candidate passwords, tried in the given order on ONE connection.
     pub passwords: Vec<String>,
+    /// Tried before the passwords.
+    pub key: Option<SshKey>,
     /// SSH identification string, e.g. `"SSH-2.0-MyApp_1.2"`.
     pub client_id: String,
     pub host_key_policy: Arc<dyn HostKeyPolicy>,
@@ -77,9 +81,15 @@ impl SshConnectOptions {
             port,
             username: username.into(),
             passwords,
+            key: None,
             client_id: client_id.into(),
             host_key_policy,
         }
+    }
+
+    pub fn with_key(mut self, key: Option<SshKey>) -> Self {
+        self.key = key;
+        self
     }
 
     pub fn with_host_key_policy(mut self, policy: Arc<dyn HostKeyPolicy>) -> Self {
@@ -97,10 +107,13 @@ pub struct SshSession {
 }
 
 impl SshSession {
-    /// Open ONE TCP connection and try each candidate password on it in turn,
+    /// Open ONE TCP connection and try the key, if there is one, and then each
+    /// candidate password on it in turn,
     /// stopping at the first that authenticates. The session carries the
     /// password that worked ([`Self::working_password`]) so the caller can
     /// offer to remember it.
+    ///
+    /// A server may also ask for the key *and* a password.
     ///
     /// Crucially this only ever *connects* once — every password is tried as
     /// an additional auth attempt on the same session (well within SSH's
@@ -110,8 +123,8 @@ impl SshSession {
     /// a plain rejection), we stop and surface that instead of hammering it
     /// again.
     pub async fn connect(opts: SshConnectOptions) -> Result<Self, String> {
-        if opts.passwords.is_empty() {
-            return Err("No password to try".to_string());
+        if opts.passwords.is_empty() && opts.key.is_none() {
+            return Err("No password or key to try".to_string());
         }
         let config = Arc::new(client::Config {
             client_id: russh::SshId::Standard(opts.client_id.into()),
@@ -125,6 +138,37 @@ impl SshSession {
         let mut handle = client::connect(config, (opts.host.as_str(), opts.port), handler)
             .await
             .map_err(|e| format!("Connect to {}:{} failed: {}", opts.host, opts.port, e))?;
+        let mut key_accepted = false;
+        if let Some(key) = &opts.key {
+            let key = Arc::new(key.private());
+            // RSA signatures come in several kinds; SHA-1 ones are refused by
+            // current servers. A server that does not say knows at least SHA-256.
+            let hash = if key.algorithm().is_rsa() {
+                handle
+                    .best_supported_rsa_hash()
+                    .await
+                    .map_err(|e| format!("Authentication failed: {e}"))?
+                    .unwrap_or(Some(HashAlg::Sha256))
+            } else {
+                None
+            };
+            match handle
+                .authenticate_publickey(&opts.username, PrivateKeyWithHashAlg::new(key, hash))
+                .await
+            {
+                Ok(result) if result.success() => {
+                    return Ok(Self {
+                        handle,
+                        working_password: String::new(),
+                    });
+                }
+                Ok(client::AuthResult::Failure {
+                    partial_success, ..
+                }) => key_accepted = partial_success,
+                Ok(client::AuthResult::Success) => {}
+                Err(e) => return Err(format!("Authentication failed: {e}")),
+            }
+        }
         for password in &opts.passwords {
             match handle.authenticate_password(&opts.username, password).await {
                 Ok(result) if result.success() => {
@@ -140,10 +184,16 @@ impl SshSession {
                 Err(e) => return Err(format!("Authentication failed: {}", e)),
             }
         }
-        Err("Credentials rejected by server".to_string())
+        Err(match (&opts.key, opts.passwords.is_empty()) {
+            (Some(_), _) if key_accepted => "The server accepted the key but also wants a password",
+            (Some(_), true) => "The server does not accept this key for this user",
+            (Some(_), false) => "The server accepted neither the key nor the password",
+            (None, _) => "Credentials rejected by server",
+        }
+        .to_string())
     }
 
-    /// The password that authenticated.
+    /// The password that authenticated; empty after a login with a key alone.
     pub fn working_password(&self) -> &str {
         &self.working_password
     }

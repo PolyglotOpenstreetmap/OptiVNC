@@ -1,6 +1,6 @@
 [package]
 name = "optivnc_core"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 license = "MPL-2.0"
 
@@ -20,8 +20,24 @@ des = "0.8"
 flate2 = "1"
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
 sha2 = "0.10"
+# RSA-AES login of RealVNC servers (see `vnc::ra2`).
+aes = "0.9"
+eax = "0.6"
+rand = "0.10"
+rsa = { version = "0.10", features = ["pkcs1v15"] }
+sha1 = "0.11"
+# Login of macOS Screen Sharing (see `vnc::apple_auth`).
+crypto-bigint = { version = "0.7", features = ["alloc"] }
+md-5 = "0.11"
 # TCP keep-alive / user timeout on the VNC socket (see `configure_socket`).
 socket2 = { version = "0.6", features = ["all"] }
+
+# Certificate-free TLS, TigerVNC's default, which rustls leaves out on purpose
+# (see `vnc::anon_tls`). Built from source, so no system library is needed; not
+# on Windows, where that build needs Perl and NASM.
+[target.'cfg(not(windows))'.dependencies]
+openssl = { version = "0.10", features = ["vendored"] }
+tokio-openssl = "0.6"
 
 [dev-dependencies]
 # Independent encoder used only to build fixtures for decoder round-trip tests.

@@ -7,9 +7,11 @@ use tokio::sync::{Mutex, Notify, OwnedMutexGuard, RwLock};
 use tokio::task::JoinHandle;
 use tracing::{debug, error, warn};
 
+use super::apple_auth;
 use super::auth;
 use super::encodings::{self, SUPPORTED_ENCODINGS};
 use super::protocol::*;
+use super::ra2;
 use super::stream::{BoxedStream, VncReader, VncWriter};
 use super::tight_auth;
 use super::vencrypt;
@@ -35,7 +37,7 @@ pub struct VncClient {
     /// by the bridge into the local clipboard so a remote copy can be pasted with
     /// Ctrl+V — egui only emits a Paste event when the local clipboard is non-empty.
     server_clip: Arc<std::sync::Mutex<Option<String>>>,
-    /// True when the session runs inside a VeNCrypt TLS tunnel.
+    /// True when the session is encrypted (VeNCrypt TLS or RSA-AES).
     pub encrypted: bool,
 }
 
@@ -86,7 +88,8 @@ pub enum TlsPolicy {
     /// (other than a changed certificate) reconnect without it. Not the
     /// default: the fallback lets a network attacker force a plaintext session.
     Prefer,
-    /// Encryption or nothing: fail if the server doesn't offer VeNCrypt. The
+    /// Encryption or nothing: fail if the server offers neither VeNCrypt nor
+    /// RSA-AES for the whole session. The
     /// default; pick `Off` or `Prefer` explicitly for servers without TLS.
     #[default]
     Require,
@@ -104,15 +107,30 @@ impl VncClient {
         password: Option<&str>,
         policy: TlsPolicy,
     ) -> Result<Self> {
+        Self::connect_as(host, port, None, password, policy).await
+    }
+
+    /// Like [`Self::connect_with_policy`], for servers that may ask for a
+    /// user name too (RealVNC with system logins).
+    pub async fn connect_as(
+        host: &str,
+        port: u16,
+        username: Option<&str>,
+        password: Option<&str>,
+        policy: TlsPolicy,
+    ) -> Result<Self> {
+        let connect_once = |tls_first, tls_only| {
+            Self::connect_once(host, port, username, password, tls_first, tls_only)
+        };
         match policy {
-            TlsPolicy::Off => Self::connect_once(host, port, password, false, false).await,
-            TlsPolicy::Require => Self::connect_once(host, port, password, true, true).await,
+            TlsPolicy::Off => connect_once(false, false).await,
+            TlsPolicy::Require => connect_once(true, true).await,
             TlsPolicy::Prefer => {
-                match Self::connect_once(host, port, password, true, false).await {
+                match connect_once(true, false).await {
                     // A changed certificate is never downgraded to plaintext.
                     Err(VncError::TlsError(e)) => {
                         warn!("Encrypted connect failed ({e}); retrying without encryption");
-                        Self::connect_once(host, port, password, false, false).await
+                        connect_once(false, false).await
                     }
                     other => other,
                 }
@@ -123,6 +141,7 @@ impl VncClient {
     async fn connect_once(
         host: &str,
         port: u16,
+        username: Option<&str>,
         password: Option<&str>,
         tls_first: bool,
         tls_only: bool,
@@ -168,15 +187,33 @@ impl VncClient {
             let mut types = vec![0u8; num as usize];
             reader.read_exact(&mut types).await?;
             debug!("Security types offered: {types:?}");
-            if tls_only && !types.contains(&SECURITY_VENCRYPT) {
+            // Strongest first; the last two encrypt only the login.
+            let ra2 = [
+                SECURITY_RA2_256,
+                SECURITY_RA2R_256,
+                SECURITY_RA2,
+                SECURITY_RA2R,
+                SECURITY_RA2NE_256,
+                SECURITY_RA2NE,
+            ]
+            .into_iter()
+            .find(|t| types.contains(t));
+            let ra2_session = ra2.filter(|t| ra2::encrypts_session(*t));
+            if tls_only && !types.contains(&SECURITY_VENCRYPT) && ra2_session.is_none() {
                 return Err(VncError::TlsError(
-                    "encryption required but the server does not offer VeNCrypt".into(),
+                    "encryption required but the server offers neither VeNCrypt nor RSA-AES"
+                        .into(),
                 ));
             }
-            if (tls_first || tls_only) && types.contains(&SECURITY_VENCRYPT) {
+            if tls_first && types.contains(&SECURITY_VENCRYPT) {
                 SECURITY_VENCRYPT
+            } else if tls_first && let Some(ra2) = ra2_session {
+                ra2
             } else if types.contains(&SECURITY_NONE) {
                 SECURITY_NONE
+            } else if types.contains(&SECURITY_APPLE) && username.is_some_and(|u| !u.is_empty()) {
+                // Given a user name, log in as that user.
+                SECURITY_APPLE
             } else if types.contains(&SECURITY_VNC_AUTH) {
                 SECURITY_VNC_AUTH
             } else if types.contains(&SECURITY_TIGHT) {
@@ -188,19 +225,25 @@ impl VncClient {
                 // TLS-only servers: negotiate VeNCrypt, then None/VNC-Auth
                 // inside the tunnel — see vencrypt::negotiate.
                 SECURITY_VENCRYPT
+            } else if let Some(ra2) = ra2 {
+                ra2
+            } else if types.contains(&SECURITY_APPLE) {
+                SECURITY_APPLE
             } else {
                 return Err(VncError::UnsupportedSecurity(types[0]));
             }
         } else {
             // 3.3: server dictates as u32 (no VeNCrypt possible)
-            if tls_only {
-                return Err(VncError::TlsError(
-                    "encryption required but the server only speaks RFB 3.3".into(),
-                ));
-            }
             match reader.read_u32().await? {
+                // First, because a server that has blocked this client for a
+                // while says so in 3.3, whatever version it speaks otherwise.
                 0 => {
                     return Err(VncError::AuthFailed(read_reason(&mut reader).await?));
+                }
+                _ if tls_only => {
+                    return Err(VncError::TlsError(
+                        "encryption required but the server only speaks RFB 3.3".into(),
+                    ));
                 }
                 1 => SECURITY_NONE,
                 2 => SECURITY_VNC_AUTH,
@@ -238,14 +281,36 @@ impl VncClient {
             SECURITY_VENCRYPT => {
                 // Only reachable via the 3.7/3.8 list path, so always send the choice.
                 writer.write_u8(SECURITY_VENCRYPT).await?;
-                let negotiated = vencrypt::negotiate(reader, writer, host, port).await?;
+                let has_username = username.is_some_and(|name| !name.is_empty());
+                let negotiated =
+                    vencrypt::negotiate(reader, writer, host, port, has_username).await?;
                 reader = negotiated.reader;
                 writer = negotiated.writer;
                 if vencrypt::subtype_uses_vnc_auth(negotiated.subtype) {
                     auth::vnc_challenge(&mut reader, &mut writer, password.unwrap_or("")).await?;
+                } else if vencrypt::subtype_uses_plain(negotiated.subtype) {
+                    vencrypt::plain_login(&mut writer, username, password.unwrap_or("")).await?;
                 }
             }
-            _ => unreachable!(),
+            SECURITY_APPLE => {
+                writer.write_u8(SECURITY_APPLE).await?;
+                apple_auth::login(&mut reader, &mut writer, username, password.unwrap_or(""))
+                    .await?;
+            }
+            // Only RSA-AES types are left, from the 3.7/3.8 list path.
+            ra2_type => {
+                writer.write_u8(ra2_type).await?;
+                (reader, writer) = ra2::negotiate(
+                    reader,
+                    writer,
+                    host,
+                    port,
+                    ra2_type,
+                    username,
+                    password.unwrap_or(""),
+                )
+                .await?;
+            }
         }
 
         // --- SecurityResult (always in 3.8; in 3.3 only for VNC auth) ---
@@ -262,9 +327,13 @@ impl VncClient {
 
         // ClientInit: request shared session
         writer.write_u8(1).await?;
+        writer.flush().await?;
 
         // ServerInit
         let server_info = read_server_init(&mut reader).await?;
+        if security_type == SECURITY_TIGHT {
+            tight_auth::skip_features(&mut reader).await?;
+        }
         debug!(
             "Server: {}x{} \"{}\"",
             server_info.width, server_info.height, server_info.name
@@ -280,7 +349,7 @@ impl VncClient {
             writer,
             server_info,
             fmt,
-            security_type == SECURITY_VENCRYPT,
+            security_type == SECURITY_VENCRYPT || ra2::encrypts_session(security_type),
         ))
     }
 
@@ -402,6 +471,7 @@ impl VncClient {
                 buf.extend_from_slice(&(bytes.len() as u32).to_be_bytes());
                 buf.extend_from_slice(&bytes);
                 w.write_all(&buf).await?;
+                w.flush().await?;
                 Ok(())
             })
             .await
@@ -576,6 +646,7 @@ impl InputHandle {
             buf[1] = down as u8;
             buf[4..8].copy_from_slice(&keysym.to_be_bytes());
             w.write_all(&buf).await?;
+            w.flush().await?;
             Ok(())
         })
         .await
@@ -589,6 +660,7 @@ impl InputHandle {
             buf[2..4].copy_from_slice(&x.to_be_bytes());
             buf[4..6].copy_from_slice(&y.to_be_bytes());
             w.write_all(&buf).await?;
+            w.flush().await?;
             Ok(())
         })
         .await
@@ -626,6 +698,7 @@ impl KeepaliveHandle {
                 buf[6..8].copy_from_slice(&width.to_be_bytes());
                 buf[8..10].copy_from_slice(&height.to_be_bytes());
                 w.write_all(&buf).await?;
+                w.flush().await?;
                 Ok(())
             })
             .await
@@ -664,6 +737,87 @@ mod version_tests {
         assert!(!speaks_rfb_38("RFB 003.003\n"));
         assert!(!speaks_rfb_38("RFB 003.006\n"));
         assert!(!speaks_rfb_38("garbage\n"));
+    }
+
+    /// As TightVNC does it: an authentication method we do not know comes
+    /// first, and a list of features follows the server's description.
+    #[tokio::test]
+    async fn a_tight_login_reaches_the_screen() {
+        use super::{TlsPolicy, VncClient};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let capability = |code: u32| [&code.to_be_bytes()[..], b"TGHTFEATURES"].concat();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            let (mut s, _) = listener.accept().await.unwrap();
+            s.write_all(b"RFB 003.008\n").await.unwrap();
+            let mut version = [0; 12];
+            s.read_exact(&mut version).await.unwrap();
+            s.write_all(&[1, 16]).await.unwrap();
+            assert_eq!(s.read_u8().await.unwrap(), 16);
+            // No tunnels; two ways to log in.
+            s.write_all(&[0, 0, 0, 0, 0, 0, 0, 2]).await.unwrap();
+            s.write_all(&capability(1133)).await.unwrap();
+            s.write_all(&capability(2)).await.unwrap();
+            assert_eq!(s.read_u32().await.unwrap(), 2);
+            s.write_all(&[7; 16]).await.unwrap(); // challenge
+            let mut answer = [0; 16];
+            s.read_exact(&mut answer).await.unwrap();
+            s.write_all(&[0; 4]).await.unwrap(); // accepted
+            assert_eq!(s.read_u8().await.unwrap(), 1);
+            // 2x1 pixels, a pixel format, and the name "pc".
+            s.write_all(&[0, 2, 0, 1]).await.unwrap();
+            s.write_all(&[32, 24, 0, 1, 0, 255, 0, 255, 0, 255, 16, 8, 0, 0, 0, 0])
+                .await
+                .unwrap();
+            s.write_all(b"\0\0\0\x02pc").await.unwrap();
+            // One server message, two client messages, one encoding.
+            s.write_all(&[0, 1, 0, 2, 0, 1, 0, 0]).await.unwrap();
+            for code in [100, 101, 102, 7] {
+                s.write_all(&capability(code)).await.unwrap();
+            }
+            // An update with one raw rectangle.
+            s.write_all(&[0, 0, 0, 1, 0, 0, 0, 0, 0, 2, 0, 1, 0, 0, 0, 0])
+                .await
+                .unwrap();
+            s.write_all(&[9; 8]).await.unwrap();
+            s
+        });
+        let client = VncClient::connect_as(
+            "127.0.0.1",
+            port,
+            None,
+            Some("secret"),
+            TlsPolicy::Prefer,
+        )
+        .await
+        .unwrap();
+        client.wait_for_update_after(0, 2_000).await.unwrap();
+        assert!(!client.encrypted);
+        drop(server.await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn a_refusal_is_reported_even_when_encryption_is_required() {
+        use super::{TlsPolicy, VncClient, VncError};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let (mut s, _) = listener.accept().await.unwrap();
+            // What RealVNC and TigerVNC send to a client they have blocked.
+            s.write_all(b"RFB 003.003\n\0\0\0\0\0\0\0\x1aToo many security failures")
+                .await
+                .unwrap();
+            let _ = s.read_to_end(&mut Vec::new()).await;
+        });
+        let refused =
+            VncClient::connect_with_policy("127.0.0.1", port, None, TlsPolicy::Require).await;
+        assert!(
+            matches!(refused, Err(VncError::AuthFailed(m)) if m == "Too many security failures")
+        );
     }
 }
 
@@ -732,6 +886,7 @@ async fn send_set_pixel_format(writer: &mut VncWriter, fmt: &PixelFormat) -> Res
     buf.put_u8(fmt.blue_shift);
     buf.put_bytes(0, 3);
     writer.write_all(&buf).await?;
+    writer.flush().await?;
     Ok(())
 }
 
@@ -744,6 +899,7 @@ async fn send_set_encodings(writer: &mut VncWriter, encodings: &[i32]) -> Result
         buf.put_i32(enc);
     }
     writer.write_all(&buf).await?;
+    writer.flush().await?;
     Ok(())
 }
 
@@ -763,6 +919,7 @@ async fn send_fb_update_request(
     buf[6..8].copy_from_slice(&w.to_be_bytes());
     buf[8..10].copy_from_slice(&h.to_be_bytes());
     writer.write_all(&buf).await?;
+    writer.flush().await?;
     Ok(())
 }
 
@@ -957,4 +1114,55 @@ async fn handle_fb_update(
     updates.bump();
     notify.notify_one();
     Ok(())
+}
+
+#[cfg(test)]
+mod live_tests {
+    use super::*;
+
+    /// Log in to real servers and fetch the screen; each must also refuse a
+    /// wrong password. `OPTIVNC_SERVERS` holds lines of
+    /// `host port user password policy encrypted`, with `-` for no user or no
+    /// password, and `true` or `false` for whether the session must be encrypted.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "needs running servers"]
+    async fn servers() {
+        let list = std::env::var("OPTIVNC_SERVERS").unwrap();
+        let mut failed = 0;
+        for line in list.lines().filter(|line| !line.trim().is_empty()) {
+            let part: Vec<&str> = line.split_whitespace().collect();
+            let given = |text: &'static str| (text != "-").then_some(text);
+            let user = given(part[2].to_string().leak());
+            let password = given(part[3].to_string().leak());
+            let policy = match part[4] {
+                "require" => TlsPolicy::Require,
+                "prefer" => TlsPolicy::Prefer,
+                _ => TlsPolicy::Off,
+            };
+            let port = part[1].parse().unwrap();
+            let connect = |password| VncClient::connect_as(part[0], port, user, password, policy);
+            let good = async {
+                let client = connect(password).await?;
+                client.request_update(false).await?;
+                client.wait_for_update_after(0, 10_000).await?;
+                Ok::<_, VncError>(client.encrypted)
+            }
+            .await;
+            let bad = match password {
+                Some(_) => matches!(connect(Some("wrong")).await, Err(VncError::AuthFailed(_))),
+                None => true,
+            };
+            let ok = bad && matches!(good, Ok(encrypted) if encrypted.to_string() == part[5]);
+            // Not the whole line: it holds the password.
+            println!(
+                "{} {}:{port} user {} {}: {good:?}, refuses: {bad}",
+                if ok { "ok  " } else { "FAIL" },
+                part[0],
+                part[2],
+                part[4],
+            );
+            failed += u32::from(!ok);
+        }
+        assert_eq!(failed, 0);
+    }
 }

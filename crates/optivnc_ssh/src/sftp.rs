@@ -4,9 +4,9 @@ use std::path::{Path, PathBuf};
 use cap_std::{ambient_authority, fs::Dir};
 use russh_sftp::client::SftpSession;
 use russh_sftp::protocol::OpenFlags;
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncSeekExt, AsyncWriteExt, SeekFrom};
 
-use super::{SshConnectOptions, SshSession};
+use super::{SshConnectOptions, SshKey, SshSession};
 
 /// One directory entry as reported by the server.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -245,7 +245,122 @@ fn download_parent(path: &Path) -> &Path {
         .unwrap_or_else(|| Path::new("."))
 }
 
+/// Where OpenSSH looks for a user's keys, relative to the home folder SFTP
+/// starts in.
+const SSH_FOLDER: &str = ".ssh";
+const AUTHORIZED_KEYS: &str = ".ssh/authorized_keys";
+
+/// The key in a line of `authorized_keys`, without its type, options and
+/// comment.
+fn authorized_key(line: &str) -> Option<&str> {
+    let is_type = |word: &str| {
+        ["ssh-", "ecdsa-", "sk-"]
+            .iter()
+            .any(|start| word.starts_with(start))
+    };
+    let mut line = line.trim();
+    if line.starts_with('#') {
+        return None;
+    }
+    if !is_type(line) {
+        // Options end at the first space outside quotes.
+        let (mut quoted, mut escaped) = (false, false);
+        let end = line.find(|c: char| {
+            let ends = c.is_whitespace() && !quoted;
+            quoted ^= c == '"' && !escaped;
+            escaped = c == '\\' && !escaped;
+            ends
+        })?;
+        line = line[end..].trim_start();
+    }
+    let mut words = line.split_whitespace();
+    words.next().filter(|word| is_type(word))?;
+    words.next()
+}
+
 impl Sftp {
+    /// Allow `key` to log in to this account by adding it to
+    /// `authorized_keys`. Keys already there are kept. Returns whether the
+    /// key had to be added.
+    ///
+    /// The server may read its keys from elsewhere, so log in with the key to
+    /// find out whether it works.
+    pub async fn install_key(&self, key: &SshKey) -> Result<bool, String> {
+        let line = key.public_line()?;
+        let blob = line.split(' ').nth(1).unwrap_or(&line);
+        let error = |e| format!("Cannot install the key in {AUTHORIZED_KEYS}: {e}");
+        let exists = |path| async move { self.inner.try_exists(path).await.map_err(error) };
+
+        if !exists(SSH_FOLDER).await? {
+            self.inner.create_dir(SSH_FOLDER).await.map_err(error)?;
+            self.set_mode(SSH_FOLDER, 0o700).await.map_err(error)?;
+        }
+        let created = !exists(AUTHORIZED_KEYS).await?;
+        let before = if created {
+            Vec::new()
+        } else {
+            self.inner.read(AUTHORIZED_KEYS).await.map_err(error)?
+        };
+        let holds_key = |file: &[u8]| {
+            String::from_utf8_lossy(file)
+                .lines()
+                .any(|l| authorized_key(l) == Some(blob))
+        };
+        let present = holds_key(&before);
+        if !present {
+            // Only append: whatever goes wrong, the keys already there stay as
+            // they are, also those another connection adds meanwhile. The
+            // position is for servers that ignore the flag.
+            let mut file = self
+                .inner
+                .open_with_flags(AUTHORIZED_KEYS, OpenFlags::CREATE | OpenFlags::WRITE | OpenFlags::APPEND)
+                .await
+                .map_err(error)?;
+            if created {
+                self.set_mode(AUTHORIZED_KEYS, 0o600).await.map_err(error)?;
+            }
+            let gap = if before.is_empty() || before.ends_with(b"\n") {
+                ""
+            } else {
+                "\n"
+            };
+            let added = format!("{gap}{line}\n");
+            let written = async {
+                file.seek(SeekFrom::Start(before.len() as u64)).await?;
+                file.write_all(added.as_bytes()).await?;
+                file.flush().await?;
+                file.shutdown().await
+            };
+            written
+                .await
+                .map_err(|e| format!("Cannot write {AUTHORIZED_KEYS}: {e}"))?;
+            let after = self.inner.read(AUTHORIZED_KEYS).await.map_err(error)?;
+            if !after.starts_with(&before) || !holds_key(&after) {
+                return Err(format!(
+                    "{AUTHORIZED_KEYS} is not as expected after adding the key. Check the file"
+                ));
+            }
+        }
+        // OpenSSH ignores the file if others may change it.
+        for path in [SSH_FOLDER, AUTHORIZED_KEYS] {
+            let mode = self.inner.metadata(path).await.map_err(error)?.permissions;
+            if let Some(mode) = mode.filter(|mode| mode & 0o022 != 0) {
+                self.set_mode(path, mode & 0o7755).await.map_err(error)?;
+            }
+        }
+        Ok(!present)
+    }
+
+    async fn set_mode(
+        &self,
+        path: &str,
+        mode: u32,
+    ) -> Result<(), russh_sftp::client::error::Error> {
+        let mut attributes = russh_sftp::protocol::FileAttributes::empty();
+        attributes.permissions = Some(mode);
+        self.inner.set_metadata(path, attributes).await
+    }
+
     /// List a directory: directories first, then names case-insensitively.
     /// Everything the server reports is returned (no filtering).
     pub async fn list_dir(&self, path: &str) -> Result<Vec<SftpEntry>, String> {
@@ -332,7 +447,8 @@ impl Sftp {
             let attrs = russh_sftp::protocol::FileAttributes {
                 mtime,
                 atime,
-                ..Default::default()
+                // Not `default()`: that one also sets the size to 0.
+                ..russh_sftp::protocol::FileAttributes::empty()
             };
             let _ = file.set_metadata(attrs).await;
         }
@@ -651,5 +767,22 @@ mod tests {
         assert_eq!(a, Some(1_600_000_000));
         set_local_file_times(&f, None, None); // no-op
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn finds_the_key_in_authorized_keys() {
+        let key = authorized_key;
+        assert_eq!(key("ssh-ed25519 AAAA me@home"), Some("AAAA"));
+        assert_eq!(key("  ecdsa-sha2-nistp256 BBBB"), Some("BBBB"));
+        assert_eq!(key("no-pty ssh-rsa CCCC"), Some("CCCC"));
+        assert_eq!(
+            key(r#"command="echo \"ssh-rsa XXXX\" y",no-pty ssh-rsa CCCC c"#),
+            Some("CCCC")
+        );
+        // Not a key, or another key that only mentions ours.
+        assert_eq!(key("ssh-ed25519 AAAA replaced-by DDDD"), Some("AAAA"));
+        assert_eq!(key("# ssh-ed25519 AAAA"), None);
+        assert_eq!(key("nonsense AAAA"), None);
+        assert_eq!(key(""), None);
     }
 }

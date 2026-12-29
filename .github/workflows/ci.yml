@@ -70,6 +70,12 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y pkg-config libdbus-1-dev libxkbcommon-dev
       - name: Test
         run: cargo test --workspace --all-features --target ${{ matrix.target }}
+      - name: Test against OpenSSH
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get install -y openssh-server
+          sudo mkdir -p /run/sshd
+          cargo test -p optivnc_ssh --target ${{ matrix.target }} --test key_login -- --ignored installs_a_key_over_sftp
       - name: Build release
         run: cargo build --release --bin optivnc --target ${{ matrix.target }}
       - uses: actions/upload-artifact@v4
@@ -163,6 +169,10 @@ jobs:
           channel: stable
           cache: true
       - name: Build the Rust static library
+        env:
+          # As in the Xcode project. Rust's older default lacks a system
+          # function that OpenSSL uses.
+          IPHONEOS_DEPLOYMENT_TARGET: "15.0"
         run: |
           cargo build --release -p optivnc_ffi --target aarch64-apple-ios
           mkdir -p mobile/ios/RustLibraries/device

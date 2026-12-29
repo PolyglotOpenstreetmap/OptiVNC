@@ -34,6 +34,22 @@ fn check_capability_count(count: u32, what: &str) -> Result<()> {
     Ok(())
 }
 
+/// Read past the messages and encodings the server supports, which follow its
+/// ServerInit after a Tight login. We use none that need announcing.
+pub async fn skip_features(reader: &mut (impl AsyncRead + Unpin)) -> Result<()> {
+    let mut total = 0;
+    for what in ["server message", "client message", "encoding"] {
+        let count = u32::from(reader.read_u16().await?);
+        check_capability_count(count, what)?;
+        total += count;
+    }
+    reader.read_u16().await?; // padding
+    for _ in 0..total {
+        read_capability(reader).await?;
+    }
+    Ok(())
+}
+
 /// Negotiate the Tight tunnel + authentication capability lists. Returns the
 /// chosen authentication type's code (matching core RFB security type
 /// values: 1 = None, 2 = VNC Authentication) so the caller can continue with
