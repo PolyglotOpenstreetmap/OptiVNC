@@ -8,7 +8,7 @@ pub enum VncError {
     Protocol(String),
     #[error("Authentication failed: {0}")]
     AuthFailed(String),
-    #[error("The server only offers login types OptiVNC does not support (first: {0})")]
+    #[error("{}", unsupported_message(*.0))]
     UnsupportedSecurity(u8),
     #[error("Unsupported encoding: {0}")]
     UnsupportedEncoding(i32),
@@ -33,6 +33,20 @@ pub enum VncError {
     Timeout(String),
 }
 
+/// RealVNC offers its own, unpublished type 192 next to the others, and alone
+/// for 256-bit encryption (AlwaysMaximum) and for two logins in a row.
+fn unsupported_message(security_type: u8) -> String {
+    if security_type == 192 {
+        "The server only offers a login that works with RealVNC's own viewer. In its settings, \
+         choose an encryption other than AlwaysMaximum and a single authentication method"
+            .into()
+    } else {
+        format!(
+            "The server only offers login types OptiVNC does not support (first: {security_type})"
+        )
+    }
+}
+
 fn certificate_message(target: &str, stored: &str, presented: &str) -> String {
     if stored == crate::vnc::STORE_UNAVAILABLE {
         format!(
@@ -45,3 +59,22 @@ fn certificate_message(target: &str, stored: &str, presented: &str) -> String {
 }
 
 pub type Result<T> = std::result::Result<T, VncError>;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_realvnc_only_login_says_what_to_change() {
+        assert!(
+            VncError::UnsupportedSecurity(192)
+                .to_string()
+                .contains("AlwaysMaximum")
+        );
+        assert!(
+            VncError::UnsupportedSecurity(77)
+                .to_string()
+                .contains("(first: 77)")
+        );
+    }
+}

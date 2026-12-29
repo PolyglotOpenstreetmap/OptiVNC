@@ -42,6 +42,7 @@ const PROOF_WAIT: std::time::Duration = std::time::Duration::from_millis(500);
 const TAG_LEN: usize = 16;
 
 /// The credentials the server asks for after the key exchange.
+const SUBTYPE_NONE: u8 = 0;
 const SUBTYPE_USER_PASSWORD: u8 = 1;
 const SUBTYPE_PASSWORD: u8 = 2;
 
@@ -237,22 +238,26 @@ pub async fn negotiate(
     pin.remember()?;
 
     let user = match sealed.read_u8().await? {
+        // RealVNC with its password protection turned off.
+        SUBTYPE_NONE => None,
         SUBTYPE_USER_PASSWORD => match username {
-            Some(name) if !name.is_empty() => name,
+            Some(name) if !name.is_empty() => Some(name),
             _ => return Err(VncError::AuthFailed("a user name is required".into())),
         },
-        SUBTYPE_PASSWORD => "",
+        SUBTYPE_PASSWORD => Some(""),
         other => return Err(protocol(format!("unknown RA2 login {other}"))),
     };
-    let mut login = Vec::with_capacity(2 + user.len() + password.len());
-    for (what, text) in [("user name", user), ("password", password)] {
-        let len = u8::try_from(text.len())
-            .map_err(|_| VncError::AuthFailed(format!("the {what} is too long")))?;
-        login.push(len);
-        login.extend_from_slice(text.as_bytes());
+    if let Some(user) = user {
+        let mut login = Vec::with_capacity(2 + user.len() + password.len());
+        for (what, text) in [("user name", user), ("password", password)] {
+            let len = u8::try_from(text.len())
+                .map_err(|_| VncError::AuthFailed(format!("the {what} is too long")))?;
+            login.push(len);
+            login.extend_from_slice(text.as_bytes());
+        }
+        sealed.write_all(&login).await?;
+        sealed.flush().await?;
     }
-    sealed.write_all(&login).await?;
-    sealed.flush().await?;
     if variant.two_step {
         sealed.change_keys(variant).await?;
     }
@@ -488,6 +493,7 @@ mod tests {
         mut stream: BoxedStream,
         key: PrivateKey,
         security_type: u8,
+        subtype: u8,
     ) -> Result<(Vec<u8>, BoxedStream)> {
         let variant = Variant::of(security_type).unwrap();
         let server_raw = encode_key(key.as_ref());
@@ -507,10 +513,11 @@ mod tests {
         let mut proof = vec![0; variant.hash(&[]).len()];
         sealed.read_exact(&mut proof).await?;
         assert_eq!(proof, variant.hash(&[&client_raw, &server_raw]));
-        sealed.write_u8(SUBTYPE_USER_PASSWORD).await?;
+        sealed.write_u8(subtype).await?;
         sealed.flush().await?;
         let mut login = Vec::new();
-        for _ in 0..2 {
+        let texts = if subtype == SUBTYPE_NONE { 0 } else { 2 };
+        for _ in 0..texts {
             let len = sealed.read_u8().await?;
             let mut text = vec![0; len as usize];
             sealed.read_exact(&mut text).await?;
@@ -540,11 +547,24 @@ mod tests {
         Result<(VncReader, VncWriter)>,
         Result<(Vec<u8>, BoxedStream)>,
     ) {
+        exchange_as(host, key, security_type, SUBTYPE_USER_PASSWORD, user).await
+    }
+
+    async fn exchange_as(
+        host: &str,
+        key: &PrivateKey,
+        security_type: u8,
+        subtype: u8,
+        user: Option<&str>,
+    ) -> (
+        Result<(VncReader, VncWriter)>,
+        Result<(Vec<u8>, BoxedStream)>,
+    ) {
         let (a, b) = tokio::io::duplex(1 << 16);
         let (r, w) = tokio::io::split(Box::new(a) as BoxedStream);
         tokio::join!(
             negotiate(r, w, host, 5900, security_type, user, "pass"),
-            serve(Box::new(b), key.clone(), security_type)
+            serve(Box::new(b), key.clone(), security_type, subtype)
         )
     }
 
@@ -573,6 +593,26 @@ mod tests {
                 r.read_exact(&mut back).await.unwrap();
             });
             assert_eq!(back, sent);
+        }
+    }
+
+    /// RealVNC with `Authentication=None` still encrypts, and asks for nothing.
+    #[tokio::test]
+    async fn a_server_without_a_password_is_sent_none() {
+        let _g = vencrypt::test_store();
+        for security_type in [5, 6, 13, 129, 130, 133] {
+            let host = format!("ra2-none-{security_type}.example");
+            let (client, server) =
+                exchange_as(&host, &key(), security_type, SUBTYPE_NONE, None).await;
+            let (mut r, _w) = client.unwrap();
+            let (login, mut server) = server.unwrap();
+            assert!(login.is_empty());
+            // The server's result is the next thing read, with nothing sent before.
+            server.write_all(b"done").await.unwrap();
+            server.flush().await.unwrap();
+            let mut result = [0; 4];
+            r.read_exact(&mut result).await.unwrap();
+            assert_eq!(&result, b"done");
         }
     }
 

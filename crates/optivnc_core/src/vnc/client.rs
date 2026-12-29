@@ -252,6 +252,10 @@ impl VncClient {
                 Ordering::Relaxed,
             );
             let vencrypt = use_vencrypt && types.contains(&SECURITY_VENCRYPT);
+            // RealVNC's own login alone: no encryption setting helps here.
+            if types.iter().all(|t| *t == 192) {
+                return Err(VncError::UnsupportedSecurity(192));
+            }
             if tls_only && !vencrypt && ra2_session.is_none() {
                 return Err(VncError::TlsError(
                     "encryption required but the server offers neither VeNCrypt nor RSA-AES"
@@ -1349,6 +1353,27 @@ mod scripted_tests {
 
     async fn connect(port: u16, policy: TlsPolicy) -> Result<VncClient> {
         VncClient::connect_as("127.0.0.1", port, None, Some("x"), policy).await
+    }
+
+    #[tokio::test]
+    async fn a_realvnc_only_login_is_not_blamed_on_encryption() {
+        for policy in [TlsPolicy::Require, TlsPolicy::Prefer, TlsPolicy::Off] {
+            let (listener, port) = listen().await;
+            let server = tokio::spawn(async move {
+                let (mut s, _) = listener.accept().await.unwrap();
+                s.write_all(b"RFB 003.008\n").await.unwrap();
+                s.read_exact(&mut [0; 12]).await.unwrap();
+                s.write_all(&[1, 192]).await.unwrap();
+                // Until the client hangs up, without having picked anything.
+                assert!(s.read_u8().await.is_err());
+            });
+            let refused = connect(port, policy).await.err();
+            assert!(
+                matches!(refused, Some(VncError::UnsupportedSecurity(192))),
+                "{refused:?}"
+            );
+            server.await.unwrap();
+        }
     }
 
     /// As TigerVNC does it: every full request is answered with the size
