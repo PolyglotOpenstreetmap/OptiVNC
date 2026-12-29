@@ -124,6 +124,8 @@ from the repository root and copy it to the path used by the Xcode runner:
 
 ```sh
 rustup target add aarch64-apple-ios
+# The iOS version of the Xcode project; OpenSSL does not link for Rust's older default.
+export IPHONEOS_DEPLOYMENT_TARGET=15.0
 nice cargo build --release -p optivnc_ffi --target aarch64-apple-ios
 mkdir -p mobile/ios/RustLibraries/device
 cp target/aarch64-apple-ios/release/liboptivnc_ffi.a mobile/ios/RustLibraries/device/

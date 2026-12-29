@@ -169,6 +169,10 @@ jobs:
           channel: stable
           cache: true
       - name: Build the Rust static library
+        env:
+          # As in the Xcode project. Rust's older default lacks a system
+          # function that OpenSSL uses.
+          IPHONEOS_DEPLOYMENT_TARGET: "15.0"
         run: |
           cargo build --release -p optivnc_ffi --target aarch64-apple-ios
           mkdir -p mobile/ios/RustLibraries/device
