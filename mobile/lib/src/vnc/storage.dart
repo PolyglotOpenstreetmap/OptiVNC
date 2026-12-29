@@ -86,7 +86,12 @@ class VncStorage {
   Future<List<VncHost>> readHosts() async {
     final json = await _store.read(key: _hosts);
     if (json == null) return [];
-    final list = jsonDecode(json);
+    final Object? list;
+    try {
+      list = jsonDecode(json);
+    } on FormatException {
+      return []; // Damaged for good, unlike a read that fails.
+    }
     if (list is! List) return [];
     return [for (final item in list) ?VncHost.fromJson(item)];
   }

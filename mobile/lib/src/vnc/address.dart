@@ -20,6 +20,8 @@ VncAddress? parseVncLink(String link) {
     host = Uri.decodeComponent(address.host).trim();
   } on ArgumentError {
     return null;
+  } on FormatException {
+    return null; // not UTF-8
   }
   return host.isEmpty ? null : (host: host, port: address.port);
 }
