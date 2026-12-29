@@ -3,6 +3,7 @@ import 'dart:convert';
 // ignore: deprecated_member_use
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:optivnc_mobile/src/home.dart';
 import 'package:optivnc_mobile/src/rust/api.dart';
 import 'package:optivnc_mobile/src/rust/frb_generated.dart';
 import 'package:optivnc_mobile/src/vnc/address.dart';
@@ -135,6 +136,20 @@ void main() {
     await t.pumpAndSettle();
     expect(find.byType(VncViewer), findsNothing);
     expect(session.sent, ['disconnect']);
+  });
+
+  testWidgets('an unusable link is reported on the SFTP tab too', (t) async {
+    Store({});
+    await t.pumpWidget(const MaterialApp(home: Home()));
+    await t.pumpAndSettle();
+    await t.tap(find.text('SFTP'));
+    await t.pumpAndSettle();
+    await sendLink('vnc://');
+    await t.pumpAndSettle();
+    expect(
+      find.textContaining('no usable address').hitTestable(),
+      findsOneWidget,
+    );
   });
 
   testWidgets('a damaged list of servers does not stop saving', (t) async {

@@ -47,8 +47,8 @@ clipboard. You can still zoom, and move the view with one finger. Hold
 **Hold to unlock** to send input again; a tap is not enough. The app remembers
 the choice for each server.
 
-When you return to the app, **Updating the picture…** shows until a new
-picture has arrived. Touches and keys are not sent before that, as they would
+When you return to the app, **Updating the picture…** shows until a whole
+new picture has arrived. Touches and keys are not sent before that, as they would
 act on something you cannot see yet.
 
 On Android the app opens `vnc://host[:port]` links. It connects at once to

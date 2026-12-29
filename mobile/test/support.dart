@@ -149,8 +149,14 @@ class FakeVnc implements VncSession {
   int acks = 0;
   int refreshes = 0;
 
-  void frame() => events.add(
-    SessionEvent.frame(width: 400, height: 274, rgba: Uint8List(400 * 274 * 4)),
+  /// The number of the last refresh this frame answers in full.
+  void frame({int refreshed = 0}) => events.add(
+    SessionEvent.frame(
+      width: 400,
+      height: 274,
+      rgba: Uint8List(400 * 274 * 4),
+      refreshed: refreshed,
+    ),
   );
 
   @override
@@ -164,7 +170,7 @@ class FakeVnc implements VncSession {
   @override
   void dispose() {}
   @override
-  Future<void> requestFullRefresh() async => refreshes++;
+  Future<int> requestFullRefresh() async => ++refreshes;
   @override
   Future<void> pointerMove({required int x, required int y}) async {}
   @override

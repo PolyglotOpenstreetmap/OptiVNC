@@ -19,21 +19,29 @@ final _privateConstructorUsedError = UnsupportedError(
 mixin _$SessionEvent {
   @optionalTypeArgs
   TResult when<TResult extends Object?>({
-    required TResult Function(int width, int height, Uint8List rgba) frame,
+    required TResult Function(
+      int width,
+      int height,
+      Uint8List rgba,
+      int refreshed,
+    )
+    frame,
     required TResult Function(String text) clipboard,
     required TResult Function() heartbeat,
     required TResult Function(VncFfiError? error) closed,
   }) => throw _privateConstructorUsedError;
   @optionalTypeArgs
   TResult? whenOrNull<TResult extends Object?>({
-    TResult? Function(int width, int height, Uint8List rgba)? frame,
+    TResult? Function(int width, int height, Uint8List rgba, int refreshed)?
+    frame,
     TResult? Function(String text)? clipboard,
     TResult? Function()? heartbeat,
     TResult? Function(VncFfiError? error)? closed,
   }) => throw _privateConstructorUsedError;
   @optionalTypeArgs
   TResult maybeWhen<TResult extends Object?>({
-    TResult Function(int width, int height, Uint8List rgba)? frame,
+    TResult Function(int width, int height, Uint8List rgba, int refreshed)?
+    frame,
     TResult Function(String text)? clipboard,
     TResult Function()? heartbeat,
     TResult Function(VncFfiError? error)? closed,
@@ -92,7 +100,7 @@ abstract class _$$SessionEvent_FrameImplCopyWith<$Res> {
     $Res Function(_$SessionEvent_FrameImpl) then,
   ) = __$$SessionEvent_FrameImplCopyWithImpl<$Res>;
   @useResult
-  $Res call({int width, int height, Uint8List rgba});
+  $Res call({int width, int height, Uint8List rgba, int refreshed});
 }
 
 /// @nodoc
@@ -112,6 +120,7 @@ class __$$SessionEvent_FrameImplCopyWithImpl<$Res>
     Object? width = null,
     Object? height = null,
     Object? rgba = null,
+    Object? refreshed = null,
   }) {
     return _then(
       _$SessionEvent_FrameImpl(
@@ -127,6 +136,10 @@ class __$$SessionEvent_FrameImplCopyWithImpl<$Res>
             ? _value.rgba
             : rgba // ignore: cast_nullable_to_non_nullable
                   as Uint8List,
+        refreshed: null == refreshed
+            ? _value.refreshed
+            : refreshed // ignore: cast_nullable_to_non_nullable
+                  as int,
       ),
     );
   }
@@ -139,6 +152,7 @@ class _$SessionEvent_FrameImpl extends SessionEvent_Frame {
     required this.width,
     required this.height,
     required this.rgba,
+    required this.refreshed,
   }) : super._();
 
   @override
@@ -148,9 +162,14 @@ class _$SessionEvent_FrameImpl extends SessionEvent_Frame {
   @override
   final Uint8List rgba;
 
+  /// The last `request_full_refresh` this frame has the whole answer
+  /// to, 0 before the first.
+  @override
+  final int refreshed;
+
   @override
   String toString() {
-    return 'SessionEvent.frame(width: $width, height: $height, rgba: $rgba)';
+    return 'SessionEvent.frame(width: $width, height: $height, rgba: $rgba, refreshed: $refreshed)';
   }
 
   @override
@@ -160,7 +179,9 @@ class _$SessionEvent_FrameImpl extends SessionEvent_Frame {
             other is _$SessionEvent_FrameImpl &&
             (identical(other.width, width) || other.width == width) &&
             (identical(other.height, height) || other.height == height) &&
-            const DeepCollectionEquality().equals(other.rgba, rgba));
+            const DeepCollectionEquality().equals(other.rgba, rgba) &&
+            (identical(other.refreshed, refreshed) ||
+                other.refreshed == refreshed));
   }
 
   @override
@@ -169,6 +190,7 @@ class _$SessionEvent_FrameImpl extends SessionEvent_Frame {
     width,
     height,
     const DeepCollectionEquality().hash(rgba),
+    refreshed,
   );
 
   /// Create a copy of SessionEvent
@@ -185,36 +207,44 @@ class _$SessionEvent_FrameImpl extends SessionEvent_Frame {
   @override
   @optionalTypeArgs
   TResult when<TResult extends Object?>({
-    required TResult Function(int width, int height, Uint8List rgba) frame,
+    required TResult Function(
+      int width,
+      int height,
+      Uint8List rgba,
+      int refreshed,
+    )
+    frame,
     required TResult Function(String text) clipboard,
     required TResult Function() heartbeat,
     required TResult Function(VncFfiError? error) closed,
   }) {
-    return frame(width, height, rgba);
+    return frame(width, height, rgba, refreshed);
   }
 
   @override
   @optionalTypeArgs
   TResult? whenOrNull<TResult extends Object?>({
-    TResult? Function(int width, int height, Uint8List rgba)? frame,
+    TResult? Function(int width, int height, Uint8List rgba, int refreshed)?
+    frame,
     TResult? Function(String text)? clipboard,
     TResult? Function()? heartbeat,
     TResult? Function(VncFfiError? error)? closed,
   }) {
-    return frame?.call(width, height, rgba);
+    return frame?.call(width, height, rgba, refreshed);
   }
 
   @override
   @optionalTypeArgs
   TResult maybeWhen<TResult extends Object?>({
-    TResult Function(int width, int height, Uint8List rgba)? frame,
+    TResult Function(int width, int height, Uint8List rgba, int refreshed)?
+    frame,
     TResult Function(String text)? clipboard,
     TResult Function()? heartbeat,
     TResult Function(VncFfiError? error)? closed,
     required TResult orElse(),
   }) {
     if (frame != null) {
-      return frame(width, height, rgba);
+      return frame(width, height, rgba, refreshed);
     }
     return orElse();
   }
@@ -262,12 +292,17 @@ abstract class SessionEvent_Frame extends SessionEvent {
     required int width,
     required int height,
     required Uint8List rgba,
+    required int refreshed,
   }) = _$SessionEvent_FrameImpl;
   const SessionEvent_Frame._() : super._();
 
   int get width;
   int get height;
   Uint8List get rgba;
+
+  /// The last `request_full_refresh` this frame has the whole answer
+  /// to, 0 before the first.
+  int get refreshed;
 
   /// Create a copy of SessionEvent
   /// with the given fields replaced by the non-null parameter values.
@@ -350,7 +385,13 @@ class _$SessionEvent_ClipboardImpl extends SessionEvent_Clipboard {
   @override
   @optionalTypeArgs
   TResult when<TResult extends Object?>({
-    required TResult Function(int width, int height, Uint8List rgba) frame,
+    required TResult Function(
+      int width,
+      int height,
+      Uint8List rgba,
+      int refreshed,
+    )
+    frame,
     required TResult Function(String text) clipboard,
     required TResult Function() heartbeat,
     required TResult Function(VncFfiError? error) closed,
@@ -361,7 +402,8 @@ class _$SessionEvent_ClipboardImpl extends SessionEvent_Clipboard {
   @override
   @optionalTypeArgs
   TResult? whenOrNull<TResult extends Object?>({
-    TResult? Function(int width, int height, Uint8List rgba)? frame,
+    TResult? Function(int width, int height, Uint8List rgba, int refreshed)?
+    frame,
     TResult? Function(String text)? clipboard,
     TResult? Function()? heartbeat,
     TResult? Function(VncFfiError? error)? closed,
@@ -372,7 +414,8 @@ class _$SessionEvent_ClipboardImpl extends SessionEvent_Clipboard {
   @override
   @optionalTypeArgs
   TResult maybeWhen<TResult extends Object?>({
-    TResult Function(int width, int height, Uint8List rgba)? frame,
+    TResult Function(int width, int height, Uint8List rgba, int refreshed)?
+    frame,
     TResult Function(String text)? clipboard,
     TResult Function()? heartbeat,
     TResult Function(VncFfiError? error)? closed,
@@ -480,7 +523,13 @@ class _$SessionEvent_HeartbeatImpl extends SessionEvent_Heartbeat {
   @override
   @optionalTypeArgs
   TResult when<TResult extends Object?>({
-    required TResult Function(int width, int height, Uint8List rgba) frame,
+    required TResult Function(
+      int width,
+      int height,
+      Uint8List rgba,
+      int refreshed,
+    )
+    frame,
     required TResult Function(String text) clipboard,
     required TResult Function() heartbeat,
     required TResult Function(VncFfiError? error) closed,
@@ -491,7 +540,8 @@ class _$SessionEvent_HeartbeatImpl extends SessionEvent_Heartbeat {
   @override
   @optionalTypeArgs
   TResult? whenOrNull<TResult extends Object?>({
-    TResult? Function(int width, int height, Uint8List rgba)? frame,
+    TResult? Function(int width, int height, Uint8List rgba, int refreshed)?
+    frame,
     TResult? Function(String text)? clipboard,
     TResult? Function()? heartbeat,
     TResult? Function(VncFfiError? error)? closed,
@@ -502,7 +552,8 @@ class _$SessionEvent_HeartbeatImpl extends SessionEvent_Heartbeat {
   @override
   @optionalTypeArgs
   TResult maybeWhen<TResult extends Object?>({
-    TResult Function(int width, int height, Uint8List rgba)? frame,
+    TResult Function(int width, int height, Uint8List rgba, int refreshed)?
+    frame,
     TResult Function(String text)? clipboard,
     TResult Function()? heartbeat,
     TResult Function(VncFfiError? error)? closed,
@@ -646,7 +697,13 @@ class _$SessionEvent_ClosedImpl extends SessionEvent_Closed {
   @override
   @optionalTypeArgs
   TResult when<TResult extends Object?>({
-    required TResult Function(int width, int height, Uint8List rgba) frame,
+    required TResult Function(
+      int width,
+      int height,
+      Uint8List rgba,
+      int refreshed,
+    )
+    frame,
     required TResult Function(String text) clipboard,
     required TResult Function() heartbeat,
     required TResult Function(VncFfiError? error) closed,
@@ -657,7 +714,8 @@ class _$SessionEvent_ClosedImpl extends SessionEvent_Closed {
   @override
   @optionalTypeArgs
   TResult? whenOrNull<TResult extends Object?>({
-    TResult? Function(int width, int height, Uint8List rgba)? frame,
+    TResult? Function(int width, int height, Uint8List rgba, int refreshed)?
+    frame,
     TResult? Function(String text)? clipboard,
     TResult? Function()? heartbeat,
     TResult? Function(VncFfiError? error)? closed,
@@ -668,7 +726,8 @@ class _$SessionEvent_ClosedImpl extends SessionEvent_Closed {
   @override
   @optionalTypeArgs
   TResult maybeWhen<TResult extends Object?>({
-    TResult Function(int width, int height, Uint8List rgba)? frame,
+    TResult Function(int width, int height, Uint8List rgba, int refreshed)?
+    frame,
     TResult Function(String text)? clipboard,
     TResult Function()? heartbeat,
     TResult Function(VncFfiError? error)? closed,

@@ -101,8 +101,15 @@ void main() {
     await t.pump(const Duration(seconds: 1));
     expect(session.sent, isEmpty);
 
+    // Only a new size, or an update from before the request.
     session.frame();
     await acked(t, 3);
+    await t.tapAt(const Offset(200, 100));
+    await t.pump(const Duration(seconds: 1));
+    expect(session.sent, isEmpty);
+
+    session.frame(refreshed: 1);
+    await acked(t, 4);
     await t.pump();
     expect(find.text('Updating the picture…'), findsNothing);
     await t.tapAt(const Offset(200, 100));
@@ -118,11 +125,29 @@ void main() {
     returnToApp(t);
     await t.pump();
     final early = await t.startGesture(const Offset(200, 100));
-    session.frame();
+    session.frame(refreshed: 1);
     await acked(t, 2);
     await early.up();
     await t.pump(const Duration(seconds: 1));
     expect(session.sent, isEmpty);
+  });
+
+  testWidgets('each return to the app waits for its own picture', (t) async {
+    await open(t);
+    leaveApp(t);
+    returnToApp(t);
+    leaveApp(t);
+    returnToApp(t);
+    await t.pump();
+    expect(session.refreshes, 2);
+    session.frame(refreshed: 1);
+    await acked(t, 2);
+    await t.pump();
+    expect(find.text('Updating the picture…'), findsOneWidget);
+    session.frame(refreshed: 2);
+    await acked(t, 3);
+    await t.pump();
+    expect(find.text('Updating the picture…'), findsNothing);
   });
 
   testWidgets('leaving the app lets go of a held button', (t) async {

@@ -84,6 +84,11 @@ class _VncViewerState extends State<VncViewer> with WidgetsBindingObserver {
   /// How often the app went to the background.
   int _pauses = 0;
 
+  /// The full refresh asked for on return, once it has its number, and the
+  /// last one the picture on screen has the whole answer to.
+  int? _awaited;
+  int _refreshed = 0;
+
   /// Ends the wait before a frame that arrived in the background is shown.
   Completer<void>? _wake;
 
@@ -154,11 +159,25 @@ class _VncViewerState extends State<VncViewer> with WidgetsBindingObserver {
       // Let go of a held button while that can still be sent.
       _cancelGesture();
       _pauses++;
+      _awaited = null;
       setState(() => _stale = true);
     }
     if (state == AppLifecycleState.resumed) _wakeUp();
     if (state == AppLifecycleState.resumed && _closed == null) {
-      _input.add(_session.requestFullRefresh);
+      final pauses = _pauses;
+      _input.add(() async {
+        final number = await _session.requestFullRefresh();
+        if (!mounted || pauses != _pauses) return;
+        _awaited = number;
+        _checkFresh();
+      });
+    }
+  }
+
+  void _checkFresh() {
+    final awaited = _awaited;
+    if (_stale && awaited != null && _refreshed >= awaited) {
+      setState(() => _stale = false);
     }
   }
 
@@ -198,8 +217,6 @@ class _VncViewerState extends State<VncViewer> with WidgetsBindingObserver {
   }
 
   Future<void> _showFrame(SessionEvent_Frame frame) async {
-    final arrivedPaused = _paused;
-    final pauses = _pauses;
     try {
       if (_paused) {
         // Nobody is looking: slow the server down, but answer often enough
@@ -227,9 +244,8 @@ class _VncViewerState extends State<VncViewer> with WidgetsBindingObserver {
       }
       _image?.dispose();
       _image = image;
-      if (_stale && !arrivedPaused && pauses == _pauses) {
-        setState(() => _stale = false);
-      }
+      _refreshed = frame.refreshed;
+      _checkFresh();
       final size = Size(frame.width.toDouble(), frame.height.toDouble());
       if (size == _desktop) {
         _repaint.value++;

@@ -104,10 +104,8 @@ class _VncConnectPageState extends State<VncConnectPage> {
   void _onLink(String link) {
     if (!mounted) return;
     if (parseVncLink(link) == null) {
-      // Not worth closing a session for.
-      const problem = 'This VNC link has no usable address.';
-      if (!_busy) setState(() => _error = problem);
-      _notifyIfCovered(problem);
+      // Not worth closing a session or leaving a page for.
+      _notify('This VNC link has no usable address.');
       return;
     }
     widget.onLink();
@@ -142,17 +140,16 @@ class _VncConnectPageState extends State<VncConnectPage> {
       _error = null;
       _message = 'Check the server from the link, then tap Connect.';
     });
-    _notifyIfCovered('Go back to check the server from the link.');
+    if (!(ModalRoute.of(context)?.isCurrent ?? true)) {
+      // The page on top is not closed: it may be at work.
+      _notify('Go back to check the server from the link.');
+    }
   }
 
-  /// Show [message] on the page on top of this one, if any. That page is not
-  /// closed: it may be at work.
-  void _notifyIfCovered(String message) {
-    if (ModalRoute.of(context)?.isCurrent ?? true) return;
-    ScaffoldMessenger.of(
-      context,
-    ).showSnackBar(SnackBar(content: Text(message)));
-  }
+  /// Show [message] on whatever page is on top.
+  void _notify(String message) =>
+      ScaffoldMessenger.of(context)
+          .showSnackBar(SnackBar(content: Text(message)));
 
   Future<void> _connectSaved(VncHost host) async {
     if (_busy) return;

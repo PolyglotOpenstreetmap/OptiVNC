@@ -116,11 +116,14 @@ pub async fn run_with(
         // Drop a stale permit so an early or repeated ack cannot release the
         // next frame while this one is still unacknowledged.
         let _ = tokio::time::timeout(Duration::ZERO, ack.notified()).await;
+        // Also before the copy, so the frame has at least that.
+        let refreshed = client.refreshed();
         let fb = session.screenshot().await;
         let ok = emit(SessionEvent::Frame {
             width: u32::from(fb.width),
             height: u32::from(fb.height),
             rgba: fb.data,
+            refreshed,
         });
         if !ok {
             return;

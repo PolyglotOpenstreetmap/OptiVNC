@@ -110,7 +110,9 @@ abstract class VncSession implements RustOpaqueInterface {
   });
 
   /// Ask the server for a full (non-incremental) refresh.
-  Future<void> requestFullRefresh();
+  /// Returns the number of this request: a frame whose `refreshed` is at
+  /// least that shows the screen as it was after the request.
+  Future<int> requestFullRefresh();
 
   String serverName();
 
@@ -137,6 +139,10 @@ sealed class SessionEvent with _$SessionEvent {
     required int width,
     required int height,
     required Uint8List rgba,
+
+    /// The last `request_full_refresh` this frame has the whole answer
+    /// to, 0 before the first.
+    required int refreshed,
   }) = SessionEvent_Frame;
 
   /// The server pushed clipboard text.

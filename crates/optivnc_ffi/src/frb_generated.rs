@@ -1914,10 +1914,12 @@ impl SseDecode for crate::api::SessionEvent {
                 let mut var_width = <u32>::sse_decode(deserializer);
                 let mut var_height = <u32>::sse_decode(deserializer);
                 let mut var_rgba = <Vec<u8>>::sse_decode(deserializer);
+                let mut var_refreshed = <u32>::sse_decode(deserializer);
                 return crate::api::SessionEvent::Frame {
                     width: var_width,
                     height: var_height,
                     rgba: var_rgba,
+                    refreshed: var_refreshed,
                 };
             }
             1 => {
@@ -2286,11 +2288,13 @@ impl flutter_rust_bridge::IntoDart for crate::api::SessionEvent {
                 width,
                 height,
                 rgba,
+                refreshed,
             } => [
                 0.into_dart(),
                 width.into_into_dart().into_dart(),
                 height.into_into_dart().into_dart(),
                 rgba.into_into_dart().into_dart(),
+                refreshed.into_into_dart().into_dart(),
             ]
             .into_dart(),
             crate::api::SessionEvent::Clipboard { text } => {
@@ -2660,11 +2664,13 @@ impl SseEncode for crate::api::SessionEvent {
                 width,
                 height,
                 rgba,
+                refreshed,
             } => {
                 <i32>::sse_encode(0, serializer);
                 <u32>::sse_encode(width, serializer);
                 <u32>::sse_encode(height, serializer);
                 <Vec<u8>>::sse_encode(rgba, serializer);
+                <u32>::sse_encode(refreshed, serializer);
             }
             crate::api::SessionEvent::Clipboard { text } => {
                 <i32>::sse_encode(1, serializer);
