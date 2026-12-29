@@ -61,7 +61,9 @@ embed-resource = "3"
 optivnc_core = { path = "crates/optivnc_core", features = ["test-util"] }
 # The SSH loopback fixtures use russh's server API.
 russh = "0.66.2"
+russh-sftp = "2"
 rand = "0.10"
+tempfile = "3"
 
 # Credential storage
 # NOTE: keyring 3.x ships with *no* platform backend enabled by default —

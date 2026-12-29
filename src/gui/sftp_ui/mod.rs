@@ -305,6 +305,8 @@ struct LocalPane {
     waiting: Option<mpsc::Receiver<Result<(PathBuf, Vec<LocalEntry>), String>>>,
     /// The path `waiting` lists, as requested.
     pending: Option<PathBuf>,
+    /// Whether `path` itself was listed, or that was tried.
+    listed: bool,
     selection: Selection,
 }
 
@@ -317,6 +319,7 @@ impl LocalPane {
             rows: Vec::new(),
             waiting: None,
             pending: None,
+            listed: false,
             selection: Selection::default(),
         }
     }
@@ -349,7 +352,8 @@ fn list_local(path: PathBuf) -> Result<(PathBuf, Vec<LocalEntry>), String> {
     for entry in entries {
         let entry = entry.map_err(|error| format!("Could not read local folder entry: {error}"))?;
         let name = entry.file_name().to_string_lossy().into_owned();
-        let metadata = entry.metadata().ok();
+        // Follows links, so that a link to a folder can be opened.
+        let metadata = std::fs::metadata(entry.path()).ok();
         rows.push(LocalEntry {
             path: entry.path(),
             name,
@@ -454,6 +458,8 @@ struct Tab {
     remote_path: String,
     remote_input: String,
     remote_rows: Vec<SftpEntry>,
+    /// Listed items left out of `remote_rows` for their names.
+    remote_hidden: usize,
     remote_ready: bool,
     remote_selection: Selection,
 }
@@ -491,6 +497,7 @@ impl Tab {
             remote_path: "/".into(),
             remote_input: "/".into(),
             remote_rows: Vec::new(),
+            remote_hidden: 0,
             remote_ready: false,
             remote_selection: Selection::default(),
         }
@@ -755,7 +762,6 @@ impl Tab {
                     label: "Connecting",
                     progress: None,
                 });
-                self.set_notice("", false);
             }
             Err(error) => {
                 self.password.clear();
@@ -767,6 +773,7 @@ impl Tab {
     fn connect(&mut self, ctx: &Context, prefs: &Preferences) {
         match self.draft() {
             Ok(profile) => {
+                self.set_notice("", false);
                 // The account's local folder applies to every fresh
                 // connection; its remote folder is opened once connected.
                 self.open_start_local(ctx);
@@ -778,6 +785,7 @@ impl Tab {
     }
 
     fn disconnect(&mut self) {
+        let uploading = self.activity.as_ref().is_some_and(|activity| activity.label == "Uploading");
         self.worker = None;
         self.connected = false;
         self.activity = None;
@@ -785,10 +793,16 @@ impl Tab {
         self.key_change = None;
         self.remote_ready = false;
         self.remote_rows.clear();
+        self.remote_hidden = 0;
         self.remote_selection = Selection::default();
         self.pending_folder = None;
         self.password.clear();
-        self.set_notice("Disconnected.", false);
+        let notice = if uploading {
+            "Disconnected. The file being uploaded is finished first; keep OptiVNC open until then."
+        } else {
+            "Disconnected."
+        };
+        self.set_notice(notice, false);
     }
 
     fn submit(&mut self, job: Job) {
@@ -829,8 +843,16 @@ impl Tab {
                         self.local.path = path;
                         self.local.rows = rows;
                         self.local.selection = Selection::default();
+                        self.local.listed = true;
                     }
-                    Err(error) => self.set_notice(error, true),
+                    Err(error) => {
+                        self.set_notice(error, true);
+                        self.local.input = self.local.path.to_string_lossy().into_owned();
+                        if !self.local.listed {
+                            self.local.listed = true;
+                            self.local.open(ctx, self.local.path.clone());
+                        }
+                    }
                 }
             }
         }
@@ -861,7 +883,8 @@ impl Tab {
                             )
                         };
                         self.set_notice(message, true);
-                    } else {
+                    } else if !self.error {
+                        // An error since connecting began is the local folder's.
                         self.set_notice("Connected. Host key verified.", false);
                     }
                     self.password.clear();
@@ -900,18 +923,28 @@ impl Tab {
                         Ok(Output::Listing { path, entries }) => {
                             self.remote_input = path.clone();
                             self.remote_path = path;
+                            let listed = entries.len();
                             self.remote_rows = entries
                                 .into_iter()
                                 .filter(|entry| valid_component(&entry.name))
                                 .collect();
+                            self.remote_hidden = listed - self.remote_rows.len();
                             self.remote_selection = Selection::default();
                             self.remote_ready = true;
                         }
                         Ok(Output::Change(message)) => self.set_notice(message, false),
-                        Err(error) => self.set_notice(error, true),
+                        Err(error) => {
+                            self.set_notice(error, true);
+                            if self.remote_ready {
+                                self.remote_input = self.remote_path.clone();
+                            }
+                        }
                     }
                     match activity.map(|activity| activity.label) {
-                        Some("Downloading") => self.local.open(ctx, self.local.path.clone()),
+                        Some("Downloading") => {
+                            let path = self.local.pending.as_ref().unwrap_or(&self.local.path);
+                            self.local.open(ctx, path.clone());
+                        }
                         Some("Uploading" | "Deleting" | "Creating folder") => {
                             self.list_remote(self.remote_path.clone());
                         }
@@ -1426,9 +1459,17 @@ impl Tab {
                 "Connect to browse the server."
             } else if !self.remote_ready {
                 "Enter a remote path and select Go."
+            } else if self.remote_hidden > 0 {
+                "No other items."
             } else {
                 "This folder is empty."
             };
+            if self.remote_hidden > 0 {
+                ui.weak(format!(
+                    "{} item(s) with ':' or '\\' in the name not shown.",
+                    self.remote_hidden
+                ));
+            }
             let clicked = file_rows(
                 ui,
                 "remote_files",
@@ -1499,6 +1540,11 @@ impl Tab {
     }
 
     fn upload(&mut self) {
+        let selected = &self.local.selection.indices;
+        if selected.iter().any(|i| self.local.rows.get(*i).is_some_and(|entry| entry.directory)) {
+            self.set_notice("Folders cannot be uploaded. Select files only.", true);
+            return;
+        }
         let files = self
             .local
             .selection
@@ -1638,7 +1684,10 @@ impl Tab {
                 });
             });
             if forget {
-                if let Some(endpoint) = endpoint {
+                // Another tab may have replaced it since: that one stays.
+                if let Some(endpoint) = endpoint
+                    && prefs.host_keys.get(&endpoint) == Some(expected)
+                {
                     prefs.host_keys.remove(&endpoint);
                 }
                 self.key_change = None;
@@ -1654,7 +1703,7 @@ impl Tab {
                 ui.label(&confirm.message);
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
-                    accept = primary(ui, confirm.button, true);
+                    accept = primary(ui, confirm.button, self.activity.is_none());
                     if ui.button("Cancel").clicked() {
                         ui.close();
                     }
@@ -1696,8 +1745,8 @@ impl Tab {
                 ui.heading("New remote folder");
                 ui.weak(&self.remote_path);
                 let edit = ui.text_edit_singleline(name);
-                create = primary(ui, "Create folder", valid_component(name.trim()))
-                    || (valid_component(name.trim()) && submitted(ui, &edit));
+                let ready = self.activity.is_none() && valid_component(name.trim());
+                create = primary(ui, "Create folder", ready) || (ready && submitted(ui, &edit));
                 if ui.button("Cancel").clicked() {
                     ui.close();
                 }
@@ -1912,6 +1961,9 @@ fn size_label(size: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    mod disconnect_tests;
+    mod screen_tests;
 
     // Targets without an account: the tab asks for a username instead of
     // reading the keyring, so these tests never touch it.

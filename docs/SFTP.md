@@ -25,6 +25,12 @@ selection). Use **Upload** for local files and **Download** for remote files
 and folder trees. Remote deletion asks for confirmation and only removes
 folders when they are empty. Transfers show progress by selected item.
 
+Only files can be uploaded, not folders. If you disconnect during an upload,
+the file being sent is finished in the background and no other is started.
+Closing OptiVNC or losing the network can still leave part of a file on the
+server. The remote pane does not show names with `:` or a backslash, but says
+how many it leaves out.
+
 Each connection has a tab, a worker, and its own file selection. Tabs can be
 detached and docked. VNC and SFTP sessions remain open when switching
 workspaces.

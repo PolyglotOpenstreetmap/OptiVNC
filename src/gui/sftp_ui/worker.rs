@@ -2,7 +2,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 
-use tokio::sync::mpsc as async_mpsc;
+use tokio::sync::{Mutex as AsyncMutex, mpsc as async_mpsc};
 
 use crate::ssh::{HashAlg, HostKeyPolicy, PublicKey, SftpConnection, SftpEntry, SshConnectOptions};
 
@@ -113,10 +113,16 @@ impl Worker {
                         return;
                     }
                 };
+                // Held while a file is sent. A cancellation waits for it, so
+                // that the server is not left with part of a file.
+                let sending = AsyncMutex::new(());
                 runtime.block_on(async {
                     tokio::select! {
                         biased;
-                        _ = canceled => {}
+                        _ = async {
+                            let _ = canceled.await;
+                            let _file_done = sending.lock().await;
+                        } => {}
                         _ = async {
                             let client = match tokio::time::timeout(
                                 Duration::from_secs(30),
@@ -144,7 +150,7 @@ impl Worker {
                             };
                             emit(Event::Connected);
                             while let Some(job) = jobs.recv().await {
-                                let result = run(&client, job, |done, total| {
+                                let result = run(&client, job, &sending, |done, total| {
                                     emit(Event::Progress { done, total });
                                 }).await;
                                 emit(Event::Complete(result));
@@ -184,6 +190,7 @@ impl Worker {
 async fn run(
     client: &SftpConnection,
     job: Job,
+    sending: &AsyncMutex<()>,
     progress: impl Fn(usize, usize),
 ) -> Result<Output, String> {
     let output = match job {
@@ -198,6 +205,8 @@ async fn run(
             let total = files.len();
             progress(0, total);
             for (index, (local, remote, replace)) in files.into_iter().enumerate() {
+                // After a cancellation, that one gets the lock first.
+                let _sending = sending.lock().await;
                 if replace {
                     client.files().upload_file(&local, &remote).await?;
                 } else {
