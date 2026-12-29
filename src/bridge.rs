@@ -505,7 +505,10 @@ async fn handle_command(
         } => {
             let playback =
                 playback::execute_macro(steps, subs, scale_x, scale_y, client, event_tx, cmd_rx);
-            playback::stoppable(stopped, playback).await;
+            if playback::stoppable(stopped, playback).await {
+                *client = None;
+                let _ = event_tx.send(BridgeEvent::Disconnected);
+            }
         }
         // These arrive only while not playing — safe to ignore here
         #[cfg(feature = "macros")]

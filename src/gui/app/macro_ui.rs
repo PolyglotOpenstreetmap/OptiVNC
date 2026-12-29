@@ -404,7 +404,6 @@ impl Default for MacroState {
 }
 
 impl MacroState {
-    /// Stop recording and playback (the session is disconnecting).
     /// Stop a playing (or paused) macro: nothing more of it is sent after
     /// the step it is at. Returns whether one was playing.
     pub(super) fn stop_playback(&mut self) -> bool {
@@ -503,11 +502,7 @@ impl OptiVncApp {
                         .button(RichText::new("■ Abort").color(Color32::from_rgb(220, 80, 80)))
                         .clicked()
                     {
-                        self.s.send_cmd(VncCommand::PlayStop).ok();
-                        self.s.mac.playing = false;
-                        self.s.mac.play_paused = false;
-                        self.s.mac.playing_step = None;
-                        self.s.mac.playback_step_start = None;
+                        self.s.stop_macro();
                         self.s.status = "Playback aborted".into();
                     }
                     // Show the pause reason inline
@@ -526,10 +521,7 @@ impl OptiVncApp {
                         .button(RichText::new("■ Stop").color(Color32::from_rgb(220, 80, 80)))
                         .clicked()
                     {
-                        self.s.send_cmd(VncCommand::PlayStop).ok();
-                        self.s.mac.playing = false;
-                        self.s.mac.playing_step = None;
-                        self.s.mac.playback_step_start = None;
+                        self.s.stop_macro();
                         self.s.status = "Playback stopped".into();
                     }
                 }
@@ -3208,7 +3200,7 @@ fn fmt_step(s: &MacroStep) -> String {
             to_x,
             to_y,
         } => format!("Drag ({from_x},{from_y})→({to_x},{to_y})"),
-        MacroStep::TypeText { text } => format!("Type {:?}", &text[..text.len().min(18)]),
+        MacroStep::TypeText { text } => format!("Type {:?}", text.chars().take(18).collect::<String>()),
         MacroStep::KeyPress { keysym } => format!("Key 0x{keysym:04X}"),
         MacroStep::KeyCombo { key, .. } => format!("Combo 0x{key:04X}"),
         MacroStep::WaitMs { ms } => format!("Wait {ms} ms"),
@@ -3250,7 +3242,7 @@ fn fmt_step(s: &MacroStep) -> String {
             on_fail,
             ..
         } => {
-            let preview = &expected_text[..expected_text.len().min(15)];
+            let preview: String = expected_text.chars().take(15).collect();
             format!(
                 "If OCR \"{preview}\" → ✓{} ✗{}",
                 on_pass.len(),
@@ -3814,6 +3806,25 @@ mod tests {
     use crate::bridge::TlsPolicy;
     use crate::hosts::HostList;
     use std::sync::atomic::Ordering;
+
+    /// The list of steps shows the start of a text, cut between letters.
+    #[test]
+    fn a_step_with_accents_can_be_listed() {
+        for cut in 0..20 {
+            let text = format!("{}éé日本", "a".repeat(cut));
+            assert!(fmt_step(&MacroStep::TypeText { text: text.clone() }).starts_with("Type"));
+            let ocr = MacroStep::IfOcrContains {
+                x: 0,
+                y: 0,
+                w: 1,
+                h: 1,
+                expected_text: text,
+                on_pass: vec![],
+                on_fail: vec![],
+            };
+            assert!(!fmt_step(&ocr).is_empty());
+        }
+    }
 
     #[test]
     fn switching_macros_off_stops_every_session_and_keeps_its_macro() {

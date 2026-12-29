@@ -230,6 +230,14 @@ impl VncSession {
         self.read_only && now < self.read_only_notice_until
     }
 
+    /// Stop a playing or paused macro, if there is one.
+    #[cfg(feature = "macros")]
+    fn stop_macro(&mut self) {
+        if self.mac.stop_playback() {
+            self.send_cmd(VncCommand::PlayStop).ok();
+        }
+    }
+
     /// Switch read-only on or off; either way the count of held-back input
     /// starts over. Switching it on releases the keys still down on the
     /// remote and stops a macro that is playing, also a paused one.
@@ -243,9 +251,7 @@ impl VncSession {
             // `on_playback_event`), not now.
             #[cfg(feature = "macros")]
             {
-                if self.mac.stop_playback() {
-                    self.send_cmd(VncCommand::PlayStop).ok();
-                }
+                self.stop_macro();
                 if !self.mac.play_ending {
                     self.release_keys_down();
                 }
@@ -887,6 +893,12 @@ impl OptiVncApp {
     }
 
     fn do_disconnect(&mut self) {
+        // Before the command, which waits in the queue behind the macro.
+        #[cfg(feature = "macros")]
+        {
+            self.s.mac.stop_playback();
+            self.s.mac.halt();
+        }
         self.s.send_cmd(VncCommand::Disconnect).ok();
         self.s.conn = ConnState::Disconnected;
         self.s.connect_target = None;
@@ -894,8 +906,6 @@ impl OptiVncApp {
         self.s.pending_save_connection = None;
         self.s.attempt_seq += 1; // a late `Connected` must not match
         self.s.texture = None;
-        #[cfg(feature = "macros")]
-        self.s.mac.halt();
         self.s.status = "Disconnected".into();
     }
 
@@ -2938,6 +2948,25 @@ mod session_tests {
         }
         assert!(s.send_cmd(VncCommand::FullRefresh).is_ok());
         assert!(s.send_cmd(VncCommand::Disconnect).is_ok());
+    }
+
+    #[cfg(feature = "macros")]
+    #[test]
+    fn stop_and_disconnect_end_a_playing_macro_at_once() {
+        for disconnect in [false, true] {
+            let mut app = app();
+            let id = app.sessions.focused().unwrap();
+            app.with_session(id, |a| {
+                a.s.mac.playing = true;
+                if disconnect {
+                    a.do_disconnect();
+                } else {
+                    a.s.stop_macro();
+                }
+                assert!(a.s.mac.play_stop.load(std::sync::atomic::Ordering::Relaxed));
+                assert!(!a.s.mac.playing);
+            });
+        }
     }
 
     #[cfg(feature = "macros")]

@@ -17,6 +17,42 @@ use crate::vnc::client::VncClient;
 tokio::task_local! {
     /// Set by the UI to end the macro being played: see [`stop_asked`].
     static STOPPED: Arc<AtomicBool>;
+    /// A pause or disconnect read from the queue while a step was running.
+    static PENDING: Pending;
+}
+
+#[derive(Default)]
+struct Pending {
+    pause: AtomicBool,
+    disconnect: AtomicBool,
+}
+
+fn set_pending(set: impl FnOnce(&Pending)) {
+    let _ = PENDING.try_with(set);
+}
+
+/// End the macro at every level, as the UI's stop flag does.
+fn stop_now() {
+    let _ = STOPPED.try_with(|stopped| stopped.store(true, Ordering::Relaxed));
+}
+
+/// Read the queued commands and return whether the macro is to end. What
+/// follows a stop stays queued for the bridge loop.
+fn stop_requested(cmd_rx: &mpsc::Receiver<VncCommand>) -> bool {
+    while !stop_asked() {
+        match cmd_rx.try_recv() {
+            Ok(VncCommand::PlayStop) | Err(mpsc::TryRecvError::Disconnected) => stop_now(),
+            Ok(VncCommand::Disconnect) => {
+                set_pending(|p| p.disconnect.store(true, Ordering::Relaxed));
+                stop_now();
+            }
+            Ok(VncCommand::PlayPause) => set_pending(|p| p.pause.store(true, Ordering::Relaxed)),
+            Ok(VncCommand::PlayResume) => set_pending(|p| p.pause.store(false, Ordering::Relaxed)),
+            Ok(_) => {} // other commands dropped while playing
+            Err(mpsc::TryRecvError::Empty) => break,
+        }
+    }
+    stop_asked()
 }
 
 /// Whether the UI has stopped the macro being played. Unlike `PlayStop`,
@@ -35,35 +71,62 @@ enum PlayCtrl {
     Pause,
     Skip,
     Stop,
+    /// The server hung up during a pause.
+    Lost,
 }
 
-/// Non-blocking drain of play-control commands; returns the first one found.
+/// The pause or stop asked for since the last step, if any.
 fn poll_play_ctrl(cmd_rx: &mpsc::Receiver<VncCommand>) -> PlayCtrl {
-    while let Ok(cmd) = cmd_rx.try_recv() {
-        match cmd {
-            VncCommand::PlayStop => return PlayCtrl::Stop,
-            VncCommand::PlayPause => return PlayCtrl::Pause,
-            VncCommand::PlaySkip => return PlayCtrl::Skip,
-            VncCommand::PlayResume => {} // stale resume — ignore
-            _ => {}                      // other commands dropped while playing
-        }
+    if stop_requested(cmd_rx) {
+        return PlayCtrl::Stop;
     }
-    PlayCtrl::Continue
+    let pause = PENDING
+        .try_with(|p| p.pause.swap(false, Ordering::Relaxed))
+        .unwrap_or(false);
+    if pause {
+        PlayCtrl::Pause
+    } else {
+        PlayCtrl::Continue
+    }
 }
 
-/// Async wait while paused: polls every 50 ms for Resume / Skip / Stop.
-async fn wait_for_resume(cmd_rx: &mut mpsc::Receiver<VncCommand>) -> PlayCtrl {
+/// Async wait while paused: polls every 50 ms for Resume / Skip / Stop and
+/// for a lost connection. Writes something to the server every `keep_alive`, as the bridge loop does.
+async fn wait_for_resume(
+    client: &Option<VncClient>,
+    cmd_rx: &mut mpsc::Receiver<VncCommand>,
+    keep_alive: Duration,
+) -> PlayCtrl {
+    // Already paused: a pause asked for during the step must not follow.
+    set_pending(|p| p.pause.store(false, Ordering::Relaxed));
+    let mut last_sent = std::time::Instant::now();
     loop {
         tokio::time::sleep(Duration::from_millis(50)).await;
         if stop_asked() {
             return PlayCtrl::Stop;
         }
-        while let Ok(cmd) = cmd_rx.try_recv() {
-            match cmd {
-                VncCommand::PlayResume => return PlayCtrl::Continue,
-                VncCommand::PlaySkip => return PlayCtrl::Skip,
-                VncCommand::PlayStop => return PlayCtrl::Stop,
-                _ => {}
+        if client.as_ref().is_some_and(|c| !c.is_connected()) {
+            return PlayCtrl::Lost;
+        }
+        if let Some(c) = client
+            && last_sent.elapsed() >= keep_alive
+        {
+            c.request_update(true).await.ok();
+            last_sent = std::time::Instant::now();
+        }
+        loop {
+            match cmd_rx.try_recv() {
+                Ok(VncCommand::PlayResume) => return PlayCtrl::Continue,
+                Ok(VncCommand::PlaySkip) => return PlayCtrl::Skip,
+                Ok(VncCommand::PlayStop) | Err(mpsc::TryRecvError::Disconnected) => {
+                    return PlayCtrl::Stop;
+                }
+                Ok(VncCommand::Disconnect) => {
+                    set_pending(|p| p.disconnect.store(true, Ordering::Relaxed));
+                    return PlayCtrl::Stop;
+                }
+                Ok(_) => {}
+                Err(mpsc::TryRecvError::Empty) => break,
             }
         }
     }
@@ -80,9 +143,17 @@ async fn release_mouse(client: &Option<VncClient>) {
 }
 
 /// Run `playback`, a call of [`execute_macro`], so that the rest of the
-/// macro is dropped once `stopped` is set.
-pub(super) async fn stoppable(stopped: Arc<AtomicBool>, playback: impl Future<Output = ()>) {
-    STOPPED.scope(stopped, playback).await;
+/// macro is dropped once `stopped` is set. Returns whether the UI asked to
+/// disconnect meanwhile.
+pub(super) async fn stoppable(
+    stopped: Arc<AtomicBool>,
+    playback: impl Future<Output = ()>,
+) -> bool {
+    let run = async {
+        playback.await;
+        PENDING.with(|p| p.disconnect.load(Ordering::Relaxed))
+    };
+    STOPPED.scope(stopped, PENDING.scope(Pending::default(), run)).await
 }
 
 pub(super) async fn execute_macro(
@@ -98,7 +169,7 @@ pub(super) async fn execute_macro(
     let mut i = 0;
 
     while i < total {
-        if stop_asked() {
+        if stop_requested(cmd_rx) {
             break;
         }
 
@@ -165,7 +236,8 @@ pub(super) async fn execute_macro(
                     c.request_update(true).await.ok();
                     c.wait_for_update(200).await.ok();
                     let fb = c.framebuffer.read().await;
-                    let (pr, pg, pb, _) = fb.get_pixel(*x as usize, *y as usize);
+                    let (pr, pg, pb, _) =
+                        fb.get_pixel(sc(*x, scale_x) as usize, sc(*y, scale_y) as usize);
                     let t = *tolerance as i32;
                     (pr as i32 - *r as i32).abs() <= t
                         && (pg as i32 - *g as i32).abs() <= t
@@ -187,7 +259,7 @@ pub(super) async fn execute_macro(
                 on_fail,
             } => {
                 let (sx, sy) = (sc(*x, scale_x), sc(*y, scale_y));
-                let (sw, sh) = (sc(*w, scale_x), sc(*h, scale_y));
+                let (sw, sh) = (sc_len(*x, *w, scale_x), sc_len(*y, *h, scale_y));
                 let matched = {
                     let c = match client.as_ref() {
                         Some(c) => c,
@@ -218,7 +290,7 @@ pub(super) async fn execute_macro(
                 on_fail,
             } => {
                 let (sx, sy) = (sc(*x, scale_x), sc(*y, scale_y));
-                let (sw, sh) = (sc(*w, scale_x), sc(*h, scale_y));
+                let (sw, sh) = (sc_len(*x, *w, scale_x), sc_len(*y, *h, scale_y));
                 let engine_res = tokio::task::spawn_blocking(crate::ocr::load_engine)
                     .await
                     .map_err(|e| e.to_string())
@@ -287,32 +359,34 @@ pub(super) async fn execute_macro(
         if stop_asked() {
             break;
         }
+        // Most sends in a step ignore errors; do not call a lost session done.
+        if client.as_ref().is_some_and(|c| !c.is_connected()) {
+            return connection_lost(i, event_tx);
+        }
+
+        // A pending Pause or Stop, after a successful step. Also after one
+        // that jumps, or a loop made of jumps could not be paused.
+        if step_result.is_ok() {
+            let mut ctrl = poll_play_ctrl(cmd_rx);
+            if ctrl == PlayCtrl::Pause {
+                let _ = event_tx.send(BridgeEvent::PlaybackPaused {
+                    step: i,
+                    reason: "Paused by user".into(),
+                });
+                ctrl = wait_for_resume(client, cmd_rx, super::KEEPALIVE_INTERVAL).await;
+            }
+            if ctrl == PlayCtrl::Stop {
+                release_mouse(client).await;
+                let _ = event_tx.send(BridgeEvent::PlaybackStopped);
+                return;
+            }
+            if ctrl == PlayCtrl::Lost {
+                return connection_lost(i, event_tx);
+            }
+        }
 
         match step_result {
             Ok(None) => {
-                // Check for a pending Pause or Stop after successful step
-                match poll_play_ctrl(cmd_rx) {
-                    PlayCtrl::Stop => {
-                        release_mouse(client).await;
-                        let _ = event_tx.send(BridgeEvent::PlaybackStopped);
-                        return;
-                    }
-                    PlayCtrl::Pause => {
-                        let _ = event_tx.send(BridgeEvent::PlaybackPaused {
-                            step: i,
-                            reason: "Paused by user".into(),
-                        });
-                        match wait_for_resume(cmd_rx).await {
-                            PlayCtrl::Stop => {
-                                release_mouse(client).await;
-                                let _ = event_tx.send(BridgeEvent::PlaybackStopped);
-                                return;
-                            }
-                            _ => {} // Resume or Skip — just continue
-                        }
-                    }
-                    _ => {}
-                }
                 i += 1;
             }
             Ok(Some(target_label)) => {
@@ -323,29 +397,12 @@ pub(super) async fn execute_macro(
                 {
                     i = j + 1; // resume execution after the label
                 } else {
-                    let _ = event_tx.send(BridgeEvent::Error(format!(
-                        "JumpTo: label '{target_label}' not found"
-                    )));
-                    i += 1;
+                    return missing_label(&target_label, i, client, event_tx).await;
                 }
             }
             Err(reason) => {
                 // Check for an on_timeout recovery path defined on the step.
-                let timeout_branch: Option<Vec<MacroStep>> = match &steps[i] {
-                    MacroStep::VerifyRegion { on_timeout, .. } if !on_timeout.is_empty() => {
-                        Some(on_timeout.clone())
-                    }
-                    MacroStep::VerifyRegionOcr { on_timeout, .. } if !on_timeout.is_empty() => {
-                        Some(on_timeout.clone())
-                    }
-                    MacroStep::WaitForPixel { on_timeout, .. } if !on_timeout.is_empty() => {
-                        Some(on_timeout.clone())
-                    }
-                    MacroStep::VerifyRegionImage { on_timeout, .. } if !on_timeout.is_empty() => {
-                        Some(on_timeout.clone())
-                    }
-                    _ => None,
-                };
+                let timeout_branch = on_timeout_of(&steps[i]).map(<[MacroStep]>::to_vec);
                 if let Some(branch) = timeout_branch {
                     match exec_nested(&branch, scale_x, scale_y, &subs, client, event_tx, cmd_rx)
                         .await
@@ -359,10 +416,7 @@ pub(super) async fn execute_macro(
                             ) {
                                 i = j + 1;
                             } else {
-                                let _ = event_tx.send(BridgeEvent::Error(format!(
-                                    "JumpTo: label '{target_label}' not found"
-                                )));
-                                i += 1;
+                                return missing_label(&target_label, i, client, event_tx).await;
                             }
                         }
                         Err(e) => {
@@ -379,7 +433,7 @@ pub(super) async fn execute_macro(
                         step: i,
                         reason: reason.clone(),
                     });
-                    match wait_for_resume(cmd_rx).await {
+                    match wait_for_resume(client, cmd_rx, super::KEEPALIVE_INTERVAL).await {
                         PlayCtrl::Continue => { /* retry — do not advance i */ }
                         PlayCtrl::Skip => {
                             i += 1;
@@ -389,10 +443,9 @@ pub(super) async fn execute_macro(
                             let _ = event_tx.send(BridgeEvent::PlaybackStopped);
                             return;
                         }
-                        PlayCtrl::Pause => {
-                            let _ = event_tx.send(BridgeEvent::PlaybackFailed { step: i, reason });
-                            return;
-                        }
+                        PlayCtrl::Lost => return connection_lost(i, event_tx),
+                        // Not an answer to a pause.
+                        PlayCtrl::Pause => {}
                     }
                 }
             }
@@ -418,10 +471,61 @@ pub(super) async fn execute_macro(
     });
 }
 
-/// Scale a coordinate by a ratio, clamped to u16 range.
+/// End the playback because the server hung up during step `step`.
+fn connection_lost(step: usize, event_tx: &EventTx) {
+    let _ = event_tx.send(BridgeEvent::PlaybackFailed {
+        step,
+        reason: "Connection lost".into(),
+    });
+}
+
+/// End the playback because step `step` jumps to a label that is not there.
+async fn missing_label(
+    label: &str,
+    step: usize,
+    client: &Option<VncClient>,
+    event_tx: &EventTx,
+) {
+    release_mouse(client).await;
+    let _ = event_tx.send(BridgeEvent::PlaybackFailed {
+        step,
+        reason: format!("JumpTo: label '{label}' not found"),
+    });
+}
+
+/// Scale a coordinate by a ratio, clamped to u16 range. Rounds down, so the
+/// last pixel of the recorded screen stays on the current one.
 #[inline]
 fn sc(v: u16, scale: f32) -> u16 {
-    ((v as f32 * scale).round() as u32).min(u16::MAX as u32) as u16
+    // The ratio may be too small by half a bit; a whole result stays whole.
+    (v as f64 * scale as f64 * (1.0 + f32::EPSILON as f64)) as u16
+}
+
+/// Scale the length of an area starting at `start`: its end is scaled, so an
+/// area that reached the edge still ends there. At least one pixel, unless
+/// it was empty.
+#[inline]
+fn sc_len(start: u16, len: u16, scale: f32) -> u16 {
+    if len == 0 {
+        return 0;
+    }
+    let end = ((start as f64 + len as f64) * scale as f64).round() as u16;
+    end.saturating_sub(sc(start, scale)).max(1)
+}
+
+/// The recovery steps of a wait or verify step, if it has any.
+fn on_timeout_of(step: &MacroStep) -> Option<&[MacroStep]> {
+    match step {
+        MacroStep::VerifyRegion { on_timeout, .. }
+        | MacroStep::VerifyRegionOcr { on_timeout, .. }
+        | MacroStep::WaitForPixel { on_timeout, .. }
+        | MacroStep::VerifyRegionImage { on_timeout, .. }
+            if !on_timeout.is_empty() =>
+        {
+            Some(on_timeout)
+        }
+        _ => None,
+    }
 }
 
 // ── Recursive nested-step executor ───────────────────────────────────────────
@@ -464,8 +568,11 @@ fn exec_nested_depth<'a>(
             ));
         }
         for step in steps {
-            if stop_asked() {
+            if stop_requested(cmd_rx) {
                 return Err("Stopped by user".into());
+            }
+            if client.as_ref().is_some_and(|c| !c.is_connected()) {
+                return Err("Connection lost".into());
             }
             match step {
                 MacroStep::Label { .. } => {} // anchor — no-op inside branches
@@ -491,7 +598,7 @@ fn exec_nested_depth<'a>(
                     steps: nested,
                 } => {
                     for _ in 0..*count {
-                        if stop_asked() {
+                        if stop_requested(cmd_rx) {
                             return Err("Stopped by user".into());
                         }
                         if let Some(lbl) = exec_nested_depth(
@@ -525,7 +632,8 @@ fn exec_nested_depth<'a>(
                         c.request_update(true).await.ok();
                         c.wait_for_update(200).await.ok();
                         let fb = c.framebuffer.read().await;
-                        let (pr, pg, pb, _) = fb.get_pixel(*x as usize, *y as usize);
+                        let (pr, pg, pb, _) =
+                            fb.get_pixel(sc(*x, scale_x) as usize, sc(*y, scale_y) as usize);
                         let t = *tolerance as i32;
                         (pr as i32 - *r as i32).abs() <= t
                             && (pg as i32 - *g as i32).abs() <= t
@@ -560,7 +668,7 @@ fn exec_nested_depth<'a>(
                     on_fail,
                 } => {
                     let (sx, sy) = (sc(*x, scale_x), sc(*y, scale_y));
-                    let (sw, sh) = (sc(*w, scale_x), sc(*h, scale_y));
+                    let (sw, sh) = (sc_len(*x, *w, scale_x), sc_len(*y, *h, scale_y));
                     let matched = {
                         let c = client.as_ref().ok_or("Not connected")?;
                         c.request_update(true).await.ok();
@@ -598,7 +706,7 @@ fn exec_nested_depth<'a>(
                     on_fail,
                 } => {
                     let (sx, sy) = (sc(*x, scale_x), sc(*y, scale_y));
-                    let (sw, sh) = (sc(*w, scale_x), sc(*h, scale_y));
+                    let (sw, sh) = (sc_len(*x, *w, scale_x), sc_len(*y, *h, scale_y));
                     let engine = std::sync::Arc::new(
                         tokio::task::spawn_blocking(crate::ocr::load_engine)
                             .await
@@ -662,7 +770,27 @@ fn exec_nested_depth<'a>(
                 }
                 // All other step types are leaf steps.
                 step => {
-                    run_step(step, 0, 0, scale_x, scale_y, client, event_tx, cmd_rx).await?;
+                    let done =
+                        run_step(step, 0, 0, scale_x, scale_y, client, event_tx, cmd_rx).await;
+                    if let Err(reason) = done {
+                        let Some(branch) = on_timeout_of(step).filter(|_| !stop_asked()) else {
+                            return Err(reason);
+                        };
+                        if let Some(lbl) = exec_nested_depth(
+                            branch,
+                            scale_x,
+                            scale_y,
+                            subs,
+                            client,
+                            event_tx,
+                            cmd_rx,
+                            depth + 1,
+                        )
+                        .await?
+                        {
+                            return Ok(Some(lbl));
+                        }
+                    }
                 }
             }
         }
@@ -736,7 +864,7 @@ async fn run_step(
         }
         MacroStep::TypeText { text } => {
             for ch in text.chars() {
-                if stop_asked() {
+                if stop_requested(cmd_rx) {
                     return Err("Stopped by user".into());
                 }
                 let sym = keysym::from_char(ch);
@@ -773,8 +901,11 @@ async fn run_step(
             let end = tokio::time::Instant::now() + Duration::from_millis(*ms);
             while tokio::time::Instant::now() < end {
                 tokio::time::sleep(Duration::from_millis(50)).await;
-                if stop_asked() || matches!(cmd_rx.try_recv(), Ok(VncCommand::PlayStop)) {
+                if stop_requested(cmd_rx) {
                     return Err("Stopped by user".into());
+                }
+                if !c.is_connected() {
+                    return Err("Connection lost".into());
                 }
                 c.request_update(true).await.ok();
                 c.wait_for_update(16).await.ok();
@@ -799,8 +930,8 @@ async fn run_step(
             label,
             ..
         } => {
+            let (w, h) = (sc_len(*x, *w, scale_x), sc_len(*y, *h, scale_y));
             let (x, y) = (sc(*x, scale_x), sc(*y, scale_y));
-            let (w, h) = (sc(*w, scale_x), sc(*h, scale_y));
             let t = *tolerance as i32;
             let deadline = tokio::time::Instant::now() + Duration::from_millis(*timeout_ms);
             loop {
@@ -827,7 +958,7 @@ async fn run_step(
                         "Verify region '{label}' timed out after {timeout_ms}ms"
                     ));
                 }
-                if stop_asked() || matches!(cmd_rx.try_recv(), Ok(VncCommand::PlayStop)) {
+                if stop_requested(cmd_rx) {
                     return Err("Stopped by user".into());
                 }
                 tokio::time::sleep(Duration::from_millis(100)).await;
@@ -857,8 +988,8 @@ async fn run_step(
                 .map_err(|e| format!("Image verify '{label}': bad PNG — {e}"))?
                 .to_rgba8();
 
+            let (w, h) = (sc_len(*x, *w, scale_x), sc_len(*y, *h, scale_y));
             let (x, y) = (sc(*x, scale_x), sc(*y, scale_y));
-            let (w, h) = (sc(*w, scale_x), sc(*h, scale_y));
             let deadline = tokio::time::Instant::now() + Duration::from_millis(*timeout_ms);
             loop {
                 c.request_update(true).await.ok();
@@ -882,7 +1013,7 @@ async fn run_step(
                         "Image verify '{label}' timed out after {timeout_ms}ms"
                     ));
                 }
-                if stop_asked() || matches!(cmd_rx.try_recv(), Ok(VncCommand::PlayStop)) {
+                if stop_requested(cmd_rx) {
                     return Err("Stopped by user".into());
                 }
                 tokio::time::sleep(Duration::from_millis(100)).await;
@@ -923,7 +1054,7 @@ async fn run_step(
                 if tokio::time::Instant::now() >= deadline {
                     return Err(format!("WaitForPixel at ({x},{y}) timed out"));
                 }
-                if stop_asked() || matches!(cmd_rx.try_recv(), Ok(VncCommand::PlayStop)) {
+                if stop_requested(cmd_rx) {
                     return Err("Stopped by user".into());
                 }
                 // Pace the polling: when the server answers update requests
@@ -932,6 +1063,10 @@ async fn run_step(
             }
         }
         MacroStep::Screenshot { path } => {
+            // Nested steps fetch nothing in between, so ask for what changed.
+            let seen = c.update_count();
+            c.request_update(true).await.ok();
+            c.wait_for_update_after(seen, 200).await.ok();
             c.framebuffer
                 .read()
                 .await
@@ -948,8 +1083,8 @@ async fn run_step(
             label,
             ..
         } => {
+            let (w, h) = (sc_len(*x, *w, scale_x), sc_len(*y, *h, scale_y));
             let (x, y) = (sc(*x, scale_x), sc(*y, scale_y));
-            let (w, h) = (sc(*w, scale_x), sc(*h, scale_y));
 
             let engine = std::sync::Arc::new(
                 tokio::task::spawn_blocking(crate::ocr::load_engine)
@@ -994,7 +1129,7 @@ async fn run_step(
                         "OCR verify '{label}' timed out: expected \"{expected_text}\", last read \"{recognized}\""
                     ));
                 }
-                if stop_asked() || matches!(cmd_rx.try_recv(), Ok(VncCommand::PlayStop)) {
+                if stop_requested(cmd_rx) {
                     return Err("Stopped by user".into());
                 }
                 tokio::time::sleep(Duration::from_millis(200)).await;
@@ -1026,7 +1161,9 @@ fn step_label(step: &MacroStep) -> String {
             to_x,
             to_y,
         } => format!("Drag ({from_x},{from_y})→({to_x},{to_y})"),
-        MacroStep::TypeText { text } => format!("Type {:?}", &text[..text.len().min(20)]),
+        MacroStep::TypeText { text } => {
+            format!("Type {:?}", text.chars().take(20).collect::<String>())
+        }
         MacroStep::KeyPress { keysym } => format!("Key 0x{keysym:04X}"),
         MacroStep::KeyCombo { key, .. } => format!("Combo 0x{key:04X}"),
         MacroStep::WaitMs { ms } => format!("Wait {ms} ms"),
@@ -1038,7 +1175,7 @@ fn step_label(step: &MacroStep) -> String {
         } => {
             format!(
                 "OCR verify \"{label}\" ← \"{}\"",
-                &expected_text[..expected_text.len().min(20)]
+                expected_text.chars().take(20).collect::<String>()
             )
         }
         MacroStep::WaitForPixel { x, y, .. } => format!("Wait pixel ({x},{y})"),
@@ -1077,7 +1214,7 @@ fn step_label(step: &MacroStep) -> String {
             on_fail,
             ..
         } => {
-            let preview = &expected_text[..expected_text.len().min(15)];
+            let preview: String = expected_text.chars().take(15).collect();
             format!(
                 "If OCR \"{preview}\" → ✓{} ✗{}",
                 on_pass.len(),
@@ -1178,6 +1315,9 @@ pub(crate) fn region_image_matches(
         .count() as u64;
     (matching as f32 / total as f32) >= match_pct
 }
+
+#[cfg(test)]
+mod server_tests;
 
 #[cfg(test)]
 mod region_tests {
