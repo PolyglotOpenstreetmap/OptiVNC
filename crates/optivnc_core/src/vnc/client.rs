@@ -330,6 +330,9 @@ impl VncClient {
 
         // ServerInit
         let server_info = read_server_init(&mut reader).await?;
+        if security_type == SECURITY_TIGHT {
+            tight_auth::skip_features(&mut reader).await?;
+        }
         debug!(
             "Server: {}x{} \"{}\"",
             server_info.width, server_info.height, server_info.name
@@ -729,6 +732,65 @@ mod version_tests {
         assert!(!speaks_rfb_38("RFB 003.003\n"));
         assert!(!speaks_rfb_38("RFB 003.006\n"));
         assert!(!speaks_rfb_38("garbage\n"));
+    }
+
+    /// As TightVNC does it: an authentication method we do not know comes
+    /// first, and a list of features follows the server's description.
+    #[tokio::test]
+    async fn a_tight_login_reaches_the_screen() {
+        use super::{TlsPolicy, VncClient};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let capability = |code: u32| [&code.to_be_bytes()[..], b"TGHTFEATURES"].concat();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            let (mut s, _) = listener.accept().await.unwrap();
+            s.write_all(b"RFB 003.008\n").await.unwrap();
+            let mut version = [0; 12];
+            s.read_exact(&mut version).await.unwrap();
+            s.write_all(&[1, 16]).await.unwrap();
+            assert_eq!(s.read_u8().await.unwrap(), 16);
+            // No tunnels; two ways to log in.
+            s.write_all(&[0, 0, 0, 0, 0, 0, 0, 2]).await.unwrap();
+            s.write_all(&capability(1133)).await.unwrap();
+            s.write_all(&capability(2)).await.unwrap();
+            assert_eq!(s.read_u32().await.unwrap(), 2);
+            s.write_all(&[7; 16]).await.unwrap(); // challenge
+            let mut answer = [0; 16];
+            s.read_exact(&mut answer).await.unwrap();
+            s.write_all(&[0; 4]).await.unwrap(); // accepted
+            assert_eq!(s.read_u8().await.unwrap(), 1);
+            // 2x1 pixels, a pixel format, and the name "pc".
+            s.write_all(&[0, 2, 0, 1]).await.unwrap();
+            s.write_all(&[32, 24, 0, 1, 0, 255, 0, 255, 0, 255, 16, 8, 0, 0, 0, 0])
+                .await
+                .unwrap();
+            s.write_all(b"\0\0\0\x02pc").await.unwrap();
+            // One server message, two client messages, one encoding.
+            s.write_all(&[0, 1, 0, 2, 0, 1, 0, 0]).await.unwrap();
+            for code in [100, 101, 102, 7] {
+                s.write_all(&capability(code)).await.unwrap();
+            }
+            // An update with one raw rectangle.
+            s.write_all(&[0, 0, 0, 1, 0, 0, 0, 0, 0, 2, 0, 1, 0, 0, 0, 0])
+                .await
+                .unwrap();
+            s.write_all(&[9; 8]).await.unwrap();
+            s
+        });
+        let client = VncClient::connect_as(
+            "127.0.0.1",
+            port,
+            None,
+            Some("secret"),
+            TlsPolicy::Prefer,
+        )
+        .await
+        .unwrap();
+        client.wait_for_update_after(0, 2_000).await.unwrap();
+        assert!(!client.encrypted);
+        drop(server.await.unwrap());
     }
 
     #[tokio::test]

@@ -29,6 +29,8 @@ sha1 = "0.11"
 # Login of macOS Screen Sharing (see `vnc::apple_auth`).
 crypto-bigint = { version = "0.7", features = ["alloc"] }
 md-5 = "0.11"
+# TCP keep-alive / user timeout on the VNC socket (see `configure_socket`).
+socket2 = { version = "0.6", features = ["all"] }
 
 # Certificate-free TLS, TigerVNC's default, which rustls leaves out on purpose
 # (see `vnc::anon_tls`). Built from source, so no system library is needed; not
@@ -36,8 +38,6 @@ md-5 = "0.11"
 [target.'cfg(not(windows))'.dependencies]
 openssl = { version = "0.10", features = ["vendored"] }
 tokio-openssl = "0.6"
-# TCP keep-alive / user timeout on the VNC socket (see `configure_socket`).
-socket2 = { version = "0.6", features = ["all"] }
 
 [dev-dependencies]
 # Independent encoder used only to build fixtures for decoder round-trip tests.
