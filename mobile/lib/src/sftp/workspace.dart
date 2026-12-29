@@ -9,10 +9,20 @@ import 'package:path/path.dart' as p;
 import 'package:share_plus/share_plus.dart';
 
 import '../rust/api/sftp.dart';
+import '../vnc/storage.dart';
+import 'key_card.dart';
 import 'storage.dart';
 
+/// Open the files of a VNC server on top of the current page.
+Future<void> openSftp(BuildContext context, VncHost host) => Navigator.of(
+  context,
+).push<void>(MaterialPageRoute(builder: (_) => SftpWorkspace(host: host)));
+
 class SftpWorkspace extends StatefulWidget {
-  const SftpWorkspace({super.key});
+  const SftpWorkspace({super.key, this.host});
+
+  /// Fill in the form for this VNC server instead of the last SFTP one.
+  final VncHost? host;
 
   @override
   State<SftpWorkspace> createState() => _SftpWorkspaceState();
@@ -33,6 +43,8 @@ class _SftpWorkspaceState extends State<SftpWorkspace> {
   List<_FileRow> _remoteFiles = [];
   _FileRow? _localSelected;
   _FileRow? _remoteSelected;
+  SshKeyPair? _key;
+  bool _useKey = true;
   bool _rememberPassword = false;
   bool _showPassword = false;
   String? _activity;
@@ -46,6 +58,13 @@ class _SftpWorkspaceState extends State<SftpWorkspace> {
     super.initState();
     unawaited(
       _run('Loading saved connection', () async {
+        final key = await _storage.readKey();
+        if (key != null) {
+          final pair = await readSshKey(text: key);
+          _update(() => _key = pair);
+        }
+        final host = widget.host;
+        if (host != null) return _fillFrom(host);
         final saved = await _storage.readLastEndpoint();
         if (saved == null || !mounted) return;
         _host.text = saved.host;
@@ -89,6 +108,9 @@ class _SftpWorkspaceState extends State<SftpWorkspace> {
           SftpFfiError_InvalidArgument(:final message) => message,
           SftpFfiError_OperationFailed(:final message) => message,
           SftpFfiError_SessionClosed() => 'This session is closed. Reconnect.',
+          SshKeyFfiError_Unusable(:final message) => message,
+          SshKeyFfiError_WrongPassphrase() => 'That passphrase is not right.',
+          SshKeyFfiError_PassphraseNeeded() => 'This key has a passphrase.',
           FormatException(:final message) => message,
           _ => '$error',
         },
@@ -96,6 +118,25 @@ class _SftpWorkspaceState extends State<SftpWorkspace> {
     } finally {
       _update(() => _activity = null);
     }
+  }
+
+  /// Fill in the form for the machine a VNC server runs on. A VNC login with
+  /// a user name is an account there, which normally works for SFTP as well.
+  Future<void> _fillFrom(VncHost host) async {
+    final last = await _storage.readLastEndpoint();
+    final endpoint = last != null && last.host.toLowerCase() == host.host
+        ? last
+        : Endpoint(host.host, 22, host.username);
+    final own = await _storage.readPassword(endpoint);
+    final shared = own == null && endpoint.username == host.username
+        ? await const VncStorage().readPassword(host)
+        : null;
+    if (!mounted) return;
+    _host.text = endpoint.host;
+    _port.text = '${endpoint.port}';
+    _user.text = endpoint.username;
+    _password.text = own ?? (host.username.isEmpty ? '' : shared ?? '');
+    setState(() => _rememberPassword = own != null);
   }
 
   Endpoint _readEndpoint({bool requireUser = true}) {
@@ -117,6 +158,7 @@ class _SftpWorkspaceState extends State<SftpWorkspace> {
   Future<void> _connect() async {
     final endpoint = _readEndpoint();
     final password = _password.text;
+    final key = _useKey ? _key?.privateText : null;
     final root = await localWorkspace();
     await _readLocal(root);
     final pinned = await _storage.readFingerprint(endpoint);
@@ -125,6 +167,7 @@ class _SftpWorkspaceState extends State<SftpWorkspace> {
       port: endpoint.port,
       username: endpoint.username,
       password: password,
+      privateKey: key,
       pinnedFingerprint: fingerprint,
     );
 
@@ -141,7 +184,7 @@ class _SftpWorkspaceState extends State<SftpWorkspace> {
       );
       if (!approved || !mounted) return;
       await _storage.saveFingerprint(endpoint, challenge.presented);
-      await _connectPinned(endpoint, root, password, challenge.presented);
+      await _connectPinned(endpoint, root, password, key, challenge.presented);
       return;
     } on SftpFfiError_HostKeyChanged catch (mismatch) {
       await _showMismatch(endpoint, mismatch);
@@ -154,6 +197,7 @@ class _SftpWorkspaceState extends State<SftpWorkspace> {
     Endpoint endpoint,
     Directory root,
     String password,
+    String? key,
     String fingerprint,
   ) async {
     try {
@@ -162,6 +206,7 @@ class _SftpWorkspaceState extends State<SftpWorkspace> {
         port: endpoint.port,
         username: endpoint.username,
         password: password,
+        privateKey: key,
         pinnedFingerprint: fingerprint,
       );
       await _connected(endpoint, root, password, session);
@@ -216,7 +261,7 @@ class _SftpWorkspaceState extends State<SftpWorkspace> {
     _password.clear();
     try {
       await _storage.saveLastEndpoint(endpoint);
-      if (_rememberPassword) {
+      if (_rememberPassword && password.isNotEmpty) {
         await _storage.savePassword(endpoint, password);
       } else {
         await _storage.forgetPassword(endpoint);
@@ -244,6 +289,119 @@ class _SftpWorkspaceState extends State<SftpWorkspace> {
         _rememberPassword = false;
       });
     }
+  }
+
+  Future<SshKeyPair> _createKey() async {
+    final pair = await createSshKey(comment: 'OptiVNC on Android');
+    await _storage.saveKey(pair.privateText);
+    _update(() {
+      _key = pair;
+      _useKey = true;
+    });
+    return pair;
+  }
+
+  Future<void> _importKey() async {
+    final file = await openFile();
+    if (file == null) return;
+    if (await file.length() > 64 * 1024) {
+      throw const FormatException('This file is too large for a private key.');
+    }
+    final String text;
+    try {
+      text = await file.readAsString();
+    } on FormatException {
+      throw const FormatException('This file is not a private key.');
+    }
+    SshKeyPair? pair;
+    var title = 'Passphrase of this key';
+    String? passphrase;
+    while (pair == null) {
+      try {
+        pair = await readSshKey(text: text, passphrase: passphrase);
+        continue;
+      } on SshKeyFfiError_PassphraseNeeded {
+        // Ask below.
+      } on SshKeyFfiError_WrongPassphrase {
+        title = 'Not right. Passphrase of this key';
+      }
+      passphrase = await _prompt(title, '', secret: true);
+      if (passphrase == null) return;
+    }
+    await _storage.saveKey(pair.privateText);
+    _update(() {
+      _key = pair;
+      _useKey = true;
+      _message = 'SSH key imported. You can delete the file you chose.';
+    });
+  }
+
+  Future<void> _removeKey() async {
+    if (!await _confirm(
+      'Remove the SSH key?',
+      'This deletes the private key from this phone. Servers that know it '
+          'will ask for a password again. It cannot be recovered from here.',
+      'Remove key',
+    )) {
+      return;
+    }
+    await _storage.forgetKey();
+    _update(() {
+      _key = null;
+      _message = 'SSH key removed.';
+    });
+  }
+
+  Future<void> _shareKey(SshKeyPair key) async {
+    await SharePlus.instance.share(ShareParams(text: key.publicLine));
+  }
+
+  /// Let this phone's key log in to the connected account, then try it.
+  Future<void> _installKey() async {
+    final endpoint = _endpoint!;
+    if (!await _confirm(
+      'Log in here without a password?',
+      '${_key == null ? 'OptiVNC creates an SSH key and adds' : 'OptiVNC adds'} '
+          'its public part to .ssh/authorized_keys of ${endpoint.username} on '
+          '${endpoint.host}. Keys already there are kept, and the password '
+          'keeps working.',
+      'Install key',
+    )) {
+      return;
+    }
+    final key = _key ?? await _createKey();
+    final session = _session;
+    if (session == null) return;
+    final added = await session.installKey(privateKey: key.privateText);
+    _update(() => _activity = 'Trying the key');
+    try {
+      final trial = await SftpSession.connect(
+        host: endpoint.host,
+        port: endpoint.port,
+        username: endpoint.username,
+        password: '',
+        privateKey: key.privateText,
+        pinnedFingerprint: await _storage.readFingerprint(endpoint),
+      );
+      try {
+        await trial.disconnect();
+      } catch (_) {
+        // The login worked; how it ends does not matter.
+      } finally {
+        trial.dispose();
+      }
+    } on SftpFfiError_OperationFailed catch (failure) {
+      throw FormatException(
+        'The key is in .ssh/authorized_keys, but logging in with it failed: '
+        '${failure.message}. The server may read keys from another place or '
+        'not allow them; its administrator can tell.',
+      );
+    }
+    _update(
+      () => _message =
+          '${added ? 'Key installed' : 'The key was already installed'}. '
+          'You can log in here without a password.',
+    );
   }
 
   Future<void> _forgetPin() async {
@@ -444,7 +602,11 @@ class _SftpWorkspaceState extends State<SftpWorkspace> {
     await _readRemote(path);
   }
 
-  Future<String?> _prompt(String title, String initial) async {
+  Future<String?> _prompt(
+    String title,
+    String initial, {
+    bool secret = false,
+  }) async {
     if (!mounted) return null;
     var value = initial;
     return showDialog<String>(
@@ -454,9 +616,13 @@ class _SftpWorkspaceState extends State<SftpWorkspace> {
         content: TextFormField(
           initialValue: initial,
           autofocus: true,
+          obscureText: secret,
+          enableSuggestions: !secret,
+          autocorrect: !secret,
           decoration: InputDecoration(labelText: title),
           onChanged: (text) => value = text,
-          onFieldSubmitted: (text) => Navigator.pop(context, text.trim()),
+          onFieldSubmitted: (text) =>
+              Navigator.pop(context, secret ? text : text.trim()),
         ),
         actions: [
           TextButton(
@@ -464,7 +630,8 @@ class _SftpWorkspaceState extends State<SftpWorkspace> {
             child: const Text('Cancel'),
           ),
           FilledButton(
-            onPressed: () => Navigator.pop(context, value.trim()),
+            onPressed: () =>
+                Navigator.pop(context, secret ? value : value.trim()),
             child: const Text('Continue'),
           ),
         ],
@@ -520,6 +687,14 @@ class _SftpWorkspaceState extends State<SftpWorkspace> {
       appBar: AppBar(
         title: Text(endpoint == null ? 'OptiVNC' : endpoint.address),
         actions: [
+          if (_session != null)
+            IconButton(
+              tooltip: 'Install key on this server',
+              onPressed: _busy
+                  ? null
+                  : () => _run('Installing the key', _installKey),
+              icon: const Icon(Icons.key_outlined),
+            ),
           if (_session != null)
             IconButton(
               tooltip: 'Disconnect',
@@ -592,7 +767,9 @@ class _SftpWorkspaceState extends State<SftpWorkspace> {
                     'Connect to an SFTP server',
                     style: Theme.of(context).textTheme.headlineSmall,
                   ),
-                  const SizedBox(height: 24),
+                  const SizedBox(height: 16),
+                  if (widget.host == null) _vncServers(),
+                  const SizedBox(height: 8),
                   Row(
                     children: [
                       Expanded(
@@ -634,7 +811,9 @@ class _SftpWorkspaceState extends State<SftpWorkspace> {
                     autocorrect: false,
                     onSubmitted: (_) => _run('Connecting', _connect),
                     decoration: InputDecoration(
-                      labelText: 'Password',
+                      labelText: _useKey && _key != null
+                          ? 'Password (if the key is not enough)'
+                          : 'Password',
                       suffixIcon: IconButton(
                         tooltip: _showPassword
                             ? 'Hide password'
@@ -660,6 +839,19 @@ class _SftpWorkspaceState extends State<SftpWorkspace> {
                         ? null
                         : (value) => setState(() => _rememberPassword = value!),
                   ),
+                  SshKeyCard(
+                    publicLine: _key?.publicLine,
+                    fingerprint: _key?.fingerprint,
+                    use: _useKey,
+                    enabled: !_busy,
+                    onUse: (use) => setState(() => _useKey = use),
+                    onCreate: () => _run('Creating an SSH key', _createKey),
+                    onImport: () => _run('Importing an SSH key', _importKey),
+                    onShare: () =>
+                        _run('Sharing the public key', () => _shareKey(_key!)),
+                    onRemove: () => _run('Removing the SSH key', _removeKey),
+                  ),
+                  const SizedBox(height: 12),
                   FilledButton.icon(
                     onPressed: _busy
                         ? null
@@ -696,6 +888,29 @@ class _SftpWorkspaceState extends State<SftpWorkspace> {
         ),
       ),
     ],
+  );
+
+  /// Machines already known from VNC; a tap fills in the form.
+  Widget _vncServers() => ValueListenableBuilder(
+    valueListenable: savedVncHosts,
+    builder: (context, hosts, _) {
+      // One machine may run several VNC servers.
+      final machines = {for (final host in hosts.reversed) host.host: host};
+      return Wrap(
+        spacing: 8,
+        children: [
+          for (final host in machines.values.toList().reversed)
+            ActionChip(
+              avatar: const Icon(Icons.desktop_windows_outlined),
+              label: Text(host.name.isEmpty ? host.host : host.name),
+              tooltip: 'Use ${host.host}',
+              onPressed: _busy
+                  ? null
+                  : () => _run('Filling in the server', () => _fillFrom(host)),
+            ),
+        ],
+      );
+    },
   );
 
   Widget _fileBrowser() {

@@ -183,10 +183,12 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 }
 
 impl VncSession {
-    /// Connect, authenticate and fetch the first frame.
+    /// Connect, authenticate and fetch the first frame. `username` is only
+    /// used by servers that ask for one.
     pub async fn connect(
         host: String,
         port: u16,
+        username: Option<String>,
         password: Option<String>,
         tls_policy: TlsMode,
     ) -> Result<VncSession, VncFfiError> {
@@ -196,8 +198,14 @@ impl VncSession {
             });
         }
         let session =
-            Session::connect_with_policy(&host, port, password.as_deref(), tls_policy.into())
-                .await?;
+            Session::connect_as(
+                &host,
+                port,
+                username.as_deref(),
+                password.as_deref(),
+                tls_policy.into(),
+            )
+            .await?;
         Ok(Self::from_session(session))
     }
 

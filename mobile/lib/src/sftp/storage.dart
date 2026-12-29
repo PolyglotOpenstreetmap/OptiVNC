@@ -31,6 +31,7 @@ class SftpStorage {
 
   static const _store = FlutterSecureStorage();
   static const _lastProfile = 'sftp.lastEndpoint';
+  static const _key = 'ssh.key';
 
   Future<Endpoint?> readLastEndpoint() async {
     final json = await _store.read(key: _lastProfile);
@@ -48,6 +49,14 @@ class SftpStorage {
 
   Future<void> saveLastEndpoint(Endpoint endpoint) =>
       _store.write(key: _lastProfile, value: jsonEncode(endpoint));
+
+  /// The private key this phone logs in with, without a passphrase.
+  Future<String?> readKey() => _store.read(key: _key);
+
+  Future<void> saveKey(String privateText) =>
+      _store.write(key: _key, value: privateText);
+
+  Future<void> forgetKey() => _store.delete(key: _key);
 
   Future<String?> readFingerprint(Endpoint endpoint) =>
       _store.read(key: endpoint.pinKey);

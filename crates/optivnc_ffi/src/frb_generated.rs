@@ -41,7 +41,7 @@ flutter_rust_bridge::frb_generated_boilerplate!(
     default_rust_auto_opaque = RustAutoOpaqueMoi,
 );
 pub(crate) const FLUTTER_RUST_BRIDGE_CODEGEN_VERSION: &str = "2.13.0";
-pub(crate) const FLUTTER_RUST_BRIDGE_CODEGEN_CONTENT_HASH: i32 = 472404364;
+pub(crate) const FLUTTER_RUST_BRIDGE_CODEGEN_CONTENT_HASH: i32 = 394100558;
 
 // Section: executor
 
@@ -75,6 +75,7 @@ fn wire__crate__api__sftp__SftpSession_connect_impl(
             let api_port = <u16>::sse_decode(&mut deserializer);
             let api_username = <String>::sse_decode(&mut deserializer);
             let api_password = <String>::sse_decode(&mut deserializer);
+            let api_private_key = <Option<String>>::sse_decode(&mut deserializer);
             let api_pinned_fingerprint = <Option<String>>::sse_decode(&mut deserializer);
             deserializer.end();
             move |context| async move {
@@ -85,6 +86,7 @@ fn wire__crate__api__sftp__SftpSession_connect_impl(
                             api_port,
                             api_username,
                             api_password,
+                            api_private_key,
                             api_pinned_fingerprint,
                         )
                         .await?;
@@ -264,6 +266,66 @@ fn wire__crate__api__sftp__SftpSession_download_file_impl(
                             &*api_that_guard,
                             api_remote_path,
                             api_local_path,
+                        )
+                        .await?;
+                        std::result::Result::Ok(output_ok)
+                    })()
+                    .await,
+                )
+            }
+        },
+    )
+}
+fn wire__crate__api__sftp__SftpSession_install_key_impl(
+    port_: flutter_rust_bridge::for_generated::MessagePort,
+    ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
+    rust_vec_len_: i32,
+    data_len_: i32,
+) {
+    FLUTTER_RUST_BRIDGE_HANDLER.wrap_async::<flutter_rust_bridge::for_generated::SseCodec, _, _, _>(
+        flutter_rust_bridge::for_generated::TaskInfo {
+            debug_name: "SftpSession_install_key",
+            port: Some(port_),
+            mode: flutter_rust_bridge::for_generated::FfiCallMode::Normal,
+        },
+        move || {
+            let message = unsafe {
+                flutter_rust_bridge::for_generated::Dart2RustMessageSse::from_wire(
+                    ptr_,
+                    rust_vec_len_,
+                    data_len_,
+                )
+            };
+            let mut deserializer =
+                flutter_rust_bridge::for_generated::SseDeserializer::new(message);
+            let api_that = <RustOpaqueMoi<
+                flutter_rust_bridge::for_generated::RustAutoOpaqueInner<SftpSession>,
+            >>::sse_decode(&mut deserializer);
+            let api_private_key = <String>::sse_decode(&mut deserializer);
+            deserializer.end();
+            move |context| async move {
+                transform_result_sse::<_, crate::api::sftp::SftpFfiError>(
+                    (move || async move {
+                        let mut api_that_guard = None;
+                        let decode_indices_ =
+                            flutter_rust_bridge::for_generated::lockable_compute_decode_order(
+                                vec![flutter_rust_bridge::for_generated::LockableOrderInfo::new(
+                                    &api_that, 0, false,
+                                )],
+                            );
+                        for i in decode_indices_ {
+                            match i {
+                                0 => {
+                                    api_that_guard =
+                                        Some(api_that.lockable_decode_async_ref().await)
+                                }
+                                _ => unreachable!(),
+                            }
+                        }
+                        let api_that_guard = api_that_guard.unwrap();
+                        let output_ok = crate::api::sftp::SftpSession::install_key(
+                            &*api_that_guard,
+                            api_private_key,
                         )
                         .await?;
                         std::result::Result::Ok(output_ok)
@@ -588,6 +650,7 @@ fn wire__crate__api__VncSession_connect_impl(
                 flutter_rust_bridge::for_generated::SseDeserializer::new(message);
             let api_host = <String>::sse_decode(&mut deserializer);
             let api_port = <u16>::sse_decode(&mut deserializer);
+            let api_username = <Option<String>>::sse_decode(&mut deserializer);
             let api_password = <Option<String>>::sse_decode(&mut deserializer);
             let api_tls_policy = <crate::api::TlsMode>::sse_decode(&mut deserializer);
             deserializer.end();
@@ -597,6 +660,7 @@ fn wire__crate__api__VncSession_connect_impl(
                         let output_ok = crate::api::VncSession::connect(
                             api_host,
                             api_port,
+                            api_username,
                             api_password,
                             api_tls_policy,
                         )
@@ -1289,6 +1353,39 @@ fn wire__crate__api__VncSession_type_text_impl(
         },
     )
 }
+fn wire__crate__api__sftp__create_ssh_key_impl(
+    port_: flutter_rust_bridge::for_generated::MessagePort,
+    ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
+    rust_vec_len_: i32,
+    data_len_: i32,
+) {
+    FLUTTER_RUST_BRIDGE_HANDLER.wrap_normal::<flutter_rust_bridge::for_generated::SseCodec, _, _>(
+        flutter_rust_bridge::for_generated::TaskInfo {
+            debug_name: "create_ssh_key",
+            port: Some(port_),
+            mode: flutter_rust_bridge::for_generated::FfiCallMode::Normal,
+        },
+        move || {
+            let message = unsafe {
+                flutter_rust_bridge::for_generated::Dart2RustMessageSse::from_wire(
+                    ptr_,
+                    rust_vec_len_,
+                    data_len_,
+                )
+            };
+            let mut deserializer =
+                flutter_rust_bridge::for_generated::SseDeserializer::new(message);
+            let api_comment = <String>::sse_decode(&mut deserializer);
+            deserializer.end();
+            move |context| {
+                transform_result_sse::<_, crate::api::sftp::SshKeyFfiError>((move || {
+                    let output_ok = crate::api::sftp::create_ssh_key(api_comment)?;
+                    std::result::Result::Ok(output_ok)
+                })())
+            }
+        },
+    )
+}
 fn wire__crate__api__forget_certificate_impl(
     port_: flutter_rust_bridge::for_generated::MessagePort,
     ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
@@ -1355,6 +1452,40 @@ fn wire__crate__api__init_app_impl(
                     let output_ok = Ok::<_, ()>({
                         crate::api::init_app();
                     })?;
+                    std::result::Result::Ok(output_ok)
+                })())
+            }
+        },
+    )
+}
+fn wire__crate__api__sftp__read_ssh_key_impl(
+    port_: flutter_rust_bridge::for_generated::MessagePort,
+    ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
+    rust_vec_len_: i32,
+    data_len_: i32,
+) {
+    FLUTTER_RUST_BRIDGE_HANDLER.wrap_normal::<flutter_rust_bridge::for_generated::SseCodec, _, _>(
+        flutter_rust_bridge::for_generated::TaskInfo {
+            debug_name: "read_ssh_key",
+            port: Some(port_),
+            mode: flutter_rust_bridge::for_generated::FfiCallMode::Normal,
+        },
+        move || {
+            let message = unsafe {
+                flutter_rust_bridge::for_generated::Dart2RustMessageSse::from_wire(
+                    ptr_,
+                    rust_vec_len_,
+                    data_len_,
+                )
+            };
+            let mut deserializer =
+                flutter_rust_bridge::for_generated::SseDeserializer::new(message);
+            let api_text = <String>::sse_decode(&mut deserializer);
+            let api_passphrase = <Option<String>>::sse_decode(&mut deserializer);
+            deserializer.end();
+            move |context| {
+                transform_result_sse::<_, crate::api::sftp::SshKeyFfiError>((move || {
+                    let output_ok = crate::api::sftp::read_ssh_key(api_text, api_passphrase)?;
                     std::result::Result::Ok(output_ok)
                 })())
             }
@@ -1864,6 +1995,44 @@ impl SseDecode for crate::api::sftp::SftpFileEntry {
     }
 }
 
+impl SseDecode for crate::api::sftp::SshKeyFfiError {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
+        let mut tag_ = <i32>::sse_decode(deserializer);
+        match tag_ {
+            0 => {
+                return crate::api::sftp::SshKeyFfiError::PassphraseNeeded;
+            }
+            1 => {
+                return crate::api::sftp::SshKeyFfiError::WrongPassphrase;
+            }
+            2 => {
+                let mut var_message = <String>::sse_decode(deserializer);
+                return crate::api::sftp::SshKeyFfiError::Unusable {
+                    message: var_message,
+                };
+            }
+            _ => {
+                unimplemented!("");
+            }
+        }
+    }
+}
+
+impl SseDecode for crate::api::sftp::SshKeyPair {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
+        let mut var_privateText = <String>::sse_decode(deserializer);
+        let mut var_publicLine = <String>::sse_decode(deserializer);
+        let mut var_fingerprint = <String>::sse_decode(deserializer);
+        return crate::api::sftp::SshKeyPair {
+            private_text: var_privateText,
+            public_line: var_publicLine,
+            fingerprint: var_fingerprint,
+        };
+    }
+}
+
 impl SseDecode for crate::api::TlsMode {
     // Codec=Sse (Serialization based), see doc to use other codecs
     fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
@@ -2007,33 +2176,38 @@ fn pde_ffi_dispatcher_primary_impl(
             rust_vec_len,
             data_len,
         ),
-        5 => wire__crate__api__sftp__SftpSession_list_dir_impl(port, ptr, rust_vec_len, data_len),
-        6 => wire__crate__api__sftp__SftpSession_remove_dir_impl(port, ptr, rust_vec_len, data_len),
-        7 => {
+        5 => {
+            wire__crate__api__sftp__SftpSession_install_key_impl(port, ptr, rust_vec_len, data_len)
+        }
+        6 => wire__crate__api__sftp__SftpSession_list_dir_impl(port, ptr, rust_vec_len, data_len),
+        7 => wire__crate__api__sftp__SftpSession_remove_dir_impl(port, ptr, rust_vec_len, data_len),
+        8 => {
             wire__crate__api__sftp__SftpSession_remove_file_impl(port, ptr, rust_vec_len, data_len)
         }
-        8 => {
+        9 => {
             wire__crate__api__sftp__SftpSession_upload_file_impl(port, ptr, rust_vec_len, data_len)
         }
-        10 => wire__crate__api__VncSession_connect_impl(port, ptr, rust_vec_len, data_len),
-        11 => wire__crate__api__VncSession_disconnect_impl(port, ptr, rust_vec_len, data_len),
-        13 => wire__crate__api__VncSession_key_event_impl(port, ptr, rust_vec_len, data_len),
-        14 => wire__crate__api__VncSession_listen_impl(port, ptr, rust_vec_len, data_len),
-        15 => wire__crate__api__VncSession_pointer_button_impl(port, ptr, rust_vec_len, data_len),
-        16 => wire__crate__api__VncSession_pointer_move_impl(port, ptr, rust_vec_len, data_len),
-        17 => wire__crate__api__VncSession_pointer_scroll_impl(port, ptr, rust_vec_len, data_len),
-        18 => wire__crate__api__VncSession_request_full_refresh_impl(
+        11 => wire__crate__api__VncSession_connect_impl(port, ptr, rust_vec_len, data_len),
+        12 => wire__crate__api__VncSession_disconnect_impl(port, ptr, rust_vec_len, data_len),
+        14 => wire__crate__api__VncSession_key_event_impl(port, ptr, rust_vec_len, data_len),
+        15 => wire__crate__api__VncSession_listen_impl(port, ptr, rust_vec_len, data_len),
+        16 => wire__crate__api__VncSession_pointer_button_impl(port, ptr, rust_vec_len, data_len),
+        17 => wire__crate__api__VncSession_pointer_move_impl(port, ptr, rust_vec_len, data_len),
+        18 => wire__crate__api__VncSession_pointer_scroll_impl(port, ptr, rust_vec_len, data_len),
+        19 => wire__crate__api__VncSession_request_full_refresh_impl(
             port,
             ptr,
             rust_vec_len,
             data_len,
         ),
-        20 => wire__crate__api__VncSession_set_clipboard_impl(port, ptr, rust_vec_len, data_len),
-        22 => wire__crate__api__VncSession_type_text_impl(port, ptr, rust_vec_len, data_len),
-        23 => wire__crate__api__forget_certificate_impl(port, ptr, rust_vec_len, data_len),
-        24 => wire__crate__api__init_app_impl(port, ptr, rust_vec_len, data_len),
-        25 => wire__crate__api__set_pin_store_callbacks_impl(port, ptr, rust_vec_len, data_len),
-        26 => wire__crate__api__trust_certificate_impl(port, ptr, rust_vec_len, data_len),
+        21 => wire__crate__api__VncSession_set_clipboard_impl(port, ptr, rust_vec_len, data_len),
+        23 => wire__crate__api__VncSession_type_text_impl(port, ptr, rust_vec_len, data_len),
+        24 => wire__crate__api__sftp__create_ssh_key_impl(port, ptr, rust_vec_len, data_len),
+        25 => wire__crate__api__forget_certificate_impl(port, ptr, rust_vec_len, data_len),
+        26 => wire__crate__api__init_app_impl(port, ptr, rust_vec_len, data_len),
+        27 => wire__crate__api__sftp__read_ssh_key_impl(port, ptr, rust_vec_len, data_len),
+        28 => wire__crate__api__set_pin_store_callbacks_impl(port, ptr, rust_vec_len, data_len),
+        29 => wire__crate__api__trust_certificate_impl(port, ptr, rust_vec_len, data_len),
         _ => unreachable!(),
     }
 }
@@ -2046,11 +2220,11 @@ fn pde_ffi_dispatcher_sync_impl(
 ) -> flutter_rust_bridge::for_generated::WireSyncRust2DartSse {
     // Codec=Pde (Serialization + dispatch), see doc to use other codecs
     match func_id {
-        9 => wire__crate__api__VncSession_ack_frame_impl(ptr, rust_vec_len, data_len),
-        12 => wire__crate__api__VncSession_is_connected_impl(ptr, rust_vec_len, data_len),
-        19 => wire__crate__api__VncSession_server_name_impl(ptr, rust_vec_len, data_len),
-        21 => wire__crate__api__VncSession_take_clipboard_impl(ptr, rust_vec_len, data_len),
-        27 => wire__crate__api__use_memory_pin_store_impl(ptr, rust_vec_len, data_len),
+        10 => wire__crate__api__VncSession_ack_frame_impl(ptr, rust_vec_len, data_len),
+        13 => wire__crate__api__VncSession_is_connected_impl(ptr, rust_vec_len, data_len),
+        20 => wire__crate__api__VncSession_server_name_impl(ptr, rust_vec_len, data_len),
+        22 => wire__crate__api__VncSession_take_clipboard_impl(ptr, rust_vec_len, data_len),
+        30 => wire__crate__api__use_memory_pin_store_impl(ptr, rust_vec_len, data_len),
         _ => unreachable!(),
     }
 }
@@ -2195,6 +2369,51 @@ impl flutter_rust_bridge::IntoIntoDart<crate::api::sftp::SftpFileEntry>
     for crate::api::sftp::SftpFileEntry
 {
     fn into_into_dart(self) -> crate::api::sftp::SftpFileEntry {
+        self
+    }
+}
+// Codec=Dco (DartCObject based), see doc to use other codecs
+impl flutter_rust_bridge::IntoDart for crate::api::sftp::SshKeyFfiError {
+    fn into_dart(self) -> flutter_rust_bridge::for_generated::DartAbi {
+        match self {
+            crate::api::sftp::SshKeyFfiError::PassphraseNeeded => [0.into_dart()].into_dart(),
+            crate::api::sftp::SshKeyFfiError::WrongPassphrase => [1.into_dart()].into_dart(),
+            crate::api::sftp::SshKeyFfiError::Unusable { message } => {
+                [2.into_dart(), message.into_into_dart().into_dart()].into_dart()
+            }
+            _ => {
+                unimplemented!("");
+            }
+        }
+    }
+}
+impl flutter_rust_bridge::for_generated::IntoDartExceptPrimitive
+    for crate::api::sftp::SshKeyFfiError
+{
+}
+impl flutter_rust_bridge::IntoIntoDart<crate::api::sftp::SshKeyFfiError>
+    for crate::api::sftp::SshKeyFfiError
+{
+    fn into_into_dart(self) -> crate::api::sftp::SshKeyFfiError {
+        self
+    }
+}
+// Codec=Dco (DartCObject based), see doc to use other codecs
+impl flutter_rust_bridge::IntoDart for crate::api::sftp::SshKeyPair {
+    fn into_dart(self) -> flutter_rust_bridge::for_generated::DartAbi {
+        [
+            self.private_text.into_into_dart().into_dart(),
+            self.public_line.into_into_dart().into_dart(),
+            self.fingerprint.into_into_dart().into_dart(),
+        ]
+        .into_dart()
+    }
+}
+impl flutter_rust_bridge::for_generated::IntoDartExceptPrimitive for crate::api::sftp::SshKeyPair {}
+impl flutter_rust_bridge::IntoIntoDart<crate::api::sftp::SshKeyPair>
+    for crate::api::sftp::SshKeyPair
+{
+    fn into_into_dart(self) -> crate::api::sftp::SshKeyPair {
         self
     }
 }
@@ -2503,6 +2722,36 @@ impl SseEncode for crate::api::sftp::SftpFileEntry {
         <u64>::sse_encode(self.size, serializer);
         <bool>::sse_encode(self.is_directory, serializer);
         <Option<u32>>::sse_encode(self.modified_at, serializer);
+    }
+}
+
+impl SseEncode for crate::api::sftp::SshKeyFfiError {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
+        match self {
+            crate::api::sftp::SshKeyFfiError::PassphraseNeeded => {
+                <i32>::sse_encode(0, serializer);
+            }
+            crate::api::sftp::SshKeyFfiError::WrongPassphrase => {
+                <i32>::sse_encode(1, serializer);
+            }
+            crate::api::sftp::SshKeyFfiError::Unusable { message } => {
+                <i32>::sse_encode(2, serializer);
+                <String>::sse_encode(message, serializer);
+            }
+            _ => {
+                unimplemented!("");
+            }
+        }
+    }
+}
+
+impl SseEncode for crate::api::sftp::SshKeyPair {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
+        <String>::sse_encode(self.private_text, serializer);
+        <String>::sse_encode(self.public_line, serializer);
+        <String>::sse_encode(self.fingerprint, serializer);
     }
 }
 

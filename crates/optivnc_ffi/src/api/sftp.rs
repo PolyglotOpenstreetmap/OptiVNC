@@ -4,7 +4,9 @@ use std::time::Duration;
 
 use flutter_rust_bridge::frb;
 use tokio::sync::{Mutex as AsyncMutex, watch};
-use optivnc_ssh::{HashAlg, HostKeyPolicy, PublicKey, SftpConnection, SshConnectOptions};
+use optivnc_ssh::{
+    HashAlg, HostKeyPolicy, KeyError, PublicKey, SftpConnection, SshConnectOptions, SshKey,
+};
 
 const CLIENT_ID: &str = concat!("SSH-2.0-OptiVNC_", env!("CARGO_PKG_VERSION"));
 
@@ -33,6 +35,65 @@ impl From<String> for SftpFfiError {
     fn from(message: String) -> Self {
         Self::OperationFailed { message }
     }
+}
+
+/// Why a private key could not be read.
+#[derive(Debug, PartialEq, Eq)]
+pub enum SshKeyFfiError {
+    /// Ask for the passphrase and try again.
+    PassphraseNeeded,
+    WrongPassphrase,
+    Unusable {
+        message: String,
+    },
+}
+
+impl From<KeyError> for SshKeyFfiError {
+    fn from(error: KeyError) -> Self {
+        match error {
+            KeyError::PassphraseNeeded => Self::PassphraseNeeded,
+            KeyError::WrongPassphrase => Self::WrongPassphrase,
+            KeyError::Unusable(message) => Self::Unusable { message },
+        }
+    }
+}
+
+/// A key pair for logging in over SSH.
+pub struct SshKeyPair {
+    /// Without a passphrase: keep it in secure storage only.
+    pub private_text: String,
+    /// The line for the server's `authorized_keys`.
+    pub public_line: String,
+    pub fingerprint: String,
+}
+
+fn describe(key: &SshKey) -> Result<SshKeyPair, SshKeyFfiError> {
+    let unusable = |message| SshKeyFfiError::Unusable { message };
+    Ok(SshKeyPair {
+        private_text: key.private_text().map_err(unusable)?,
+        public_line: key.public_line().map_err(unusable)?,
+        fingerprint: key.fingerprint(),
+    })
+}
+
+/// Create an Ed25519 key pair.
+pub fn create_ssh_key(comment: String) -> Result<SshKeyPair, SshKeyFfiError> {
+    let key = SshKey::generate(&comment).map_err(|message| SshKeyFfiError::Unusable { message })?;
+    describe(&key)
+}
+
+/// Read a private key file, unlocking it if it has a passphrase.
+pub fn read_ssh_key(
+    text: String,
+    passphrase: Option<String>,
+) -> Result<SshKeyPair, SshKeyFfiError> {
+    describe(&SshKey::read(&text, passphrase.as_deref())?)
+}
+
+fn stored_key(text: &str) -> Result<SshKey, SftpFfiError> {
+    SshKey::read(text, None).map_err(|_| SftpFfiError::InvalidArgument {
+        message: "The saved SSH key cannot be read. Remove it and add it again".into(),
+    })
 }
 
 /// Metadata reported by the remote server.
@@ -74,11 +135,15 @@ impl SftpSession {
     /// With no known pin, pass `None` to discover the fingerprint without
     /// authenticating. Store an approved fingerprint by host and port and
     /// provide it on every subsequent connection.
+    ///
+    /// `private_key` is a key without a passphrase, as in `SshKeyPair`. It is
+    /// tried first; the password may then be empty.
     pub async fn connect(
         host: String,
         port: u16,
         username: String,
         password: String,
+        private_key: Option<String>,
         pinned_fingerprint: Option<String>,
     ) -> Result<Self, SftpFfiError> {
         if host.trim().is_empty() || username.trim().is_empty() || port == 0 {
@@ -86,6 +151,12 @@ impl SftpSession {
                 message: "Enter a host, username and nonzero SSH port".into(),
             });
         }
+        let key = private_key.as_deref().map(stored_key).transpose()?;
+        let passwords = if key.is_some() && password.is_empty() {
+            Vec::new()
+        } else {
+            vec![password]
+        };
         let policy = Arc::new(PinCheck {
             expected: pinned_fingerprint,
             rejected: Mutex::new(None),
@@ -94,10 +165,11 @@ impl SftpSession {
             host.trim(),
             port,
             username,
-            vec![password],
+            passwords,
             CLIENT_ID,
             policy.clone(),
-        );
+        )
+        .with_key(key);
         let result =
             tokio::time::timeout(Duration::from_secs(30), SftpConnection::connect(options)).await;
         if let Some(presented) = policy.rejected.lock().ok().and_then(|mut key| key.take()) {
@@ -230,6 +302,15 @@ impl SftpSession {
                 .await?)
         })
         .await
+    }
+
+    /// Allow the key to log in to this account by adding it to
+    /// `.ssh/authorized_keys`. Returns whether it had to be added. Connect
+    /// with the key to find out whether the server accepts it.
+    pub async fn install_key(&self, private_key: String) -> Result<bool, SftpFfiError> {
+        let key = stored_key(&private_key)?;
+        self.until_closed(async { Ok(self.connected().await?.files().install_key(&key).await?) })
+            .await
     }
 
     /// Close the connection, abandoning any operation in progress. That

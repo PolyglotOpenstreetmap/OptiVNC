@@ -913,3 +913,467 @@ abstract class SftpFfiError_OperationFailed extends SftpFfiError {
   >
   get copyWith => throw _privateConstructorUsedError;
 }
+
+/// @nodoc
+mixin _$SshKeyFfiError {
+  @optionalTypeArgs
+  TResult when<TResult extends Object?>({
+    required TResult Function() passphraseNeeded,
+    required TResult Function() wrongPassphrase,
+    required TResult Function(String message) unusable,
+  }) => throw _privateConstructorUsedError;
+  @optionalTypeArgs
+  TResult? whenOrNull<TResult extends Object?>({
+    TResult? Function()? passphraseNeeded,
+    TResult? Function()? wrongPassphrase,
+    TResult? Function(String message)? unusable,
+  }) => throw _privateConstructorUsedError;
+  @optionalTypeArgs
+  TResult maybeWhen<TResult extends Object?>({
+    TResult Function()? passphraseNeeded,
+    TResult Function()? wrongPassphrase,
+    TResult Function(String message)? unusable,
+    required TResult orElse(),
+  }) => throw _privateConstructorUsedError;
+  @optionalTypeArgs
+  TResult map<TResult extends Object?>({
+    required TResult Function(SshKeyFfiError_PassphraseNeeded value)
+    passphraseNeeded,
+    required TResult Function(SshKeyFfiError_WrongPassphrase value)
+    wrongPassphrase,
+    required TResult Function(SshKeyFfiError_Unusable value) unusable,
+  }) => throw _privateConstructorUsedError;
+  @optionalTypeArgs
+  TResult? mapOrNull<TResult extends Object?>({
+    TResult? Function(SshKeyFfiError_PassphraseNeeded value)? passphraseNeeded,
+    TResult? Function(SshKeyFfiError_WrongPassphrase value)? wrongPassphrase,
+    TResult? Function(SshKeyFfiError_Unusable value)? unusable,
+  }) => throw _privateConstructorUsedError;
+  @optionalTypeArgs
+  TResult maybeMap<TResult extends Object?>({
+    TResult Function(SshKeyFfiError_PassphraseNeeded value)? passphraseNeeded,
+    TResult Function(SshKeyFfiError_WrongPassphrase value)? wrongPassphrase,
+    TResult Function(SshKeyFfiError_Unusable value)? unusable,
+    required TResult orElse(),
+  }) => throw _privateConstructorUsedError;
+}
+
+/// @nodoc
+abstract class $SshKeyFfiErrorCopyWith<$Res> {
+  factory $SshKeyFfiErrorCopyWith(
+    SshKeyFfiError value,
+    $Res Function(SshKeyFfiError) then,
+  ) = _$SshKeyFfiErrorCopyWithImpl<$Res, SshKeyFfiError>;
+}
+
+/// @nodoc
+class _$SshKeyFfiErrorCopyWithImpl<$Res, $Val extends SshKeyFfiError>
+    implements $SshKeyFfiErrorCopyWith<$Res> {
+  _$SshKeyFfiErrorCopyWithImpl(this._value, this._then);
+
+  // ignore: unused_field
+  final $Val _value;
+  // ignore: unused_field
+  final $Res Function($Val) _then;
+
+  /// Create a copy of SshKeyFfiError
+  /// with the given fields replaced by the non-null parameter values.
+}
+
+/// @nodoc
+abstract class _$$SshKeyFfiError_PassphraseNeededImplCopyWith<$Res> {
+  factory _$$SshKeyFfiError_PassphraseNeededImplCopyWith(
+    _$SshKeyFfiError_PassphraseNeededImpl value,
+    $Res Function(_$SshKeyFfiError_PassphraseNeededImpl) then,
+  ) = __$$SshKeyFfiError_PassphraseNeededImplCopyWithImpl<$Res>;
+}
+
+/// @nodoc
+class __$$SshKeyFfiError_PassphraseNeededImplCopyWithImpl<$Res>
+    extends
+        _$SshKeyFfiErrorCopyWithImpl<
+          $Res,
+          _$SshKeyFfiError_PassphraseNeededImpl
+        >
+    implements _$$SshKeyFfiError_PassphraseNeededImplCopyWith<$Res> {
+  __$$SshKeyFfiError_PassphraseNeededImplCopyWithImpl(
+    _$SshKeyFfiError_PassphraseNeededImpl _value,
+    $Res Function(_$SshKeyFfiError_PassphraseNeededImpl) _then,
+  ) : super(_value, _then);
+
+  /// Create a copy of SshKeyFfiError
+  /// with the given fields replaced by the non-null parameter values.
+}
+
+/// @nodoc
+
+class _$SshKeyFfiError_PassphraseNeededImpl
+    extends SshKeyFfiError_PassphraseNeeded {
+  const _$SshKeyFfiError_PassphraseNeededImpl() : super._();
+
+  @override
+  String toString() {
+    return 'SshKeyFfiError.passphraseNeeded()';
+  }
+
+  @override
+  bool operator ==(Object other) {
+    return identical(this, other) ||
+        (other.runtimeType == runtimeType &&
+            other is _$SshKeyFfiError_PassphraseNeededImpl);
+  }
+
+  @override
+  int get hashCode => runtimeType.hashCode;
+
+  @override
+  @optionalTypeArgs
+  TResult when<TResult extends Object?>({
+    required TResult Function() passphraseNeeded,
+    required TResult Function() wrongPassphrase,
+    required TResult Function(String message) unusable,
+  }) {
+    return passphraseNeeded();
+  }
+
+  @override
+  @optionalTypeArgs
+  TResult? whenOrNull<TResult extends Object?>({
+    TResult? Function()? passphraseNeeded,
+    TResult? Function()? wrongPassphrase,
+    TResult? Function(String message)? unusable,
+  }) {
+    return passphraseNeeded?.call();
+  }
+
+  @override
+  @optionalTypeArgs
+  TResult maybeWhen<TResult extends Object?>({
+    TResult Function()? passphraseNeeded,
+    TResult Function()? wrongPassphrase,
+    TResult Function(String message)? unusable,
+    required TResult orElse(),
+  }) {
+    if (passphraseNeeded != null) {
+      return passphraseNeeded();
+    }
+    return orElse();
+  }
+
+  @override
+  @optionalTypeArgs
+  TResult map<TResult extends Object?>({
+    required TResult Function(SshKeyFfiError_PassphraseNeeded value)
+    passphraseNeeded,
+    required TResult Function(SshKeyFfiError_WrongPassphrase value)
+    wrongPassphrase,
+    required TResult Function(SshKeyFfiError_Unusable value) unusable,
+  }) {
+    return passphraseNeeded(this);
+  }
+
+  @override
+  @optionalTypeArgs
+  TResult? mapOrNull<TResult extends Object?>({
+    TResult? Function(SshKeyFfiError_PassphraseNeeded value)? passphraseNeeded,
+    TResult? Function(SshKeyFfiError_WrongPassphrase value)? wrongPassphrase,
+    TResult? Function(SshKeyFfiError_Unusable value)? unusable,
+  }) {
+    return passphraseNeeded?.call(this);
+  }
+
+  @override
+  @optionalTypeArgs
+  TResult maybeMap<TResult extends Object?>({
+    TResult Function(SshKeyFfiError_PassphraseNeeded value)? passphraseNeeded,
+    TResult Function(SshKeyFfiError_WrongPassphrase value)? wrongPassphrase,
+    TResult Function(SshKeyFfiError_Unusable value)? unusable,
+    required TResult orElse(),
+  }) {
+    if (passphraseNeeded != null) {
+      return passphraseNeeded(this);
+    }
+    return orElse();
+  }
+}
+
+abstract class SshKeyFfiError_PassphraseNeeded extends SshKeyFfiError {
+  const factory SshKeyFfiError_PassphraseNeeded() =
+      _$SshKeyFfiError_PassphraseNeededImpl;
+  const SshKeyFfiError_PassphraseNeeded._() : super._();
+}
+
+/// @nodoc
+abstract class _$$SshKeyFfiError_WrongPassphraseImplCopyWith<$Res> {
+  factory _$$SshKeyFfiError_WrongPassphraseImplCopyWith(
+    _$SshKeyFfiError_WrongPassphraseImpl value,
+    $Res Function(_$SshKeyFfiError_WrongPassphraseImpl) then,
+  ) = __$$SshKeyFfiError_WrongPassphraseImplCopyWithImpl<$Res>;
+}
+
+/// @nodoc
+class __$$SshKeyFfiError_WrongPassphraseImplCopyWithImpl<$Res>
+    extends
+        _$SshKeyFfiErrorCopyWithImpl<$Res, _$SshKeyFfiError_WrongPassphraseImpl>
+    implements _$$SshKeyFfiError_WrongPassphraseImplCopyWith<$Res> {
+  __$$SshKeyFfiError_WrongPassphraseImplCopyWithImpl(
+    _$SshKeyFfiError_WrongPassphraseImpl _value,
+    $Res Function(_$SshKeyFfiError_WrongPassphraseImpl) _then,
+  ) : super(_value, _then);
+
+  /// Create a copy of SshKeyFfiError
+  /// with the given fields replaced by the non-null parameter values.
+}
+
+/// @nodoc
+
+class _$SshKeyFfiError_WrongPassphraseImpl
+    extends SshKeyFfiError_WrongPassphrase {
+  const _$SshKeyFfiError_WrongPassphraseImpl() : super._();
+
+  @override
+  String toString() {
+    return 'SshKeyFfiError.wrongPassphrase()';
+  }
+
+  @override
+  bool operator ==(Object other) {
+    return identical(this, other) ||
+        (other.runtimeType == runtimeType &&
+            other is _$SshKeyFfiError_WrongPassphraseImpl);
+  }
+
+  @override
+  int get hashCode => runtimeType.hashCode;
+
+  @override
+  @optionalTypeArgs
+  TResult when<TResult extends Object?>({
+    required TResult Function() passphraseNeeded,
+    required TResult Function() wrongPassphrase,
+    required TResult Function(String message) unusable,
+  }) {
+    return wrongPassphrase();
+  }
+
+  @override
+  @optionalTypeArgs
+  TResult? whenOrNull<TResult extends Object?>({
+    TResult? Function()? passphraseNeeded,
+    TResult? Function()? wrongPassphrase,
+    TResult? Function(String message)? unusable,
+  }) {
+    return wrongPassphrase?.call();
+  }
+
+  @override
+  @optionalTypeArgs
+  TResult maybeWhen<TResult extends Object?>({
+    TResult Function()? passphraseNeeded,
+    TResult Function()? wrongPassphrase,
+    TResult Function(String message)? unusable,
+    required TResult orElse(),
+  }) {
+    if (wrongPassphrase != null) {
+      return wrongPassphrase();
+    }
+    return orElse();
+  }
+
+  @override
+  @optionalTypeArgs
+  TResult map<TResult extends Object?>({
+    required TResult Function(SshKeyFfiError_PassphraseNeeded value)
+    passphraseNeeded,
+    required TResult Function(SshKeyFfiError_WrongPassphrase value)
+    wrongPassphrase,
+    required TResult Function(SshKeyFfiError_Unusable value) unusable,
+  }) {
+    return wrongPassphrase(this);
+  }
+
+  @override
+  @optionalTypeArgs
+  TResult? mapOrNull<TResult extends Object?>({
+    TResult? Function(SshKeyFfiError_PassphraseNeeded value)? passphraseNeeded,
+    TResult? Function(SshKeyFfiError_WrongPassphrase value)? wrongPassphrase,
+    TResult? Function(SshKeyFfiError_Unusable value)? unusable,
+  }) {
+    return wrongPassphrase?.call(this);
+  }
+
+  @override
+  @optionalTypeArgs
+  TResult maybeMap<TResult extends Object?>({
+    TResult Function(SshKeyFfiError_PassphraseNeeded value)? passphraseNeeded,
+    TResult Function(SshKeyFfiError_WrongPassphrase value)? wrongPassphrase,
+    TResult Function(SshKeyFfiError_Unusable value)? unusable,
+    required TResult orElse(),
+  }) {
+    if (wrongPassphrase != null) {
+      return wrongPassphrase(this);
+    }
+    return orElse();
+  }
+}
+
+abstract class SshKeyFfiError_WrongPassphrase extends SshKeyFfiError {
+  const factory SshKeyFfiError_WrongPassphrase() =
+      _$SshKeyFfiError_WrongPassphraseImpl;
+  const SshKeyFfiError_WrongPassphrase._() : super._();
+}
+
+/// @nodoc
+abstract class _$$SshKeyFfiError_UnusableImplCopyWith<$Res> {
+  factory _$$SshKeyFfiError_UnusableImplCopyWith(
+    _$SshKeyFfiError_UnusableImpl value,
+    $Res Function(_$SshKeyFfiError_UnusableImpl) then,
+  ) = __$$SshKeyFfiError_UnusableImplCopyWithImpl<$Res>;
+  @useResult
+  $Res call({String message});
+}
+
+/// @nodoc
+class __$$SshKeyFfiError_UnusableImplCopyWithImpl<$Res>
+    extends _$SshKeyFfiErrorCopyWithImpl<$Res, _$SshKeyFfiError_UnusableImpl>
+    implements _$$SshKeyFfiError_UnusableImplCopyWith<$Res> {
+  __$$SshKeyFfiError_UnusableImplCopyWithImpl(
+    _$SshKeyFfiError_UnusableImpl _value,
+    $Res Function(_$SshKeyFfiError_UnusableImpl) _then,
+  ) : super(_value, _then);
+
+  /// Create a copy of SshKeyFfiError
+  /// with the given fields replaced by the non-null parameter values.
+  @pragma('vm:prefer-inline')
+  @override
+  $Res call({Object? message = null}) {
+    return _then(
+      _$SshKeyFfiError_UnusableImpl(
+        message: null == message
+            ? _value.message
+            : message // ignore: cast_nullable_to_non_nullable
+                  as String,
+      ),
+    );
+  }
+}
+
+/// @nodoc
+
+class _$SshKeyFfiError_UnusableImpl extends SshKeyFfiError_Unusable {
+  const _$SshKeyFfiError_UnusableImpl({required this.message}) : super._();
+
+  @override
+  final String message;
+
+  @override
+  String toString() {
+    return 'SshKeyFfiError.unusable(message: $message)';
+  }
+
+  @override
+  bool operator ==(Object other) {
+    return identical(this, other) ||
+        (other.runtimeType == runtimeType &&
+            other is _$SshKeyFfiError_UnusableImpl &&
+            (identical(other.message, message) || other.message == message));
+  }
+
+  @override
+  int get hashCode => Object.hash(runtimeType, message);
+
+  /// Create a copy of SshKeyFfiError
+  /// with the given fields replaced by the non-null parameter values.
+  @JsonKey(includeFromJson: false, includeToJson: false)
+  @override
+  @pragma('vm:prefer-inline')
+  _$$SshKeyFfiError_UnusableImplCopyWith<_$SshKeyFfiError_UnusableImpl>
+  get copyWith =>
+      __$$SshKeyFfiError_UnusableImplCopyWithImpl<
+        _$SshKeyFfiError_UnusableImpl
+      >(this, _$identity);
+
+  @override
+  @optionalTypeArgs
+  TResult when<TResult extends Object?>({
+    required TResult Function() passphraseNeeded,
+    required TResult Function() wrongPassphrase,
+    required TResult Function(String message) unusable,
+  }) {
+    return unusable(message);
+  }
+
+  @override
+  @optionalTypeArgs
+  TResult? whenOrNull<TResult extends Object?>({
+    TResult? Function()? passphraseNeeded,
+    TResult? Function()? wrongPassphrase,
+    TResult? Function(String message)? unusable,
+  }) {
+    return unusable?.call(message);
+  }
+
+  @override
+  @optionalTypeArgs
+  TResult maybeWhen<TResult extends Object?>({
+    TResult Function()? passphraseNeeded,
+    TResult Function()? wrongPassphrase,
+    TResult Function(String message)? unusable,
+    required TResult orElse(),
+  }) {
+    if (unusable != null) {
+      return unusable(message);
+    }
+    return orElse();
+  }
+
+  @override
+  @optionalTypeArgs
+  TResult map<TResult extends Object?>({
+    required TResult Function(SshKeyFfiError_PassphraseNeeded value)
+    passphraseNeeded,
+    required TResult Function(SshKeyFfiError_WrongPassphrase value)
+    wrongPassphrase,
+    required TResult Function(SshKeyFfiError_Unusable value) unusable,
+  }) {
+    return unusable(this);
+  }
+
+  @override
+  @optionalTypeArgs
+  TResult? mapOrNull<TResult extends Object?>({
+    TResult? Function(SshKeyFfiError_PassphraseNeeded value)? passphraseNeeded,
+    TResult? Function(SshKeyFfiError_WrongPassphrase value)? wrongPassphrase,
+    TResult? Function(SshKeyFfiError_Unusable value)? unusable,
+  }) {
+    return unusable?.call(this);
+  }
+
+  @override
+  @optionalTypeArgs
+  TResult maybeMap<TResult extends Object?>({
+    TResult Function(SshKeyFfiError_PassphraseNeeded value)? passphraseNeeded,
+    TResult Function(SshKeyFfiError_WrongPassphrase value)? wrongPassphrase,
+    TResult Function(SshKeyFfiError_Unusable value)? unusable,
+    required TResult orElse(),
+  }) {
+    if (unusable != null) {
+      return unusable(this);
+    }
+    return orElse();
+  }
+}
+
+abstract class SshKeyFfiError_Unusable extends SshKeyFfiError {
+  const factory SshKeyFfiError_Unusable({required String message}) =
+      _$SshKeyFfiError_UnusableImpl;
+  const SshKeyFfiError_Unusable._() : super._();
+
+  String get message;
+
+  /// Create a copy of SshKeyFfiError
+  /// with the given fields replaced by the non-null parameter values.
+  @JsonKey(includeFromJson: false, includeToJson: false)
+  _$$SshKeyFfiError_UnusableImplCopyWith<_$SshKeyFfiError_UnusableImpl>
+  get copyWith => throw _privateConstructorUsedError;
+}

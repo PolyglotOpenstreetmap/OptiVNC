@@ -188,7 +188,7 @@ async fn core_errors_map_to_typed_variants() {
 
 #[tokio::test]
 async fn empty_host_is_rejected_before_connecting() {
-    let r = VncSession::connect("  ".into(), 5900, None, crate::api::TlsMode::Off).await;
+    let r = VncSession::connect("  ".into(), 5900, None, None, crate::api::TlsMode::Off).await;
     assert!(matches!(r, Err(VncFfiError::InvalidArgument { .. })));
 }
 
@@ -372,4 +372,32 @@ async fn idle_pump_stops_when_the_listener_is_gone() {
         .await
         .expect("pump kept running")
         .unwrap();
+}
+
+#[test]
+fn ssh_keys_are_created_and_read_back() {
+    use crate::api::sftp::{SshKeyFfiError, create_ssh_key, read_ssh_key};
+    let made = create_ssh_key("phone".into()).ok().unwrap();
+    let read = read_ssh_key(made.private_text, None).ok().unwrap();
+    assert_eq!(read.public_line, made.public_line);
+    assert_eq!(read.fingerprint, made.fingerprint);
+    assert!(matches!(
+        read_ssh_key(made.public_line, None),
+        Err(SshKeyFfiError::Unusable { .. })
+    ));
+}
+
+#[tokio::test]
+async fn a_damaged_saved_key_is_reported_before_connecting() {
+    use crate::api::sftp::{SftpFfiError, SftpSession};
+    let result = SftpSession::connect(
+        "127.0.0.1".into(),
+        1,
+        "user".into(),
+        String::new(),
+        Some("damaged".into()),
+        None,
+    )
+    .await;
+    assert!(matches!(result, Err(SftpFfiError::InvalidArgument { .. })));
 }

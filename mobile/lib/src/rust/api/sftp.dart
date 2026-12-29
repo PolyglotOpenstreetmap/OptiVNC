@@ -9,26 +9,42 @@ import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart';
 import 'package:freezed_annotation/freezed_annotation.dart' hide protected;
 part 'sftp.freezed.dart';
 
-// These functions are ignored because they are not marked as `pub`: `connected`, `until_closed`
+// These functions are ignored because they are not marked as `pub`: `connected`, `describe`, `stored_key`, `until_closed`
 // These types are ignored because they are neither used by any `pub` functions nor (for structs and enums) marked `#[frb(unignore)]`: `PinCheck`
-// These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `check`, `fmt`, `from`
+// These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `assert_fields_are_eq`, `check`, `eq`, `fmt`, `fmt`, `from`, `from`
+
+/// Create an Ed25519 key pair.
+Future<SshKeyPair> createSshKey({required String comment}) =>
+    OptiVncRust.instance.api.crateApiSftpCreateSshKey(comment: comment);
+
+/// Read a private key file, unlocking it if it has a passphrase.
+Future<SshKeyPair> readSshKey({required String text, String? passphrase}) =>
+    OptiVncRust.instance.api.crateApiSftpReadSshKey(
+      text: text,
+      passphrase: passphrase,
+    );
 
 // Rust type: RustOpaqueMoi<flutter_rust_bridge::for_generated::RustAutoOpaqueInner<SftpSession>>
 abstract class SftpSession implements RustOpaqueInterface {
   /// With no known pin, pass `None` to discover the fingerprint without
   /// authenticating. Store an approved fingerprint by host and port and
   /// provide it on every subsequent connection.
+  ///
+  /// `private_key` is a key without a passphrase, as in `SshKeyPair`. It is
+  /// tried first; the password may then be empty.
   static Future<SftpSession> connect({
     required String host,
     required int port,
     required String username,
     required String password,
+    String? privateKey,
     String? pinnedFingerprint,
   }) => OptiVncRust.instance.api.crateApiSftpSftpSessionConnect(
     host: host,
     port: port,
     username: username,
     password: password,
+    privateKey: privateKey,
     pinnedFingerprint: pinnedFingerprint,
   );
 
@@ -44,6 +60,11 @@ abstract class SftpSession implements RustOpaqueInterface {
     required String remotePath,
     required String localPath,
   });
+
+  /// Allow the key to log in to this account by adding it to
+  /// `.ssh/authorized_keys`. Returns whether it had to be added. Connect
+  /// with the key to find out whether the server accepts it.
+  Future<bool> installKey({required String privateKey});
 
   Future<List<SftpFileEntry>> listDir({required String remotePath});
 
@@ -112,4 +133,46 @@ class SftpFileEntry {
           size == other.size &&
           isDirectory == other.isDirectory &&
           modifiedAt == other.modifiedAt;
+}
+
+@freezed
+sealed class SshKeyFfiError with _$SshKeyFfiError implements FrbException {
+  const SshKeyFfiError._();
+
+  /// Ask for the passphrase and try again.
+  const factory SshKeyFfiError.passphraseNeeded() =
+      SshKeyFfiError_PassphraseNeeded;
+  const factory SshKeyFfiError.wrongPassphrase() =
+      SshKeyFfiError_WrongPassphrase;
+  const factory SshKeyFfiError.unusable({required String message}) =
+      SshKeyFfiError_Unusable;
+}
+
+/// A key pair for logging in over SSH.
+class SshKeyPair {
+  /// Without a passphrase: keep it in secure storage only.
+  final String privateText;
+
+  /// The line for the server's `authorized_keys`.
+  final String publicLine;
+  final String fingerprint;
+
+  const SshKeyPair({
+    required this.privateText,
+    required this.publicLine,
+    required this.fingerprint,
+  });
+
+  @override
+  int get hashCode =>
+      privateText.hashCode ^ publicLine.hashCode ^ fingerprint.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is SshKeyPair &&
+          runtimeType == other.runtimeType &&
+          privateText == other.privateText &&
+          publicLine == other.publicLine &&
+          fingerprint == other.fingerprint;
 }

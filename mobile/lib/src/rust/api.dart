@@ -58,15 +58,18 @@ abstract class VncSession implements RustOpaqueInterface {
   /// Call after Dart has consumed a frame; lets the next one through.
   void ackFrame();
 
-  /// Connect, authenticate and fetch the first frame.
+  /// Connect, authenticate and fetch the first frame. `username` is only
+  /// used by servers that ask for one.
   static Future<VncSession> connect({
     required String host,
     required int port,
+    String? username,
     String? password,
     required TlsMode tlsPolicy,
   }) => OptiVncRust.instance.api.crateApiVncSessionConnect(
     host: host,
     port: port,
+    username: username,
     password: password,
     tlsPolicy: tlsPolicy,
   );

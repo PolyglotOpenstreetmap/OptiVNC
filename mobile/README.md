@@ -1,6 +1,59 @@
 # OptiVNC mobile
 
-Connect to an SFTP server with its hostname, port, username, and password.
+The app opens on **VNC**; **SFTP** is the other tab.
+
+## VNC
+
+Enter the host, port and password of a VNC server and tap **Connect**. A
+Raspberry Pi with RealVNC Server also needs a username: use the name and
+password of your account on the Pi.
+Servers you have connected to are listed below the form. The password is
+kept in secure storage if you enable **Remember password**.
+
+**Require encryption** is on by default and refuses servers that cannot
+encrypt the session. With it off, OptiVNC still uses encryption where the
+server offers it. Turn it off for one server only if you trust the network in
+between.
+
+| Security type | Session | Used by |
+|---------------|---------|---------|
+| None (1), VNC password (2), Tight (16) | not encrypted | most servers, TightVNC |
+| VeNCrypt (19): TLS and X509, each with None, Vnc or Plain | encrypted | TigerVNC, wayvnc, QEMU |
+| RSA-AES (5, 129), two-step (13, 133) | encrypted | RealVNC, TigerVNC, wayvnc |
+| RSA-AES for the login only (6, 130) | not encrypted | RealVNC, TigerVNC |
+| Apple (30) | not encrypted | macOS Screen Sharing, wayvnc |
+
+TLS without a certificate, TigerVNC's default, keeps others from listening
+in but cannot tell you that the server is the right one.
+
+The key or certificate a server presents on the first connection is remembered; if it
+changes, the app shows both fingerprints and asks before it connects.
+
+| Gesture | Effect |
+|---------|--------|
+| Tap, double tap | Click, double click |
+| Long press | Right click |
+| Drag with one finger | Drag with the left button |
+| Pinch | Zoom |
+| Drag with two fingers | Scroll; when zoomed in, move the view |
+
+The bar at the bottom opens the keyboard, switches one finger to scrolling
+and has the keys a phone keyboard lacks. Ctrl, Alt, Shift and Win apply to
+the next key.
+
+On Android the app opens `vnc://host[:port]` links. It connects at once to
+a saved server; for any other it fills in the form and waits. A password in
+a link is ignored.
+
+## SFTP
+
+The folder button next to a saved VNC server, or **Files on this server** in
+the menu of an open session, starts here with that server filled in; the
+desktop stays connected. The SFTP tab also offers your saved VNC servers. If
+the VNC login has a username, its saved password is filled in too.
+
+Connect to an SFTP server with its hostname, port, username, and password or
+SSH key.
 On first use, compare the fingerprint with a trusted source before
 approving it. If the fingerprint changes, verify the change with the
 server administrator before using **Forget fingerprint** to start a new
@@ -15,9 +68,26 @@ and how many bytes were transferred on completion.
 
 The app remembers the last endpoint. It stores the verified fingerprint
 in secure storage and saves the password there if you enable **Remember
-password**. Mobile VNC viewing is outside this SFTP screen.
+password**.
 
-## Android
+### SSH keys
+
+**Create key** makes an Ed25519 key on the phone; **Import key** reads an
+OpenSSH or PEM private key and asks for its passphrase if it has one. The app
+keeps one key, without its passphrase, in Android's encrypted storage.
+
+To log in to a server without a password, connect with the password once and
+tap the key button at the top. OptiVNC adds the public key to
+`.ssh/authorized_keys` over SFTP, so it also works for accounts without a
+command line. It keeps the keys already there, and then tries the new key. If
+the server does not accept it, ask its administrator: the server may read keys
+from another place or not allow them. You can also send the public key with
+**Share public key**.
+
+If a key exists, it is offered to every SFTP server you connect to while
+**Log in with SSH key** is on. SSH certificates are not supported.
+
+## Building for Android
 
 Install Flutter 3.50 or newer, the Android SDK and NDK, and
 [cargo-ndk](https://github.com/bbqsrc/cargo-ndk). The Gradle runner uses
@@ -40,7 +110,7 @@ Release builds are unsigned unless `mobile/android/key.properties` (ignored by
 git) sets `storeFile` (relative to `mobile/android`), `storePassword`,
 `keyAlias` and `keyPassword` for your own keystore.
 
-## iOS
+## Building for iOS
 
 On macOS with Xcode and Flutter 3.50 or newer, build the Rust static archive
 from the repository root and copy it to the path used by the Xcode runner:
