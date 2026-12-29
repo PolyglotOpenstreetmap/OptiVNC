@@ -143,7 +143,7 @@ async fn rejected_and_empty_credentials() {
     assert_eq!(e, "Credentials rejected by server");
     assert_eq!(fx.connections.load(Ordering::SeqCst), 1);
     let e = SshSession::connect(opts(fx.port, &[])).await.err().unwrap();
-    assert_eq!(e, "No password to try");
+    assert_eq!(e, "No password or key to try");
 }
 
 #[tokio::test]

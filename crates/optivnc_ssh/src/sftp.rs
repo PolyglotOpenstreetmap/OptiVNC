@@ -4,9 +4,9 @@ use std::path::{Path, PathBuf};
 use cap_std::{ambient_authority, fs::Dir};
 use russh_sftp::client::SftpSession;
 use russh_sftp::protocol::OpenFlags;
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncSeekExt, AsyncWriteExt, SeekFrom};
 
-use super::{SshConnectOptions, SshSession};
+use super::{SshConnectOptions, SshKey, SshSession};
 
 /// One directory entry as reported by the server.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -245,7 +245,90 @@ fn download_parent(path: &Path) -> &Path {
         .unwrap_or_else(|| Path::new("."))
 }
 
+/// Where OpenSSH looks for a user's keys, relative to the home folder SFTP
+/// starts in.
+const SSH_FOLDER: &str = ".ssh";
+const AUTHORIZED_KEYS: &str = ".ssh/authorized_keys";
+
 impl Sftp {
+    /// Allow `key` to log in to this account by adding it to
+    /// `authorized_keys`. Keys already there are kept. Returns whether the
+    /// key had to be added.
+    ///
+    /// The server may read its keys from elsewhere, so log in with the key to
+    /// find out whether it works.
+    pub async fn install_key(&self, key: &SshKey) -> Result<bool, String> {
+        let line = key.public_line()?;
+        let blob = line.split(' ').nth(1).unwrap_or(&line);
+        let error = |e| format!("Cannot install the key in {AUTHORIZED_KEYS}: {e}");
+        let exists = |path| async move { self.inner.try_exists(path).await.map_err(error) };
+
+        if !exists(SSH_FOLDER).await? {
+            self.inner.create_dir(SSH_FOLDER).await.map_err(error)?;
+            self.set_mode(SSH_FOLDER, 0o700).await.map_err(error)?;
+        }
+        let created = !exists(AUTHORIZED_KEYS).await?;
+        let before = if created {
+            Vec::new()
+        } else {
+            self.inner.read(AUTHORIZED_KEYS).await.map_err(error)?
+        };
+        let present = String::from_utf8_lossy(&before).lines().any(|l| {
+            !l.trim_start().starts_with('#') && l.split_whitespace().any(|word| word == blob)
+        });
+        if !present {
+            // Write only past the end: whatever goes wrong, the keys already
+            // there stay as they are.
+            let mut file = self
+                .inner
+                .open_with_flags(AUTHORIZED_KEYS, OpenFlags::CREATE | OpenFlags::WRITE)
+                .await
+                .map_err(error)?;
+            if created {
+                self.set_mode(AUTHORIZED_KEYS, 0o600).await.map_err(error)?;
+            }
+            let gap = if before.is_empty() || before.ends_with(b"\n") {
+                ""
+            } else {
+                "\n"
+            };
+            let added = format!("{gap}{line}\n");
+            let written = async {
+                file.seek(SeekFrom::Start(before.len() as u64)).await?;
+                file.write_all(added.as_bytes()).await?;
+                file.flush().await?;
+                file.shutdown().await
+            };
+            written
+                .await
+                .map_err(|e| format!("Cannot write {AUTHORIZED_KEYS}: {e}"))?;
+            let after = self.inner.read(AUTHORIZED_KEYS).await.map_err(error)?;
+            if after != [&before[..], added.as_bytes()].concat() {
+                return Err(format!(
+                    "{AUTHORIZED_KEYS} is not as expected after adding the key. Check the file"
+                ));
+            }
+        }
+        // OpenSSH ignores the file if others may change it.
+        for path in [SSH_FOLDER, AUTHORIZED_KEYS] {
+            let mode = self.inner.metadata(path).await.map_err(error)?.permissions;
+            if let Some(mode) = mode.filter(|mode| mode & 0o022 != 0) {
+                self.set_mode(path, mode & 0o7755).await.map_err(error)?;
+            }
+        }
+        Ok(!present)
+    }
+
+    async fn set_mode(
+        &self,
+        path: &str,
+        mode: u32,
+    ) -> Result<(), russh_sftp::client::error::Error> {
+        let mut attributes = russh_sftp::protocol::FileAttributes::empty();
+        attributes.permissions = Some(mode);
+        self.inner.set_metadata(path, attributes).await
+    }
+
     /// List a directory: directories first, then names case-insensitively.
     /// Everything the server reports is returned (no filtering).
     pub async fn list_dir(&self, path: &str) -> Result<Vec<SftpEntry>, String> {
@@ -332,7 +415,8 @@ impl Sftp {
             let attrs = russh_sftp::protocol::FileAttributes {
                 mtime,
                 atime,
-                ..Default::default()
+                // Not `default()`: that one also sets the size to 0.
+                ..russh_sftp::protocol::FileAttributes::empty()
             };
             let _ = file.set_metadata(attrs).await;
         }

@@ -13,10 +13,12 @@
 //!   All session types are `Send + Sync`.
 //! * Errors are human-readable `String`s (they are shown to users verbatim).
 
+mod keys;
 mod session;
 mod sftp;
 mod tunnel;
 
+pub use keys::{KeyError, SshKey};
 pub use russh::keys::HashAlg;
 pub use session::{
     AcceptAllHostKeys, ClientHandler, HostKeyPolicy, PublicKey, SshConnectOptions, SshSession,
