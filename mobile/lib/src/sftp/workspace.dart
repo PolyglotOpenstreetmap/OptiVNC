@@ -302,17 +302,8 @@ class _SftpWorkspaceState extends State<SftpWorkspace> {
   }
 
   Future<void> _importKey() async {
-    final file = await openFile();
-    if (file == null) return;
-    if (await file.length() > 64 * 1024) {
-      throw const FormatException('This file is too large for a private key.');
-    }
-    final String text;
-    try {
-      text = await file.readAsString();
-    } on FormatException {
-      throw const FormatException('This file is not a private key.');
-    }
+    final text = await askForPrivateKey(context);
+    if (text == null) return;
     SshKeyPair? pair;
     var title = 'Passphrase of this key';
     String? passphrase;
@@ -332,7 +323,7 @@ class _SftpWorkspaceState extends State<SftpWorkspace> {
     _update(() {
       _key = pair;
       _useKey = true;
-      _message = 'SSH key imported. You can delete the file you chose.';
+      _message = 'SSH key imported.';
     });
   }
 

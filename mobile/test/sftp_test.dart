@@ -1,5 +1,6 @@
 // ignore: deprecated_member_use
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:optivnc_mobile/src/sftp/key_card.dart';
@@ -74,5 +75,35 @@ void main() {
     await tester.tap(find.text('Share public key'));
     await tester.tap(find.text('Remove key'));
     expect(calls, ['use false', 'share', 'remove']);
+  });
+
+  testWidgets('a private key can be pasted', (tester) async {
+    tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+      SystemChannels.platform,
+      (call) async =>
+          call.method == 'Clipboard.getData' ? {'text': 'the key'} : null,
+    );
+    String? imported;
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Builder(
+          builder: (context) => TextButton(
+            onPressed: () async => imported = await askForPrivateKey(context),
+            child: const Text('open'),
+          ),
+        ),
+      ),
+    );
+    await tester.tap(find.text('open'));
+    await tester.pumpAndSettle();
+    expect(find.text('Choose file'), findsOneWidget);
+    await tester.tap(find.text('Import'));
+    await tester.pumpAndSettle();
+    expect(imported, isNull, reason: 'nothing to import yet');
+    await tester.tap(find.text('Paste'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Import'));
+    await tester.pumpAndSettle();
+    expect(imported, 'the key');
   });
 }

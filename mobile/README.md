@@ -72,8 +72,9 @@ password**.
 
 ### SSH keys
 
-**Create key** makes an Ed25519 key on the phone; **Import key** reads an
-OpenSSH or PEM private key and asks for its passphrase if it has one. The app
+**Create key** makes an Ed25519 key on the phone; **Import key** takes an
+OpenSSH or PEM private key, pasted or from a file, and asks for its passphrase
+if it has one. The app
 keeps one key, without its passphrase, in Android's encrypted storage.
 
 To log in to a server without a password, connect with the password once and

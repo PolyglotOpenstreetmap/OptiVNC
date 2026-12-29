@@ -1,3 +1,4 @@
+import 'package:file_selector/file_selector.dart';
 // Keep compatibility with Flutter releases before Material UI was split out.
 // ignore: deprecated_member_use
 import 'package:flutter/material.dart';
@@ -77,4 +78,113 @@ class SshKeyCard extends StatelessWidget {
       ],
     );
   }
+}
+
+/// Let the user paste a private key or choose its file. Null if they cancel.
+Future<String?> askForPrivateKey(BuildContext context) => showDialog<String>(
+  context: context,
+  builder: (_) => const _PrivateKeyDialog(),
+);
+
+class _PrivateKeyDialog extends StatefulWidget {
+  const _PrivateKeyDialog();
+
+  @override
+  State<_PrivateKeyDialog> createState() => _PrivateKeyDialogState();
+}
+
+class _PrivateKeyDialogState extends State<_PrivateKeyDialog> {
+  final _text = TextEditingController();
+  String? _error;
+
+  @override
+  void dispose() {
+    _text.dispose();
+    super.dispose();
+  }
+
+  Future<void> _paste() async {
+    final data = await Clipboard.getData(Clipboard.kTextPlain);
+    if (!mounted) return;
+    final text = data?.text ?? '';
+    setState(() {
+      _text.text = text;
+      _error = text.trim().isEmpty ? 'The clipboard has no text.' : null;
+    });
+  }
+
+  Future<void> _chooseFile() async {
+    try {
+      final file = await openFile();
+      if (file == null) return;
+      final text = await file.length() > 64 * 1024
+          ? null
+          : await file.readAsString();
+      if (!mounted) return;
+      if (text == null) {
+        setState(() => _error = 'This file is too large for a private key.');
+      } else {
+        Navigator.pop(context, text);
+      }
+    } catch (_) {
+      if (mounted) setState(() => _error = 'This file is not a private key.');
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) => AlertDialog(
+    title: const Text('Import a private key'),
+    content: SingleChildScrollView(
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          const Text(
+            'For a key you already use elsewhere, such as ~/.ssh/id_ed25519 '
+            'on a computer. No key yet? Cancel and tap Create key.',
+          ),
+          const SizedBox(height: 12),
+          TextField(
+            controller: _text,
+            minLines: 3,
+            maxLines: 6,
+            autocorrect: false,
+            enableSuggestions: false,
+            onChanged: (_) => setState(() => _error = null),
+            decoration: InputDecoration(
+              labelText: 'Private key',
+              hintText: '-----BEGIN OPENSSH PRIVATE KEY-----',
+              errorText: _error,
+            ),
+          ),
+          Wrap(
+            children: [
+              TextButton.icon(
+                onPressed: _paste,
+                icon: const Icon(Icons.content_paste, size: 18),
+                label: const Text('Paste'),
+              ),
+              TextButton.icon(
+                onPressed: _chooseFile,
+                icon: const Icon(Icons.folder_open, size: 18),
+                label: const Text('Choose file'),
+              ),
+            ],
+          ),
+        ],
+      ),
+    ),
+    actions: [
+      TextButton(
+        onPressed: () => Navigator.pop(context),
+        child: const Text('Cancel'),
+      ),
+      FilledButton(
+        onPressed: _text.text.trim().isEmpty
+            ? null
+            : () => Navigator.pop(context, _text.text),
+        child: const Text('Import'),
+      ),
+    ],
+  );
 }
