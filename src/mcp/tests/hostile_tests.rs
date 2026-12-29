@@ -192,6 +192,40 @@ fn a_batch_is_answered_as_one() {
 }
 
 #[test]
+fn a_message_without_a_method_is_an_error_even_without_an_id() {
+    let fake = Fake::default();
+    let server = server(&fake, false);
+    let invalid = [json!({}), json!({"method": 1}), json!({"id": null})];
+    for message in &invalid {
+        let reply = ask(&server, message.clone());
+        assert_eq!(reply["error"]["code"], -32600, "{message}");
+        assert_eq!(reply["id"], Value::Null);
+    }
+    let replies = ask(&server, json!(invalid));
+    assert_eq!(replies.as_array().unwrap().len(), 3);
+}
+
+#[test]
+fn a_line_that_is_not_utf8_is_refused_and_the_next_is_answered() {
+    let fake = Fake::default();
+    let server = acting(&fake, false);
+    let mut input = br#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"type_text","arguments":{"host":"Tower","text":"a"#.to_vec();
+    input.push(0xFF);
+    input.extend(b"\"}}}\n{\"id\":2,\"method\":\"ping\"}\n");
+    let mut output = Vec::new();
+    server.serve(&input[..], &mut output).unwrap();
+    let replies: Vec<Value> = String::from_utf8(output)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(replies.len(), 2);
+    assert_eq!(replies[0]["error"]["code"], -32700);
+    assert_eq!(replies[1]["id"], 2);
+    assert!(fake.done.borrow().is_empty(), "nothing was typed");
+}
+
+#[test]
 fn replies_get_no_answer() {
     let fake = Fake::default();
     let server = server(&fake, false);

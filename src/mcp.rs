@@ -798,7 +798,12 @@ impl<B: Backend> Server<B> {
         // Bytes, so that a line which is not UTF-8 costs only that line.
         for line in input.split(b'\n') {
             let line = line?;
-            if let Some(reply) = self.handle_line(&String::from_utf8_lossy(&line)) {
+            // Not repaired: that could type another text than was meant.
+            let reply = match std::str::from_utf8(&line) {
+                Ok(line) => self.handle_line(line),
+                Err(error) => Some(failure(Value::Null, -32700, &format!("Not UTF-8: {error}")).to_string()),
+            };
+            if let Some(reply) = reply {
                 output.write_all(reply.as_bytes())?;
                 output.write_all(b"\n")?;
                 output.flush()?;
@@ -832,15 +837,16 @@ impl<B: Backend> Server<B> {
             return Some(failure(Value::Null, -32600, "A message must be an object."));
         }
         let method = message.get("method").and_then(Value::as_str);
-        // No id: a notification. A result or an error: a reply to something
-        // we never asked. Neither is answered.
-        let id = message.get("id").filter(|id| !id.is_null())?.clone();
+        let id = message.get("id").filter(|id| !id.is_null()).cloned();
         let Some(method) = method else {
+            // A reply to something we never asked is not answered.
             if message.get("result").is_some() || message.get("error").is_some() {
                 return None;
             }
-            return Some(failure(id, -32600, "The message names no method."));
+            return Some(failure(id.unwrap_or(Value::Null), -32600, "The message names no method."));
         };
+        // No id: a notification, which is not answered either.
+        let id = id?;
         let params = message.get("params").cloned().unwrap_or(Value::Null);
         let result = match method {
             "initialize" => Ok(self.initialize(&params)),
