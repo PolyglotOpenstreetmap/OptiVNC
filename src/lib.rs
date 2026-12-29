@@ -3,6 +3,8 @@ pub mod bridge;
 pub mod connections;
 pub mod credentials;
 pub mod gui;
+#[cfg(test)]
+mod hostile_file_tests;
 pub mod hosts;
 pub mod keyring_pins;
 pub mod launch;

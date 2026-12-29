@@ -51,6 +51,7 @@ struct ReaderExitGuard {
 
 /// Completed-update counter plus a broadcast wakeup, so every concurrent
 /// `wait_for_update_after` caller is woken (a `Notify` permit wakes one).
+#[derive(Default)]
 struct UpdateCounter {
     count: AtomicU64,
     /// Those that brought pixels, not only a cursor or a size.
@@ -446,11 +447,7 @@ impl VncClient {
             writer: Arc::downgrade(&writer),
             broken: Arc::new(AtomicBool::new(false)),
         };
-        let updates = Arc::new(UpdateCounter {
-            count: AtomicU64::new(0),
-            pictures: AtomicU64::new(0),
-            wake: Notify::new(),
-        });
+        let updates = Arc::new(UpdateCounter::default());
         let updates_clone = Arc::clone(&updates);
 
         let fb_clone = Arc::clone(&framebuffer);
@@ -1291,6 +1288,9 @@ async fn handle_fb_update(
 }
 
 /// Against scripted servers with a 2x1 screen.
+#[cfg(test)]
+mod hostile_tests;
+
 #[cfg(test)]
 mod scripted_tests {
     use super::*;

@@ -48,7 +48,7 @@ A change to `modules.toml` applies the next time the server is started.
 | `screenshot` | `view_screens` | Connects to a saved host over VNC and returns its screen as a PNG image. |
 
 | `click` | `send_input` | Left, right or double click at a pixel position. |
-| `type_text` | `send_input` | Types text (up to 2000 characters), without pressing Enter. |
+| `type_text` | `send_input` | Types text (up to 2000 characters). A line break in it presses Enter, a tab presses Tab. |
 | `press_key` | `send_input` | One key, optionally with modifiers: `Enter`, `F5`, `Ctrl+c`, `Alt+F4`. With `times` (up to 100) it is pressed that often in one call. |
 | `list_macros` | `run_macros` or `edit_macros` | Names of the macros in the macros folder. |
 | `run_macro` | `run_macros` | Runs one of those macros on a saved host. |
@@ -305,7 +305,9 @@ every call, so changes made in OptiVNC show up without a restart.
 
 Keep in mind what `view_screens` shares: a screenshot goes to the assistant
 and so to its provider. Leave it off for hosts whose screens show things
-that must stay private. `send_input` lets the assistant do on a host
+that must stay private. A macro run there with `run_macros` does not say why it
+stopped, but whether it finished can still tell something about the screen,
+for example when it waits for a pixel. `send_input` lets the assistant do on a host
 whatever you could do at its screen, and `read_files` lets it read whatever
 the saved accounts can read. All of them apply to every saved host unless
 you [set them per host](#per-host).

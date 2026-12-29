@@ -71,7 +71,7 @@ impl Format {
 const TILE: u32 = 16;
 /// A colour channel may differ by this much and still count as unchanged:
 /// some servers send lossy pictures that flicker by a step or two.
-const TOLERANCE: u8 = 6;
+pub(crate) const TOLERANCE: u8 = 6;
 /// At most this many separate areas are reported; closer ones are joined.
 pub const MAX_AREAS: usize = 4;
 /// More separate pieces than this are not joined (the work grows with the
