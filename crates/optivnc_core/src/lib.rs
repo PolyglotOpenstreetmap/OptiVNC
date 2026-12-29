@@ -3,6 +3,8 @@
 
 pub mod error;
 pub mod framebuffer;
+#[cfg(any(test, feature = "test-util"))]
+pub mod hostile;
 pub mod input;
 pub mod session;
 pub mod vnc;

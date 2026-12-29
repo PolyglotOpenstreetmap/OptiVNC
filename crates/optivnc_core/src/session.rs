@@ -130,16 +130,6 @@ impl Drop for Held {
     }
 }
 
-/// Keysym typed for a character; line breaks and tabs are keys, not control
-/// code points.
-fn char_keysym(c: char) -> u32 {
-    match c {
-        '\n' | '\r' => keysym::RETURN,
-        '\t' => keysym::TAB,
-        _ => keysym::from_char(c),
-    }
-}
-
 impl Session {
     /// Connect with the default [`TlsPolicy`] and capture an initial frame.
     pub async fn connect(host: &str, port: u16, password: Option<&str>) -> Result<Self> {
@@ -368,13 +358,7 @@ impl Session {
         debug!("Typing {} characters", text.chars().count());
         let mut held = self.begin().await;
         let r = async {
-            let mut chars = text.chars().peekable();
-            while let Some(c) = chars.next() {
-                // CRLF is one line break, not two Returns.
-                if c == '\r' && chars.peek() == Some(&'\n') {
-                    continue;
-                }
-                let sym = char_keysym(c);
+            for (c, sym) in keysym::typed(text) {
                 if c.is_uppercase() {
                     held.press_key(keysym::SHIFT_L).await?;
                     held.press_key(sym).await?;

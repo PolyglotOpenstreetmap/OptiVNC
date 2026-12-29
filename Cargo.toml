@@ -58,6 +58,7 @@ toml_edit = "0.25"
 embed-resource = "3"
 
 [dev-dependencies]
+optivnc_core = { path = "crates/optivnc_core", features = ["test-util"] }
 # The SSH loopback fixtures use russh's server API.
 russh = "0.66.2"
 rand = "0.10"

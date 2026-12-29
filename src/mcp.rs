@@ -119,11 +119,13 @@ pub struct Failed {
     pub message: String,
     /// The part of the action that was sent, when that is known.
     pub sent: Option<Action>,
+    /// Whether `message` may repeat text that was read from the screen.
+    pub quotes_screen: bool,
 }
 
 impl From<String> for Failed {
     fn from(message: String) -> Self {
-        Self { message, sent: None }
+        Self { message, sent: None, quotes_screen: false }
     }
 }
 
@@ -215,7 +217,7 @@ const MACRO_FORMAT: &str = "Each step is an object with a \"type\" and that type
     (the region's average colour); \
     verify_region_ocr {x,y,w,h,expected_text,timeout_ms,label,on_timeout?}; \
     verify_region_image {x,y,w,h,reference_png,tolerance,match_pct,timeout_ms,label,on_timeout?} \
-    (base64 PNG; only OptiVNC's window can play this one, run_macro cannot). \
+    (base64 PNG). \
     Branches, checked once: if_pixel_match {x,y,r,g,b,tolerance,on_pass?,on_fail?}; \
     if_region_match {x,y,w,h,expected_r,expected_g,expected_b,tolerance,on_pass?,on_fail?}; \
     if_ocr_contains {x,y,w,h,expected_text,on_pass?,on_fail?}. \
@@ -509,8 +511,8 @@ const MAX_PRESSES: u64 = 100;
 /// as the same screen: a clock or a blinking cursor, not another page.
 const SAME_SCREEN: f64 = 0.005;
 
-/// The share of the pixels that differ between two pictures; everything
-/// when they are not the same size.
+/// The share of the pixels that differ between two pictures, more than the
+/// flicker of a lossy one; everything when they are not the same size.
 fn differing(one: &[u8], other: &[u8]) -> f64 {
     if one.len() != other.len() || one.is_empty() {
         return 1.0;
@@ -519,9 +521,19 @@ fn differing(one: &[u8], other: &[u8]) -> f64 {
     let changed = one
         .chunks_exact(4)
         .zip(other.chunks_exact(4))
-        .filter(|(a, b)| a[..3] != b[..3])
+        .filter(|(a, b)| (0..3).any(|c| a[c].abs_diff(b[c]) > crate::mcp_picture::TOLERANCE))
         .count();
     changed as f64 / pixels.max(1) as f64
+}
+
+/// The text argument `name`, if it was given. Another kind of value is
+/// refused: taking the default instead could act on the wrong host.
+fn optional_text<'a>(arguments: &'a Value, name: &str) -> Result<Option<&'a str>, String> {
+    match arguments.get(name) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(text)) => Ok(Some(text)),
+        Some(_) => Err(format!("\"{name}\" must be text.")),
+    }
 }
 
 /// A key combination such as `Enter`, `F5`, `a` or `Ctrl+Shift+Tab`:
@@ -783,9 +795,15 @@ impl<B: Backend> Server<B> {
 
     /// Answer messages from `input` on `output` until the input ends.
     pub fn serve(&self, input: impl BufRead, mut output: impl Write) -> std::io::Result<()> {
-        for line in input.lines() {
+        // Bytes, so that a line which is not UTF-8 costs only that line.
+        for line in input.split(b'\n') {
             let line = line?;
-            if let Some(reply) = self.handle_line(&line) {
+            // Not repaired: that could type another text than was meant.
+            let reply = match std::str::from_utf8(&line) {
+                Ok(line) => self.handle_line(line),
+                Err(error) => Some(failure(Value::Null, -32700, &format!("Not UTF-8: {error}")).to_string()),
+            };
+            if let Some(reply) = reply {
                 output.write_all(reply.as_bytes())?;
                 output.write_all(b"\n")?;
                 output.flush()?;
@@ -794,13 +812,20 @@ impl<B: Backend> Server<B> {
         Ok(())
     }
 
-    /// The reply to one message, as one line of JSON; `None` for blank
-    /// lines, notifications and replies, which get no answer.
+    /// The reply to one message or batch of messages, as one line of JSON;
+    /// `None` for blank lines, notifications and replies, which get no answer.
     pub fn handle_line(&self, line: &str) -> Option<String> {
         if line.trim().is_empty() {
             return None;
         }
         let reply = match serde_json::from_str::<Value>(line) {
+            Ok(Value::Array(batch)) if !batch.is_empty() => {
+                let replies: Vec<Value> = batch.iter().filter_map(|one| self.handle(one)).collect();
+                if replies.is_empty() {
+                    return None;
+                }
+                Value::Array(replies)
+            }
             Ok(message) => self.handle(&message)?,
             Err(error) => failure(Value::Null, -32700, &format!("Not JSON: {error}")),
         };
@@ -808,13 +833,20 @@ impl<B: Backend> Server<B> {
     }
 
     fn handle(&self, message: &Value) -> Option<Value> {
+        if !message.is_object() {
+            return Some(failure(Value::Null, -32600, "A message must be an object."));
+        }
         let method = message.get("method").and_then(Value::as_str);
-        // No id: a notification. No method: a reply to something we never
-        // asked. Neither is answered.
-        let id = message.get("id").filter(|id| !id.is_null())?.clone();
+        let id = message.get("id").filter(|id| !id.is_null()).cloned();
         let Some(method) = method else {
-            return Some(failure(id, -32600, "The message names no method."));
+            // A reply to something we never asked is not answered.
+            if message.get("result").is_some() || message.get("error").is_some() {
+                return None;
+            }
+            return Some(failure(id.unwrap_or(Value::Null), -32600, "The message names no method."));
         };
+        // No id: a notification, which is not answered either.
+        let id = id?;
         let params = message.get("params").cloned().unwrap_or(Value::Null);
         let result = match method {
             "initialize" => Ok(self.initialize(&params)),
@@ -931,7 +963,7 @@ impl<B: Backend> Server<B> {
             tools.push(json!({
                 "name": "type_text",
                 "description": format!("Type text on a saved host, as if on its keyboard. \
-                    It does not press Enter; use press_key for that.{after}"),
+                    A line break in the text presses Enter and a tab presses Tab.{after}"),
                 "inputSchema": with_host(json!({
                     "text": { "type": "string", "maxLength": MAX_TYPED },
                     "only_if_unchanged": {
@@ -1330,7 +1362,7 @@ impl<B: Backend> Server<B> {
                         .ok_or_else(|| format!("\"{name}\" must be a pixel position."))
                 };
                 let (x, y) = (pixel("x")?, pixel("y")?);
-                let kind = match word("button").unwrap_or("left") {
+                let kind = match optional_text(arguments, "button")?.unwrap_or("left") {
                     "left" => Click::Left,
                     "right" => Click::Right,
                     "double" => Click::Double,
@@ -1345,6 +1377,10 @@ impl<B: Backend> Server<B> {
             }
             "type_text" => {
                 let typed = word("text").filter(|typed| !typed.is_empty()).ok_or("Give the \"text\" to type.")?;
+                // Line breaks and tabs have a key; the others do not.
+                if typed.chars().any(|c| c.is_control() && !"\n\r\t".contains(c)) {
+                    return Err("\"text\" holds a control character that no key types.".into());
+                }
                 let length = typed.chars().count();
                 if length > MAX_TYPED {
                     return Err(format!("At most {MAX_TYPED} characters per call; this has {length}."));
@@ -1441,6 +1477,12 @@ impl<B: Backend> Server<B> {
                 // What reached the host happened, though the call failed.
                 if let (true, Some(sent)) = (self.settings.edit_macros, &failed.sent) {
                     self.record(&at, sent, was.as_ref(), on.view_screens);
+                }
+                if failed.quotes_screen && !on.view_screens {
+                    return Err(format!(
+                        "On {at}: the macro stopped before its end. Why is not told, because \
+                         looking at screens is turned off there."
+                    ));
                 }
                 return Err(failed.message);
             }
@@ -1798,7 +1840,7 @@ impl<B: Backend> Server<B> {
             }
         };
         let (host, address) = self.pick(tool, arguments)?;
-        let username = match arguments.get("account").and_then(Value::as_str) {
+        let username = match optional_text(arguments, "account")? {
             None => host.accounts.first(),
             Some(asked) => host.accounts.iter().find(|name| *name == asked.trim()),
         }
@@ -1886,7 +1928,7 @@ impl<B: Backend> Server<B> {
             ));
         }
         let spelled = |a: &AddressView| format!("{}:{}", a.host, a.vnc_port);
-        let address = match arguments.get("address").and_then(Value::as_str) {
+        let address = match optional_text(arguments, "address")? {
             None => host.addresses.first(),
             Some(asked) => host
                 .addresses
@@ -1972,6 +2014,19 @@ const BETWEEN_PRESSES: std::time::Duration = std::time::Duration::from_millis(12
 
 /// How long a host gets to connect and send its first picture.
 const SCREEN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(40);
+
+/// How long a visit that does `action` may take. A macro may wait for things
+/// on screen; anything else is quick.
+fn patience(action: Option<&Action>) -> std::time::Duration {
+    match action {
+        Some(Action::Macro(_) | Action::Inputs(_)) => MACRO_TIMEOUT,
+        Some(Action::Type(typed)) => SCREEN_TIMEOUT + PER_CHARACTER * typed.chars().count() as u32,
+        _ => SCREEN_TIMEOUT,
+    }
+}
+
+/// How much longer each character of a text may take; typing one takes 30 ms.
+const PER_CHARACTER: std::time::Duration = std::time::Duration::from_millis(60);
 /// How long a macro may run.
 const MACRO_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(600);
 /// How long a host gets to react to input before its screen is read.
@@ -2230,12 +2285,13 @@ impl Saved {
                                 key: *key,
                                 times: press,
                             }),
+                            quotes_screen: false,
                         });
                     }
                 }
                 sent
             }
-            Action::Macro(name) => return Ok(self.play(session, name).await?),
+            Action::Macro(name) => return self.play(session, name).await,
             Action::Inputs(inputs) => {
                 for input in inputs {
                     let action = match input {
@@ -2279,14 +2335,19 @@ impl Saved {
         &self,
         session: &mut crate::automation::VncSession,
         name: &str,
-    ) -> Result<(), String> {
+    ) -> Result<(), Failed> {
         let path = self.macro_path(name);
         let recorded = crate::macro_engine::Macro::load(&path.to_string_lossy())
             .map_err(|error| format!("Macro \"{name}\" could not be read: {error}"))?;
         session
             .play_macro(&recorded)
             .await
-            .map_err(|error| format!("Macro \"{name}\" stopped: {error}"))
+            // A failed text check says what it read.
+            .map_err(|error| Failed {
+                message: format!("Macro \"{name}\" stopped: {error}"),
+                sent: None,
+                quotes_screen: true,
+            })
     }
 
     #[cfg(not(feature = "macros"))]
@@ -2294,7 +2355,7 @@ impl Saved {
         &self,
         _session: &mut crate::automation::VncSession,
         _name: &str,
-    ) -> Result<(), String> {
+    ) -> Result<(), Failed> {
         Err("This copy of OptiVNC was built without macros.".into())
     }
 
@@ -2511,7 +2572,7 @@ impl Backend for Saved {
         // server replacing the same macro writes its own.
         static SAVES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let save = SAVES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let beside = folder.join(format!(".{name}.{}-{save}.saving", std::process::id()));
+        let beside = folder.join(format!(".{}-{save}.saving", std::process::id()));
         fresh(&beside).map_err(cannot)?;
         std::fs::rename(&beside, &path).map_err(|error| {
             let _ = std::fs::remove_file(&beside);
@@ -2535,11 +2596,7 @@ impl Backend for Saved {
         // The viewer's marker for a server that needs no password.
         let password = (stored != "__no_auth__").then_some(stored);
         let policy = eframe::get_value(&self.settings()?, "tls_policy").unwrap_or_default();
-        // A macro may wait for things on screen; anything else is quick.
-        let patience = match action {
-            Some(Action::Macro(_) | Action::Inputs(_)) => MACRO_TIMEOUT,
-            _ => SCREEN_TIMEOUT,
-        };
+        let patience = patience(action);
         let kept = self.kept(&at, policy);
         // With the size the picture itself has: a host may change it.
         let picture = |session: &crate::automation::VncSession,
@@ -2574,11 +2631,22 @@ impl Backend for Saved {
                     before(&picture(&session, session.screenshot().await))?;
                     self.perform(&mut session, action).await.map_err(|failed| Failed {
                         message: format!("On {at}: {}", failed.message),
-                        sent: failed.sent,
+                        ..failed
                     })?;
                     // Give the host a moment to react, then wait until its
                     // screen is at rest. A host that sends nothing new is fine.
                     whole = Self::settle(&session, SETTLE).await;
+                    // Its last picture shows nothing of what the input did.
+                    if !session.client.is_connected() {
+                        return Err(Failed {
+                            message: format!(
+                                "The input was sent, but then the connection to {at} was lost, \
+                                 so what it did is not known."
+                            ),
+                            sent: Some(action.clone()),
+                            quotes_screen: false,
+                        });
+                    }
                 }
                 let shown = picture(&session, session.screenshot().await);
                 if whole && !self.keep.is_zero() && session.client.is_connected() {
@@ -2592,7 +2660,10 @@ impl Backend for Saved {
             // A call that fails or runs out of time drops its connection.
             tokio::time::timeout(patience, look)
                 .await
-                .unwrap_or_else(|_| Err(format!("{at} did not finish in time.").into()))
+                .unwrap_or_else(|_| {
+                    let sent = if action.is_some() { " Part of the input may have been sent." } else { "" };
+                    Err(format!("{at} did not finish in time.{sent}").into())
+                })
         })
     }
 }
@@ -2601,6 +2672,9 @@ impl Backend for Saved {
 mod tests {
     use super::*;
     use std::cell::RefCell;
+
+    mod hostile_tests;
+    mod real_host_tests;
 
     /// Two hosts; records which endpoints were looked at.
     #[derive(Default)]
@@ -3031,7 +3105,7 @@ mod tests {
                 if let (Some(sent), Action::Key { modifiers, key, .. }) = (self.breaks_after.take(), action) {
                     let sent = Action::Key { modifiers: modifiers.clone(), key: *key, times: sent };
                     self.done.borrow_mut().push(sent.clone());
-                    return Err(Failed { message: "The connection was lost.".into(), sent: Some(sent) });
+                    return Err(Failed { message: "The connection was lost.".into(), sent: Some(sent), quotes_screen: false });
                 }
                 self.done.borrow_mut().push(action.clone());
                 if let Some(area) = self.reacts.take() {

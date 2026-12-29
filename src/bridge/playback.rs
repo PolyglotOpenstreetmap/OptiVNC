@@ -863,11 +863,10 @@ async fn run_step(
             c.send_pointer(tx, ty, 0).await.ok();
         }
         MacroStep::TypeText { text } => {
-            for ch in text.chars() {
+            for (ch, sym) in keysym::typed(text) {
                 if stop_requested(cmd_rx) {
                     return Err("Stopped by user".into());
                 }
-                let sym = keysym::from_char(ch);
                 if ch.is_uppercase() {
                     c.send_key(keysym::SHIFT_L, true).await.ok();
                     c.send_key(sym, true).await.ok();

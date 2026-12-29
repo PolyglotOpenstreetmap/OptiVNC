@@ -46,12 +46,36 @@ pub mod keysym {
         let cp = c as u32;
         if cp <= 0xFF { cp } else { 0x0100_0000 + cp }
     }
+
+    /// The characters of `text` with the keysym that types each: a line break
+    /// (LF, CR or CRLF) and a tab are the Return and Tab keys, whose code
+    /// points are no keysyms.
+    pub fn typed(text: &str) -> impl Iterator<Item = (char, u32)> + '_ {
+        let mut chars = text.chars().peekable();
+        std::iter::from_fn(move || {
+            let c = chars.next()?;
+            if c == '\r' {
+                chars.next_if_eq(&'\n');
+            }
+            Some(match c {
+                '\n' | '\r' => (c, RETURN),
+                '\t' => (c, TAB),
+                _ => (c, from_char(c)),
+            })
+        })
+    }
 }
 
 /// Mouse button bit masks for VNC PointerEvent.
 #[cfg(test)]
 mod tests {
-    use super::keysym::from_char;
+    use super::keysym::{RETURN, TAB, from_char, typed};
+
+    #[test]
+    fn line_breaks_and_tabs_are_typed_as_their_keys() {
+        let keys: Vec<u32> = typed("a\tb\nc\r\nd\r").map(|(_, sym)| sym).collect();
+        assert_eq!(keys, [0x61, TAB, 0x62, RETURN, 0x63, RETURN, 0x64, RETURN]);
+    }
 
     #[test]
     fn latin1_keysym_is_the_code_point() {

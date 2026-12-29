@@ -469,8 +469,7 @@ async fn handle_command(
 
         VncCommand::TypeText { text } => {
             if let Some(c) = client {
-                for ch in text.chars() {
-                    let sym = keysym::from_char(ch);
+                for (ch, sym) in keysym::typed(&text) {
                     if ch.is_uppercase() {
                         // Hold Shift and send the uppercase keysym itself (XK_A,
                         // not XK_a). Embedded RFB servers map a keysym straight to

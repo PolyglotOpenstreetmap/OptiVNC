@@ -214,8 +214,7 @@ impl VncSession {
     pub async fn type_text(&mut self, text: &str) -> Result<()> {
         // Length only: typed text is often a password.
         debug!("Typing {} characters", text.chars().count());
-        for c in text.chars() {
-            let sym = keysym::from_char(c);
+        for (c, sym) in keysym::typed(text) {
             if c.is_uppercase() {
                 // Hold Shift and send the uppercase keysym itself (XK_A, not
                 // XK_a): embedded RFB servers map a keysym straight to a glyph,
