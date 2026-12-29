@@ -1956,6 +1956,17 @@ const SETTLE_AT_MOST: std::time::Duration = std::time::Duration::from_secs(4);
 const QUIET: u64 = 300;
 /// How long a kept connection gets to send its whole screen afresh.
 const FRESH: u64 = 5000;
+
+/// Why there is no password for `login`, and what helps if none is stored.
+fn no_password(error: &keyring::Error, login: &str, remedy: &str) -> String {
+    match error {
+        keyring::Error::NoEntry => format!("No password is stored for {login}. {remedy}"),
+        error => format!(
+            "The password for {login} cannot be read: the system's password store is not \
+             available ({error})."
+        ),
+    }
+}
 /// The pause between the presses of a repeated key.
 const BETWEEN_PRESSES: std::time::Duration = std::time::Duration::from_millis(120);
 
@@ -2105,9 +2116,7 @@ impl Saved {
     /// answers that, so without an answer the picture held is not known
     /// to be current and the connection is not used.
     async fn current(session: &crate::automation::VncSession) -> bool {
-        let seen = session.client.update_count();
-        session.client.request_update(false).await.is_ok()
-            && session.client.wait_for_update_after(seen, FRESH).await.is_ok()
+        session.client.fetch_screen(FRESH).await.is_ok()
     }
 
     /// Ask for what changed and wait until nothing more arrives for a
@@ -2362,11 +2371,8 @@ impl Backend for Saved {
         let login = format!("{}@{endpoint}", at.username);
         let password = keyring::Entry::new("optivnc_sftp", &login)
             .and_then(|entry| entry.get_password())
-            .map_err(|_| {
-                format!(
-                    "No password is stored for {login}. The user has to connect once in \
-                     OptiVNC and save it."
-                )
+            .map_err(|error| {
+                no_password(&error, &login, "The user has to connect once in OptiVNC and save it.")
             })?;
         let options = crate::ssh::SshConnectOptions::new(
             at.host.clone(),
@@ -2401,8 +2407,8 @@ impl Backend for Saved {
                         .await
                         .map(|entries| FileOutcome::Listing(entries.into_iter().map(entry).collect())),
                     FileJob::ReadText(path) => {
-                        // The size comes from the folder: never pull a huge
-                        // file into an answer.
+                        // Never pull a huge file into an answer. The folder
+                        // tells most sizes, but for a link only its own.
                         let (folder, name) = path.rsplit_once('/').unwrap_or(("", path));
                         let folder = if folder.is_empty() { "/" } else { folder };
                         let listed = files.list_dir(folder).await?;
@@ -2415,7 +2421,7 @@ impl Backend for Saved {
                                 e.size
                             )),
                             Some(_) => files
-                                .read_text(path)
+                                .read_text(path, MAX_TEXT_BYTES)
                                 .await?
                                 .map(FileOutcome::Text)
                                 .ok_or_else(|| format!("{path} cannot be read with this account.")),
@@ -2523,11 +2529,8 @@ impl Backend for Saved {
         let at = format!("{host}:{vnc_port}");
         let stored = keyring::Entry::new("optivnc", &at)
             .and_then(|entry| entry.get_password())
-            .map_err(|_| {
-                format!(
-                    "No password is stored for {at}. The user has to connect to it once in \
-                     OptiVNC first."
-                )
+            .map_err(|error| {
+                no_password(&error, &at, "The user has to connect to it once in OptiVNC first.")
             })?;
         // The viewer's marker for a server that needs no password.
         let password = (stored != "__no_auth__").then_some(stored);

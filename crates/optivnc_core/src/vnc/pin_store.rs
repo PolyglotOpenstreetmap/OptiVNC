@@ -8,8 +8,13 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
+/// What [`PinStore::get`] returns when the store cannot be read. It matches no
+/// fingerprint, so the server is refused until the user confirms it.
+pub const STORE_UNAVAILABLE: &str = "pin-store-unavailable";
+
 /// Keyed by `host:port`; values are SHA-256 certificate fingerprints (hex).
 pub trait PinStore: Send + Sync {
+    /// The pin, `None` if there is none, or [`STORE_UNAVAILABLE`].
     fn get(&self, target: &str) -> Option<String>;
     fn set(&self, target: &str, fingerprint: &str) -> Result<(), String>;
     /// Remove the pin. Removing a pin that does not exist is not an error.

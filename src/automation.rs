@@ -2,7 +2,7 @@ use image::RgbaImage;
 use std::time::{Duration, Instant};
 use tracing::debug;
 
-use crate::error::Result;
+use crate::error::{Result, VncError};
 use crate::framebuffer::Framebuffer;
 use crate::input::{button, keysym};
 use crate::vnc::{TlsPolicy, VncClient};
@@ -44,8 +44,7 @@ impl VncSession {
     ) -> Result<Self> {
         crate::keyring_pins::install();
         let client = VncClient::connect_with_policy(host, port, password, policy).await?;
-        client.request_update(false).await?;
-        client.wait_for_update(15_000).await?;
+        client.fetch_screen(15_000).await?;
         let ka = client.keepalive_handle();
         let _keepalive = tokio::spawn(async move {
             loop {
@@ -85,14 +84,25 @@ impl VncSession {
 
     /// Request an incremental update and wait for it.
     pub async fn refresh(&self) -> Result<()> {
+        let seen = self.client.update_count();
         self.client.request_update(true).await?;
-        self.client.wait_for_update(5_000).await
+        self.client.wait_for_update_after(seen, 5_000).await
     }
 
-    /// Request a full framebuffer update and wait for it.
+    /// Fetch the whole screen and wait for it.
     pub async fn full_refresh(&self) -> Result<()> {
-        self.client.request_update(false).await?;
-        self.client.wait_for_update(15_000).await
+        self.client.fetch_screen(15_000).await
+    }
+
+    /// Ask for changes and give them up to `ms` to arrive. A screen that does
+    /// not change is fine; a lost connection is not.
+    async fn poll_changes(&self, ms: u64) -> Result<()> {
+        let seen = self.client.update_count();
+        self.client.request_update(true).await?;
+        match self.client.wait_for_update_after(seen, ms).await {
+            Err(VncError::Timeout(_)) => Ok(()),
+            other => other,
+        }
     }
 
     // ── Mouse ────────────────────────────────────────────────────────────────
@@ -206,7 +216,7 @@ impl VncSession {
         debug!("Typing {} characters", text.chars().count());
         for c in text.chars() {
             let sym = keysym::from_char(c);
-            if c.is_ascii_uppercase() {
+            if c.is_uppercase() {
                 // Hold Shift and send the uppercase keysym itself (XK_A, not
                 // XK_a): embedded RFB servers map a keysym straight to a glyph,
                 // so lowercase + a separate Shift just types lowercase. Same
@@ -256,8 +266,7 @@ impl VncSession {
     ) -> Result<bool> {
         let deadline = Instant::now() + Duration::from_millis(timeout_ms);
         loop {
-            self.client.request_update(true).await?;
-            self.client.wait_for_update(1_000).await.ok();
+            self.poll_changes(1_000).await?;
             if self.pixel_matches(x, y, r, g, b, tolerance).await {
                 return Ok(true);
             }
@@ -286,8 +295,7 @@ impl VncSession {
     ) -> Result<Option<(u32, u32)>> {
         let deadline = Instant::now() + Duration::from_millis(timeout_ms);
         loop {
-            self.client.request_update(true).await?;
-            self.client.wait_for_update(1_000).await.ok();
+            self.poll_changes(1_000).await?;
             if let Some(pos) = self.find_image(template, threshold).await {
                 return Ok(Some(pos));
             }
@@ -313,8 +321,7 @@ impl VncSession {
     ) -> Result<bool> {
         let deadline = Instant::now() + Duration::from_millis(timeout_ms);
         loop {
-            self.client.request_update(true).await?;
-            self.client.wait_for_update(200).await.ok();
+            self.poll_changes(200).await?;
             let (r, g, b) = self
                 .client
                 .framebuffer

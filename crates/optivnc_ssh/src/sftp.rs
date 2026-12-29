@@ -1,9 +1,10 @@
+use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 
 use cap_std::{ambient_authority, fs::Dir};
 use russh_sftp::client::SftpSession;
-use russh_sftp::protocol::OpenFlags;
+use russh_sftp::protocol::{FileAttributes, OpenFlags};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncSeekExt, AsyncWriteExt, SeekFrom};
 
 use super::{SshConnectOptions, SshKey, SshSession};
@@ -32,14 +33,63 @@ pub struct SftpConnection {
     ssh: SshSession,
 }
 
-/// Counts from a successful batch download.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+/// The outcome of a successful batch download.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct DownloadSummary {
     /// Includes files inside the downloaded directory trees.
     pub files: usize,
     /// Number of directories in the original selection.
     pub directories: usize,
+    /// What could not be saved, while the rest was.
+    pub skipped: Vec<SkippedDownload>,
 }
+
+/// A remote item left out of a download.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SkippedDownload {
+    pub path: String,
+    pub reason: &'static str,
+}
+
+/// The outcome of [`Sftp::fetch_tree`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TreeDownload {
+    /// Number of files written.
+    pub files: usize,
+    /// The newest modification time (epoch seconds) among the files asked for.
+    pub newest_mtime: Option<u32>,
+    pub skipped: Vec<SkippedDownload>,
+}
+
+impl DownloadSummary {
+    /// A short text for the user about what was skipped, if anything was.
+    pub fn skipped_text(&self) -> Option<String> {
+        const SHOWN: usize = 3;
+        if self.skipped.is_empty() {
+            return None;
+        }
+        let shown: Vec<String> = self
+            .skipped
+            .iter()
+            .take(SHOWN)
+            .map(|item| {
+                let path = item.path.replace(char::is_control, "\u{fffd}");
+                format!("{path} ({})", item.reason)
+            })
+            .collect();
+        let more = match self.skipped.len().saturating_sub(SHOWN) {
+            0 => String::new(),
+            more => format!(" and {more} more"),
+        };
+        Some(format!("Skipped {}: {}{more}.", self.skipped.len(), shown.join(", ")))
+    }
+}
+
+const BAD_NAME: &str = "name not allowed";
+const NAME_CLASH: &str = "same local name as another item";
+const FOLDER_LINK: &str = "link to a folder";
+const BROKEN_LINK: &str = "broken link";
+const NOT_REGULAR: &str = "not a regular file";
 
 impl SftpConnection {
     /// Authenticate and start SFTP on a single SSH connection.
@@ -71,45 +121,14 @@ impl SftpConnection {
         session_result.map_err(|error| format!("SSH disconnect failed: {error}"))
     }
 
-    /// Download files and directory trees into a local directory, creating it
-    /// if it is missing.
-    /// Each target is a pair of its remote path and whether it is a directory.
-    /// Stops at the first failure. Downloads already written remain on disk.
+    /// See [`Sftp::download_many`].
     pub async fn download_many(
         &self,
         targets: &[(String, bool)],
         local_dir: &Path,
+        progress: impl Fn(usize),
     ) -> Result<DownloadSummary, String> {
-        std::fs::create_dir_all(local_dir)
-            .map_err(|e| format!("Cannot create {}: {e}", local_dir.display()))?;
-        let destination = Dir::open_ambient_dir(local_dir, ambient_authority())
-            .map_err(|e| format!("Cannot open {}: {e}", local_dir.display()))?;
-        let mut summary = DownloadSummary::default();
-        for (remote, is_dir) in targets {
-            // SFTP paths use "/" even if the local platform uses another separator.
-            let name = remote
-                .trim_end_matches('/')
-                .rsplit('/')
-                .next()
-                .unwrap_or("");
-            if unsafe_remote_name(name) {
-                return Err(format!("Invalid name for local download: {remote}"));
-            }
-            if *is_dir {
-                let (files, _) = self
-                    .files
-                    .fetch_tree_in(remote, &destination, Path::new(name), &[], |_| false)
-                    .await?;
-                summary.files += files;
-                summary.directories += 1;
-            } else {
-                self.files
-                    .download_file_in(remote, &destination, OsStr::new(name), None)
-                    .await?;
-                summary.files += 1;
-            }
-        }
-        Ok(summary)
+        self.files.download_many(targets, local_dir, progress).await
     }
 
     /// Remove a selection of remote files and empty directories.
@@ -191,9 +210,111 @@ fn unsafe_remote_name(name: &str) -> bool {
     name.is_empty() || name == "." || name == ".." || name.contains(['/', '\\', ':'])
 }
 
+/// Tells which local names in one directory an earlier item of the same
+/// download took. The disk decides whether two names are the same file, as
+/// it may ignore case.
+struct LocalNames {
+    /// The names that existed before the download, with the name the disk
+    /// lists for them if that is known.
+    existed: HashMap<String, Option<String>>,
+    /// Listed names replaced or filled by this download.
+    claimed: HashSet<String>,
+}
+
+impl LocalNames {
+    fn read(directory: &Dir, names: impl Iterator<Item = String>) -> std::io::Result<Self> {
+        let mut listed = HashSet::new();
+        for entry in directory.entries()? {
+            listed.insert(entry?.file_name().to_string_lossy().into_owned());
+        }
+        Ok(Self::new(&listed, names, |name| {
+            directory.symlink_metadata(name).is_ok()
+        }))
+    }
+
+    fn new(
+        listed: &HashSet<String>,
+        names: impl Iterator<Item = String>,
+        exists: impl Fn(&str) -> bool,
+    ) -> Self {
+        let fold = |name: &str| name.to_uppercase().to_lowercase();
+        let mut existed = HashMap::new();
+        if !listed.is_empty() {
+            let folded: HashMap<String, &String> = listed.iter().map(|n| (fold(n), n)).collect();
+            for name in names.filter(|name| !unsafe_remote_name(name)) {
+                if listed.contains(&name) {
+                    existed.insert(name.clone(), Some(name));
+                } else if exists(&name) {
+                    let entry = folded.get(&fold(&name)).map(|entry| entry.to_string());
+                    existed.insert(name, entry);
+                }
+            }
+        }
+        Self {
+            existed,
+            claimed: HashSet::new(),
+        }
+    }
+
+    fn taken(&self, directory: &Dir, name: &str) -> bool {
+        self.taken_if(name, |name| directory.symlink_metadata(name).is_ok())
+    }
+
+    fn taken_if(&self, name: &str, exists: impl Fn(&str) -> bool) -> bool {
+        match self.existed.get(name) {
+            // It appeared since.
+            None => exists(name),
+            Some(Some(entry)) => self.claimed.contains(entry),
+            // Exists under an unknown name, perhaps one just written.
+            Some(None) => true,
+        }
+    }
+
+    fn claim(&mut self, name: &str) {
+        if let Some(Some(entry)) = self.existed.get(name) {
+            self.claimed.insert(entry.clone());
+        }
+    }
+}
+
+fn create_local_dir(destination: &Dir, path: &Path) -> Result<(), String> {
+    if destination.symlink_metadata(path).is_ok_and(|metadata| !metadata.is_dir()) {
+        return Err(format!("Download destination is not a directory: {}", path.display()));
+    }
+    destination.create_dir_all(path)
+        .map_err(|e| format!("Cannot create {}: {e}", path.display()))
+}
+
+const TYPE_BITS: u32 = 0o170000;
+const DIRECTORY: u32 = 0o040000;
+const REGULAR: u32 = 0o100000;
+
+/// The file type bits, or 0 if the server does not report them.
+fn type_bits(attributes: &FileAttributes) -> u32 {
+    attributes.permissions.unwrap_or(0) & TYPE_BITS
+}
+
+/// Refuse devices, pipes and directories: reading them may never end.
+fn check_regular(remote: &str, attributes: Option<&FileAttributes>) -> Result<(), String> {
+    match attributes.map_or(0, type_bits) {
+        0 | REGULAR => Ok(()),
+        _ => Err(format!("Cannot download {remote}: {NOT_REGULAR}")),
+    }
+}
+
+/// Open a local file for uploading. Anything but a file is refused before
+/// something is created on the server.
+async fn open_upload(local: &Path) -> Result<tokio::fs::File, String> {
+    let error = |e| format!("Cannot read local file: {e}");
+    if !tokio::fs::metadata(local).await.map_err(error)?.is_file() {
+        return Err(format!("Not a local file: {}", local.display()));
+    }
+    tokio::fs::File::open(local).await.map_err(error)
+}
+
 /// Give the still-empty replacement the existing file's group, owner (when
 /// allowed), mode (no setuid/setgid) and POSIX ACL. Whatever can't be carried
-/// over narrows the group's access rather than widening it.
+/// over narrows the access of others rather than widening it.
 #[cfg(unix)]
 fn keep_access(
     existing: &cap_std::fs::Metadata,
@@ -206,37 +327,73 @@ fn keep_access(
     use xattr::FileExt;
     const ACL: &str = "system.posix_acl_access";
 
-    let mut mode = existing.mode() & 0o777;
-    if fchown(replacement, Some(existing.uid()), Some(existing.gid())).is_err()
-        && fchown(replacement, None, Some(existing.gid())).is_err()
-    {
-        mode &= !0o070;
-    }
+    let group_kept = fchown(replacement, Some(existing.uid()), Some(existing.gid())).is_ok()
+        || fchown(replacement, None, Some(existing.gid())).is_ok();
     // Drop anything inherited from the directory's default ACL.
     let _ = replacement.remove_xattr(ACL);
-    let acl = match destination.open(name) {
-        Ok(file) => match file.into_std().get_xattr(ACL) {
-            Ok(acl) => acl,
-            Err(error) if error.kind() == std::io::ErrorKind::Unsupported => None,
-            Err(_) => {
-                mode &= !0o070;
-                None
-            }
-        },
-        // Unreadable, so an ACL can't be ruled out: its mask shows up as
-        // the group bits.
-        Err(_) => {
-            mode &= !0o070;
-            None
-        }
+    let acl = match destination.open(name).map(|file| file.into_std().get_xattr(ACL)) {
+        Ok(Ok(acl)) => Some(acl),
+        Ok(Err(error)) if error.kind() == std::io::ErrorKind::Unsupported => Some(None),
+        // Unreadable, so an ACL can't be ruled out.
+        _ => None,
     };
+    let (mode, acl) = access_to_keep(existing.mode() & 0o777, group_kept, acl);
     replacement.set_permissions(std::fs::Permissions::from_mode(mode))?;
-    if let Some(acl) = acl
-        && replacement.set_xattr(ACL, &acl).is_err()
-    {
-        replacement.set_permissions(std::fs::Permissions::from_mode(mode & !0o070))?;
+    if let Some(acl) = acl {
+        // This also sets the mode. If it fails, only the owner has access.
+        let _ = replacement.set_xattr(ACL, &acl);
     }
     Ok(())
+}
+
+/// The mode to set, and then the ACL if there is one. `acl` is `None` if it
+/// could not be read. Where the ACL is lost or still to be set, the mode is for
+/// the owner alone: the ACL may deny people whom the other bits let in.
+#[cfg(unix)]
+fn access_to_keep(
+    mode: u32,
+    group_kept: bool,
+    acl: Option<Option<Vec<u8>>>,
+) -> (u32, Option<Vec<u8>>) {
+    let owner_only = mode & 0o700;
+    match acl {
+        None => (owner_only, None),
+        Some(None) if group_kept => (mode, None),
+        // Members of the lost group now count as others.
+        Some(None) => (owner_only | (mode & (mode >> 3) & 0o007), None),
+        Some(Some(acl)) if group_kept => (owner_only, Some(acl)),
+        Some(Some(acl)) => (owner_only, acl_without_group(acl)),
+    }
+}
+
+/// The ACL for a file whose group could not be kept: nothing for its new
+/// group, and no more for others than the old group had. `None` if the ACL is
+/// not understood.
+#[cfg(unix)]
+fn acl_without_group(mut acl: Vec<u8>) -> Option<Vec<u8>> {
+    // A version, then per entry a tag, permissions (both 16 bits) and an id.
+    const VERSION: [u8; 4] = [2, 0, 0, 0];
+    const GROUP: u16 = 0x04;
+    const MASK: u16 = 0x10;
+    const OTHERS: u16 = 0x20;
+    let entries = acl.strip_prefix(&VERSION)?;
+    if entries.len() % 8 != 0 {
+        return None;
+    }
+    let permissions = |tag: u16| {
+        let entry = entries.as_chunks::<8>().0.iter().find(|e| e[..2] == tag.to_le_bytes())?;
+        Some(u16::from_le_bytes([entry[2], entry[3]]))
+    };
+    let group = permissions(GROUP)? & permissions(MASK).unwrap_or(0o7);
+    let others = permissions(OTHERS)? & group;
+    for entry in acl[VERSION.len()..].as_chunks_mut::<8>().0 {
+        match u16::from_le_bytes([entry[0], entry[1]]) {
+            GROUP => entry[2..4].fill(0),
+            OTHERS => entry[2..4].copy_from_slice(&others.to_le_bytes()),
+            _ => {}
+        }
+    }
+    Some(acl)
 }
 
 fn download_parent(path: &Path) -> &Path {
@@ -251,7 +408,8 @@ const SSH_FOLDER: &str = ".ssh";
 const AUTHORIZED_KEYS: &str = ".ssh/authorized_keys";
 
 /// The key in a line of `authorized_keys`, without its type, options and
-/// comment.
+/// comment. A certificate authority's key does not log in itself, so it is
+/// not one.
 fn authorized_key(line: &str) -> Option<&str> {
     let is_type = |word: &str| {
         ["ssh-", "ecdsa-", "sk-"]
@@ -265,12 +423,19 @@ fn authorized_key(line: &str) -> Option<&str> {
     if !is_type(line) {
         // Options end at the first space outside quotes.
         let (mut quoted, mut escaped) = (false, false);
+        let mut unquoted = String::new();
         let end = line.find(|c: char| {
             let ends = c.is_whitespace() && !quoted;
             quoted ^= c == '"' && !escaped;
             escaped = c == '\\' && !escaped;
+            if !quoted && !ends {
+                unquoted.push(c);
+            }
             ends
         })?;
+        if unquoted.split(',').any(|o| o.eq_ignore_ascii_case("cert-authority")) {
+            return None;
+        }
         line = line[end..].trim_start();
     }
     let mut words = line.split_whitespace();
@@ -401,11 +566,10 @@ impl Sftp {
     }
 
     /// Upload a local file only if `remote` does not exist yet: the server
-    /// refuses the open otherwise, so nothing is overwritten.
+    /// refuses the open otherwise, so nothing is overwritten. A failed upload
+    /// is removed again.
     pub async fn upload_new_file(&self, local: &Path, remote: &str) -> Result<u64, String> {
-        let source = tokio::fs::File::open(local)
-            .await
-            .map_err(|e| format!("Cannot read local file: {e}"))?;
+        let source = open_upload(local).await?;
         let (mtime, atime) = local_file_times(local);
         let flags = OpenFlags::CREATE | OpenFlags::EXCLUDE | OpenFlags::WRITE;
         let file = self
@@ -413,7 +577,14 @@ impl Sftp {
             .open_with_flags(remote, flags)
             .await
             .map_err(|e| format!("Cannot create {remote} (does it already exist?): {e}"))?;
-        Self::write_remote(file, source, mtime, atime).await
+        match Self::write_remote(file, source, mtime, atime).await {
+            Ok(bytes) => Ok(bytes),
+            // The open above created the file, so it is ours to remove.
+            Err(error) => Err(match self.inner.remove_file(remote).await {
+                Ok(()) => error,
+                Err(e) => format!("{error}. The incomplete {remote} could not be removed: {e}"),
+            }),
+        }
     }
 
     async fn upload_from(
@@ -472,17 +643,64 @@ impl Sftp {
     /// Upload with bounded memory. A failed transfer can leave a partial
     /// file at the remote path.
     pub async fn upload_file_streamed(&self, local: &Path, remote: &str) -> Result<u64, String> {
-        let metadata = tokio::fs::metadata(local)
-            .await
-            .map_err(|e| format!("Cannot read local file: {e}"))?;
-        if !metadata.is_file() {
-            return Err(format!("Not a local file: {}", local.display()));
-        }
-        let source = tokio::fs::File::open(local)
-            .await
-            .map_err(|e| format!("Cannot read local file: {}", e))?;
+        let source = open_upload(local).await?;
         let (mtime, atime) = local_file_times(local);
         self.upload_from(remote, source, mtime, atime).await
+    }
+
+    /// Download files and directory trees into a local directory, creating it
+    /// if it is missing.
+    /// Each target is a pair of its remote path and whether it is a directory.
+    /// `progress` is given the number of targets finished so far.
+    ///
+    /// Items inside a directory that cannot be saved locally are skipped and
+    /// reported, as is a target whose local name an earlier one took. Stops at
+    /// the first other failure. Downloads already written remain on disk.
+    pub async fn download_many(
+        &self,
+        targets: &[(String, bool)],
+        local_dir: &Path,
+        progress: impl Fn(usize),
+    ) -> Result<DownloadSummary, String> {
+        std::fs::create_dir_all(local_dir)
+            .map_err(|e| format!("Cannot create {}: {e}", local_dir.display()))?;
+        let destination = Dir::open_ambient_dir(local_dir, ambient_authority())
+            .map_err(|e| format!("Cannot open {}: {e}", local_dir.display()))?;
+        // SFTP paths use "/" even if the local platform uses another separator.
+        let name_of = |remote: &str| {
+            let name = remote.trim_end_matches('/').rsplit('/').next();
+            name.unwrap_or("").to_string()
+        };
+        let mut names = LocalNames::read(&destination, targets.iter().map(|(t, _)| name_of(t)))
+            .map_err(|e| format!("Cannot read {}: {e}", local_dir.display()))?;
+        let mut summary = DownloadSummary::default();
+        for (index, (remote, is_dir)) in targets.iter().enumerate() {
+            let name = name_of(remote);
+            if unsafe_remote_name(&name) {
+                return Err(format!("Invalid name for local download: {remote}"));
+            }
+            if names.taken(&destination, &name) {
+                summary.skipped.push(SkippedDownload {
+                    path: remote.clone(),
+                    reason: NAME_CLASH,
+                });
+            } else if *is_dir {
+                let tree = self
+                    .fetch_tree_in(remote, &destination, Path::new(&name), &[], |_| false)
+                    .await?;
+                summary.files += tree.files;
+                summary.skipped.extend(tree.skipped);
+                summary.directories += 1;
+                names.claim(&name);
+            } else {
+                self.download_file_in(remote, &destination, OsStr::new(&name), None)
+                    .await?;
+                summary.files += 1;
+                names.claim(&name);
+            }
+            progress(index + 1);
+        }
+        Ok(summary)
     }
 
     /// Download one remote file to the exact local path `local`, keeping the
@@ -497,6 +715,49 @@ impl Sftp {
         self.download_file_in(remote, &destination, name, None).await
     }
 
+    /// Open a remote file for downloading, with its attributes if the server
+    /// gives them. `known_file` tells that the server listed it as a file.
+    async fn open_download(
+        &self,
+        remote: &str,
+        known_file: bool,
+    ) -> Result<(russh_sftp::client::fs::File, Option<FileAttributes>), String> {
+        // Only opening a pipe can already block the server.
+        if !known_file {
+            check_regular(remote, self.inner.metadata(remote).await.ok().as_ref())?;
+        }
+        let source = self
+            .inner
+            .open(remote)
+            .await
+            .map_err(|e| format!("Cannot open {remote}: {e}"))?;
+        let attributes = source.metadata().await.ok();
+        check_regular(remote, attributes.as_ref())?;
+        Ok((source, attributes))
+    }
+
+    /// Why an entry that is not listed as a file or directory cannot be
+    /// downloaded, or `None` if it can be.
+    async fn skip_reason(
+        &self,
+        remote: &str,
+        listed: &FileAttributes,
+    ) -> Result<Option<&'static str>, String> {
+        use russh_sftp::client::error::Error;
+        Ok(match self.inner.metadata(remote).await {
+            Ok(target) => match type_bits(&target) {
+                0 | REGULAR => None,
+                DIRECTORY => Some(FOLDER_LINK),
+                _ => Some(NOT_REGULAR),
+            },
+            Err(Error::Status(_)) if listed.file_type().is_symlink() => Some(BROKEN_LINK),
+            Err(Error::Status(_)) if type_bits(listed) != 0 => Some(NOT_REGULAR),
+            Err(Error::Status(_)) => None,
+            Err(e) => return Err(format!("Cannot inspect {remote}: {e}")),
+        })
+    }
+
+    /// `times` are those the server listed for a regular file, if it did.
     async fn download_file_in(
         &self,
         remote: &str,
@@ -519,15 +780,9 @@ impl Sftp {
             }
         };
 
-        let mut source = self
-            .inner
-            .open(remote)
-            .await
-            .map_err(|e| format!("Cannot open {remote}: {e}"))?;
-        let (mtime, atime) = match times {
-            Some(times) => times,
-            None => source.metadata().await.ok().map_or((None, None), |a| (a.mtime, a.atime)),
-        };
+        let (mut source, attrs) = self.open_download(remote, times.is_some()).await?;
+        let (mtime, atime) = times
+            .unwrap_or_else(|| attrs.map_or((None, None), |a| (a.mtime, a.atime)));
         // Open a fresh file within the destination directory. Publish it by
         // directory-relative rename so existing symlinks and hard links are
         // never followed, including if the destination changes during transfer.
@@ -563,12 +818,7 @@ impl Sftp {
             return Err("Choose a local file destination".into());
         }
         let parent = download_parent(local);
-        let mut source = self
-            .inner
-            .open(remote)
-            .await
-            .map_err(|e| format!("Cannot open {remote}: {e}"))?;
-        let attrs = source.metadata().await.ok();
+        let (mut source, attrs) = self.open_download(remote, false).await?;
         let temp = tempfile::NamedTempFile::new_in(parent)
             .map_err(|e| format!("Cannot create download in {}: {e}", parent.display()))?;
         let (file, path) = temp.into_parts();
@@ -591,15 +841,20 @@ impl Sftp {
     }
 
     /// Read a whole remote text file, or `None` when it can't be opened
-    /// (absent, or not readable under this login). Invalid UTF-8 is replaced
-    /// rather than erroring.
-    pub async fn read_text(&self, path: &str) -> Result<Option<String>, String> {
+    /// (absent, or not readable under this login). A file of more than `limit`
+    /// bytes is an error. Invalid UTF-8 is replaced rather than erroring.
+    pub async fn read_text(&self, path: &str, limit: u64) -> Result<Option<String>, String> {
         match self.inner.open(path).await {
-            Ok(mut f) => {
+            Ok(f) => {
+                // One byte past the limit shows a larger file.
                 let mut buf = Vec::new();
-                f.read_to_end(&mut buf)
+                f.take(limit.saturating_add(1))
+                    .read_to_end(&mut buf)
                     .await
                     .map_err(|e| format!("Read error on {path}: {e}"))?;
+                if buf.len() as u64 > limit {
+                    return Err(format!("{path} is larger than {limit} bytes"));
+                }
                 Ok(Some(String::from_utf8_lossy(&buf).into_owned()))
             }
             Err(_) => Ok(None),
@@ -636,18 +891,18 @@ impl Sftp {
     }
 
     /// Recursively copy a remote directory tree into `local_root`, skipping
-    /// files whose (lowercased) extension is in `skip_exts`. Returns the number
-    /// of files written and the newest modification time (epoch seconds) among
-    /// files whose lowercased name satisfies `recency_match` — the specific
-    /// file(s) used to judge how stale the export is. Iterative walk — async
-    /// recursion needs boxing.
+    /// files whose (lowercased) extension is in `skip_exts`. Reports the newest
+    /// modification time among files whose lowercased name satisfies
+    /// `recency_match` — the specific file(s) used to judge how stale the export
+    /// is — and the items that could not be saved locally. Iterative walk —
+    /// async recursion needs boxing.
     pub async fn fetch_tree(
         &self,
         remote_root: &str,
         local_root: &Path,
         skip_exts: &[&str],
         recency_match: impl Fn(&str) -> bool,
-    ) -> Result<(usize, Option<u32>), String> {
+    ) -> Result<TreeDownload, String> {
         let (parent, name) = match local_root.file_name() {
             Some(name) => (download_parent(local_root), Path::new(name)),
             None => (local_root, Path::new(".")),
@@ -667,50 +922,64 @@ impl Sftp {
         local_root: &Path,
         skip_exts: &[&str],
         recency_match: impl Fn(&str) -> bool,
-    ) -> Result<(usize, Option<u32>), String> {
+    ) -> Result<TreeDownload, String> {
         let mut stack: Vec<(String, PathBuf)> =
             vec![(remote_root.to_string(), local_root.to_path_buf())];
-        let mut n_files = 0usize;
-        let mut newest_mtime: Option<u32> = None;
+        let mut tree = TreeDownload::default();
         while let Some((rdir, ldir)) = stack.pop() {
-            let entries = self
+            let entries: Vec<_> = self
                 .inner
                 .read_dir(&rdir)
                 .await
-                .map_err(|e| format!("Cannot list {}: {}", rdir, e))?;
-            // Only create the local dir once we know the remote one is readable.
-            if destination.symlink_metadata(&ldir).is_ok_and(|metadata| !metadata.is_dir()) {
-                return Err(format!("Download destination is not a directory: {}", ldir.display()));
-            }
-            destination.create_dir_all(&ldir)
-                .map_err(|e| format!("Cannot create {}: {e}", ldir.display()))?;
+                .map_err(|e| format!("Cannot list {}: {}", rdir, e))?
+                .collect();
+            // Only create the local root once we know the remote one is readable.
+            create_local_dir(destination, &ldir)?;
             let local_dir = destination.open_dir(&ldir)
                 .map_err(|e| format!("Cannot open {}: {e}", ldir.display()))?;
+            let mut names = LocalNames::read(&local_dir, entries.iter().map(|e| e.file_name()))
+                .map_err(|e| format!("Cannot read {}: {e}", ldir.display()))?;
             for e in entries {
                 let name = e.file_name();
-                if unsafe_remote_name(&name) {
-                    continue;
-                }
+                let md = e.metadata();
+                let is_dir = e.file_type().is_dir();
                 let child_remote = format!("{}/{}", rdir.trim_end_matches('/'), name);
-                if e.file_type().is_dir() {
-                    stack.push((child_remote, ldir.join(&name)));
-                } else {
-                    // Recency is keyed off the specific file(s) the caller cares
-                    // about, not the whole tree.
-                    if recency_match(&name.to_lowercase()) {
-                        if let Some(m) = e.metadata().mtime {
-                            newest_mtime = Some(newest_mtime.map_or(m, |cur| cur.max(m)));
-                        }
-                    }
-                    let ext_skipped = Path::new(&name)
+                let ext_skipped = !is_dir
+                    && Path::new(&name)
                         .extension()
                         .and_then(|x| x.to_str())
-                        .map(|x| skip_exts.contains(&x.to_lowercase().as_str()))
-                        .unwrap_or(false);
-                    if ext_skipped {
-                        continue;
-                    }
-                    let md = e.metadata();
+                        .is_some_and(|x| skip_exts.contains(&x.to_lowercase().as_str()));
+                let safe = !unsafe_remote_name(&name);
+                // Recency is keyed off the specific file(s) the caller cares
+                // about, not the whole tree.
+                if safe && !is_dir && recency_match(&name.to_lowercase()) {
+                    tree.newest_mtime = tree.newest_mtime.max(md.mtime);
+                }
+                if ext_skipped {
+                    continue;
+                }
+                let reason = if !safe {
+                    Some(BAD_NAME)
+                } else if names.taken(&local_dir, &name) {
+                    Some(NAME_CLASH)
+                } else if is_dir || e.file_type().is_file() {
+                    None
+                } else {
+                    self.skip_reason(&child_remote, &md).await?
+                };
+                if let Some(reason) = reason {
+                    tree.skipped.push(SkippedDownload {
+                        path: child_remote,
+                        reason,
+                    });
+                    continue;
+                }
+                if is_dir {
+                    // Created now, so that a later name for it is noticed.
+                    let child = ldir.join(&name);
+                    create_local_dir(destination, &child)?;
+                    stack.push((child_remote, child));
+                } else {
                     self.download_file_in(
                         &child_remote,
                         &local_dir,
@@ -718,13 +987,17 @@ impl Sftp {
                         Some((md.mtime, md.atime)),
                     )
                     .await?;
-                    n_files += 1;
+                    tree.files += 1;
                 }
+                names.claim(&name);
             }
         }
-        Ok((n_files, newest_mtime))
+        Ok(tree)
     }
 }
+
+#[cfg(test)]
+mod server_tests;
 
 #[cfg(test)]
 mod tests {
@@ -736,6 +1009,57 @@ mod tests {
             assert!(unsafe_remote_name(bad), "{bad}");
         }
         assert!(!unsafe_remote_name("printout.txt"));
+    }
+
+    #[test]
+    fn names_the_disk_treats_as_one_are_taken_once() {
+        let set = |names: &[&str]| -> HashSet<String> { names.iter().map(|n| n.to_string()).collect() };
+        let remote = ["Readme", "README", "other"];
+        let read = |listed: &HashSet<String>, exists: &dyn Fn(&str) -> bool| {
+            LocalNames::new(listed, remote.iter().map(|n| n.to_string()), exists)
+        };
+
+        // A disk that ignores case, which already has the file.
+        let listed = set(&["readme"]);
+        let ignoring = |name: &str| name.eq_ignore_ascii_case("readme");
+        let mut names = read(&listed, &ignoring);
+        assert!(!names.taken_if("Readme", ignoring));
+        names.claim("Readme");
+        assert!(names.taken_if("README", ignoring));
+        assert!(!names.taken_if("other", ignoring));
+
+        // The same disk, without the file before.
+        let names = read(&set(&[]), &|_| false);
+        assert!(!names.taken_if("Readme", |_| false));
+        assert!(names.taken_if("README", ignoring));
+
+        // A disk that tells them apart, with both from an earlier download.
+        let listed = set(&["Readme", "README"]);
+        let exact = |name: &str| listed.contains(name);
+        let mut names = read(&listed, &exact);
+        names.claim("Readme");
+        assert!(!names.taken_if("README", exact));
+    }
+
+    #[test]
+    fn the_skipped_text_stays_short() {
+        let mut summary = DownloadSummary::default();
+        assert_eq!(summary.skipped_text(), None);
+        let item = |path: &str| SkippedDownload {
+            path: path.into(),
+            reason: BAD_NAME,
+        };
+        summary.skipped = vec![item("/a:b\n")];
+        assert_eq!(
+            summary.skipped_text().unwrap(),
+            "Skipped 1: /a:b\u{fffd} (name not allowed)."
+        );
+        summary.skipped = (0..9).map(|n| item(&format!("/{n}:"))).collect();
+        assert_eq!(
+            summary.skipped_text().unwrap(),
+            "Skipped 9: /0: (name not allowed), /1: (name not allowed), \
+             /2: (name not allowed) and 6 more."
+        );
     }
 
     #[cfg(unix)]
@@ -753,6 +1077,83 @@ mod tests {
         let kept = replacement.metadata().unwrap();
         assert_eq!(kept.permissions().mode() & 0o7777, 0o640);
         assert_eq!(kept.gid(), std::fs::metadata(&path).unwrap().gid());
+    }
+
+    #[cfg(unix)]
+    fn acl(entries: &[(u16, u16, u32)]) -> Vec<u8> {
+        let mut acl = vec![2, 0, 0, 0];
+        for (tag, permissions, id) in entries {
+            acl.extend(tag.to_le_bytes());
+            acl.extend(permissions.to_le_bytes());
+            acl.extend(id.to_le_bytes());
+        }
+        acl
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn access_that_cannot_be_kept_gets_stricter() {
+        assert_eq!(access_to_keep(0o604, true, Some(None)), (0o604, None));
+        // The group was denied, and now counts as others.
+        assert_eq!(access_to_keep(0o604, false, Some(None)), (0o600, None));
+        assert_eq!(access_to_keep(0o664, false, Some(None)), (0o604, None));
+        assert_eq!(access_to_keep(0o647, false, Some(None)), (0o604, None));
+        // An ACL that was not read may deny anybody.
+        assert_eq!(access_to_keep(0o644, true, None), (0o600, None));
+        // One that is not understood is not set.
+        for bad in [vec![], vec![3, 0, 0, 0], vec![2, 0, 0, 0, 4]] {
+            assert_eq!(access_to_keep(0o644, false, Some(Some(bad))), (0o600, None));
+        }
+
+        const NONE: u32 = u32::MAX;
+        let list = |group, others| {
+            acl(&[(1, 6, NONE), (2, 0, 1234), (4, group, NONE), (8, 6, 99), (16, 4, NONE), (32, others, NONE)])
+        };
+        let kept = access_to_keep(0o644, true, Some(Some(list(6, 4))));
+        assert_eq!(kept, (0o600, Some(list(6, 4))));
+        // The mask limits what the old group had.
+        let lost = access_to_keep(0o646, false, Some(Some(list(6, 6))));
+        assert_eq!(lost, (0o600, Some(list(0, 4))));
+        let lost = access_to_keep(0o644, false, Some(Some(list(0, 4))));
+        assert_eq!(lost, (0o600, Some(list(0, 0))));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_replacement_lets_nobody_new_in() {
+        use std::os::unix::fs::PermissionsExt;
+        use xattr::FileExt;
+        const ACL: &str = "system.posix_acl_access";
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("kept");
+        std::fs::write(&path, b"old").unwrap();
+        let destination = Dir::open_ambient_dir(dir.path(), ambient_authority()).unwrap();
+        let root = Dir::open_ambient_dir("/etc", ambient_authority()).unwrap();
+        let mode = |file: &std::fs::File| file.metadata().unwrap().permissions().mode() & 0o777;
+        let probe = tempfile::tempfile_in(dir.path()).unwrap();
+        if std::os::unix::fs::fchown(&probe, None, Some(0)).is_ok() {
+            return; // Root keeps every group and reads every file.
+        }
+
+        // Unreadable, so an ACL is not ruled out.
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o204)).unwrap();
+        let existing = destination.symlink_metadata("kept").unwrap();
+        let replacement = tempfile::tempfile_in(dir.path()).unwrap();
+        keep_access(&existing, &destination, OsStr::new("kept"), &replacement).unwrap();
+        assert_eq!(mode(&replacement), 0o200);
+
+        // A group that cannot be kept: root's, taken from another file.
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        const NONE: u32 = u32::MAX;
+        let list = |group| acl(&[(1, 6, NONE), (2, 4, 1234), (4, group, NONE), (16, 4, NONE), (32, 0, NONE)]);
+        let file = std::fs::File::open(&path).unwrap();
+        if file.set_xattr(ACL, &list(4)).is_err() {
+            return; // No ACLs on this disk.
+        }
+        let existing = root.symlink_metadata("passwd").unwrap();
+        let replacement = tempfile::tempfile_in(dir.path()).unwrap();
+        keep_access(&existing, &destination, OsStr::new("kept"), &replacement).unwrap();
+        assert_eq!(replacement.get_xattr(ACL).unwrap(), Some(list(0)));
     }
 
     #[test]
@@ -783,6 +1184,13 @@ mod tests {
         assert_eq!(key("ssh-ed25519 AAAA replaced-by DDDD"), Some("AAAA"));
         assert_eq!(key("# ssh-ed25519 AAAA"), None);
         assert_eq!(key("nonsense AAAA"), None);
+        // A certificate authority, unlike an option that only mentions one.
+        assert_eq!(key("cert-authority ssh-ed25519 AAAA"), None);
+        assert_eq!(key(r#"from="a,b",Cert-Authority ssh-ed25519 AAAA"#), None);
+        assert_eq!(
+            key(r#"command="x,cert-authority,y" ssh-ed25519 AAAA"#),
+            Some("AAAA")
+        );
         assert_eq!(key(""), None);
     }
 }

@@ -7,6 +7,7 @@ use std::sync::mpsc;
 use egui::{Color32, Context, Frame, Id, RichText, Ui};
 use serde::{Deserialize, Serialize};
 
+use crate::credentials::noted;
 use crate::gui::session_windows;
 use crate::hosts::{HostList, HostProfile, SftpAccount, rule_accounts, same_host};
 use crate::rules::{Port, Rules};
@@ -662,7 +663,7 @@ impl Tab {
             .draft()
             .ok()
             .and_then(|profile| profile.credential_entry().ok())
-            .and_then(|entry| entry.get_password().ok());
+            .and_then(|entry| noted(entry.get_password()).ok());
         self.connect_with_saved(ctx, prefs, saved);
     }
 
@@ -722,12 +723,14 @@ impl Tab {
         if self.password.is_empty() {
             match profile
                 .credential_entry()
-                .and_then(|entry| entry.get_password())
+                .and_then(|entry| noted(entry.get_password()))
             {
                 Ok(password) => self.use_saved_password(password),
                 Err(keyring::Error::NoEntry) => {}
                 Err(error) => {
-                    self.set_notice(format!("Could not read saved password: {error}"), true);
+                    tracing::warn!("keyring: could not read the SFTP password: {error}");
+                    self.focus = Some(FocusField::Password);
+                    self.set_notice(crate::credentials::NOTICE, true);
                     return;
                 }
             }
@@ -843,7 +846,10 @@ impl Tab {
                     self.activity = None;
                     if let Err(error) = self.remember_password() {
                         self.set_notice(
-                            format!("Connected. Could not update the saved password: {error}"),
+                            format!(
+                                "Connected, but the password was not saved ({error}). Enter it \
+                                 each time you connect."
+                            ),
                             true,
                         );
                     } else {
@@ -923,7 +929,7 @@ impl Tab {
         };
         let entry = profile.credential_entry()?;
         if self.remember {
-            return entry.set_password(&self.password);
+            return noted(entry.set_password(&self.password));
         }
         match entry.delete_credential() {
             Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),

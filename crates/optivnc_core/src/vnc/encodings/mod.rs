@@ -14,8 +14,8 @@ pub mod zlib;
 pub mod zrle;
 
 use super::protocol::{
-    ENCODING_COPY_RECT, ENCODING_CURSOR, ENCODING_EXT_DESKTOP_SIZE, ENCODING_HEXTILE,
-    ENCODING_LAST_RECT, ENCODING_RAW, ENCODING_TIGHT, ENCODING_ZLIB, ENCODING_ZRLE,
+    ENCODING_COPY_RECT, ENCODING_CURSOR, ENCODING_DESKTOP_SIZE, ENCODING_EXT_DESKTOP_SIZE,
+    ENCODING_HEXTILE, ENCODING_LAST_RECT, ENCODING_RAW, ENCODING_TIGHT, ENCODING_ZLIB, ENCODING_ZRLE,
 };
 
 /// Encodings we advertise via SetEncodings, most-preferred first. This is the
@@ -32,6 +32,8 @@ pub const SUPPORTED_ENCODINGS: &[i32] = &[
     ENCODING_CURSOR,
     ENCODING_LAST_RECT,
     ENCODING_EXT_DESKTOP_SIZE,
+    // For servers that do not know the extended one.
+    ENCODING_DESKTOP_SIZE,
 ];
 
 /// Decoder-side state that must persist for the lifetime of a connection
@@ -51,5 +53,17 @@ impl DecoderState {
             zrle: zrle::ZrleStream::new(),
             tight: tight::TightStreams::new(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A server may only use what the client asks for.
+    #[test]
+    fn both_ways_to_announce_a_new_size_are_asked_for() {
+        assert!(SUPPORTED_ENCODINGS.contains(&ENCODING_DESKTOP_SIZE));
+        assert!(SUPPORTED_ENCODINGS.contains(&ENCODING_EXT_DESKTOP_SIZE));
     }
 }

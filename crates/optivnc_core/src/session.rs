@@ -165,9 +165,7 @@ impl Session {
         policy: TlsPolicy,
     ) -> Result<Self> {
         let client = VncClient::connect_as(host, port, username, password, policy).await?;
-        let seen = client.update_count();
-        client.request_update(false).await?;
-        client.wait_for_update_after(seen, 15_000).await?;
+        client.fetch_screen(15_000).await?;
         Ok(Self::from_client(client))
     }
 
@@ -241,11 +239,9 @@ impl Session {
         self.client.wait_for_update_after(seen, 5_000).await
     }
 
-    /// Request a full framebuffer update and wait for it.
+    /// Fetch the whole screen and wait for it.
     pub async fn full_refresh(&self) -> Result<()> {
-        let seen = self.client.update_count();
-        self.client.request_update(false).await?;
-        self.client.wait_for_update_after(seen, 15_000).await
+        self.client.fetch_screen(15_000).await
     }
 
     // Pointer
@@ -379,7 +375,7 @@ impl Session {
                     continue;
                 }
                 let sym = char_keysym(c);
-                if c.is_ascii_uppercase() {
+                if c.is_uppercase() {
                     held.press_key(keysym::SHIFT_L).await?;
                     held.press_key(sym).await?;
                     held.release_key(sym).await?;
@@ -478,6 +474,16 @@ mod tests {
                 (false, keysym::TAB)
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn capitals_of_every_language_are_typed_with_shift() {
+        let (s, mut peer) = session_with_peer();
+        s.type_text("É").await.unwrap();
+        let ev = key_events(&mut peer, 4).await;
+        assert_eq!(ev[0], (true, keysym::SHIFT_L));
+        assert_eq!(ev[1], (true, u32::from('É')));
+        assert_eq!(ev[3], (false, keysym::SHIFT_L));
     }
 
     #[tokio::test]

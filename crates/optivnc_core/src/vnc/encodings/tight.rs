@@ -12,13 +12,14 @@
 //!   filters: Copy (raw TPIXELs), Palette (indexed), or Gradient (predictive
 //!   delta coding).
 //!
-//! TPIXEL matches ZRLE's CPIXEL: the unused padding byte is dropped for the
-//! common 32bpp/depth<=24 truecolour case.
+//! A TPIXEL drops the padding byte in the common 32bpp/depth<=24 truecolour
+//! case, like ZRLE's CPIXEL. Unlike a CPIXEL its bytes are then always red,
+//! green, blue, whatever the pixel format's shifts say.
 
 use flate2::Decompress;
 use tokio::io::{AsyncRead, AsyncReadExt};
 
-use super::common::{decode_packed_pixel, fill_rect, packed_pixel_len, set_pixel};
+use super::common::{decode_pixel, fill_rect, packed_pixel_len, set_pixel};
 use super::zlib::inflate;
 use crate::error::{Result, VncError};
 use crate::vnc::protocol::{ENCODING_TIGHT, PixelFormat};
@@ -77,7 +78,7 @@ impl TightStreams {
                     // Fill: one TPIXEL for the whole rectangle.
                     let mut px = [0u8; 4];
                     reader.read_exact(&mut px[..tpx]).await?;
-                    let rgb = decode_packed_pixel(&px[..tpx], fmt);
+                    let rgb = decode_tpixel(&px[..tpx], fmt);
                     fill_rect(&mut out, wu, 0, 0, wu, hu, rgb);
                     return Ok(out);
                 }
@@ -117,7 +118,7 @@ impl TightStreams {
             let mut px = [0u8; 4];
             for _ in 0..palette_size {
                 reader.read_exact(&mut px[..tpx]).await?;
-                palette.push(decode_packed_pixel(&px[..tpx], fmt));
+                palette.push(decode_tpixel(&px[..tpx], fmt));
             }
         }
 
@@ -151,7 +152,7 @@ impl TightStreams {
                 for row in 0..hu {
                     for col in 0..wu {
                         let i = (row * wu + col) * tpx;
-                        let rgb = decode_packed_pixel(&filtered[i..i + tpx], fmt);
+                        let rgb = decode_tpixel(&filtered[i..i + tpx], fmt);
                         set_pixel(&mut out, wu, col, row, rgb);
                     }
                 }
@@ -183,7 +184,7 @@ impl TightStreams {
                 for row in 0..hu {
                     for col in 0..wu {
                         let i = (row * wu + col) * tpx;
-                        let residual = decode_packed_pixel(&filtered[i..i + tpx], fmt);
+                        let residual = decode_tpixel(&filtered[i..i + tpx], fmt);
                         let left = if col > 0 {
                             get_pixel(&out, wu, col - 1, row)
                         } else {
@@ -221,6 +222,13 @@ enum Filter {
     Gradient,
 }
 
+fn decode_tpixel(bytes: &[u8], fmt: &PixelFormat) -> (u8, u8, u8) {
+    match *bytes {
+        [r, g, b] => (r, g, b),
+        _ => decode_pixel(bytes, fmt),
+    }
+}
+
 fn get_pixel(buf: &[u8], buf_w: usize, x: usize, y: usize) -> (u8, u8, u8) {
     let i = (y * buf_w + x) * 4;
     (buf[i], buf[i + 1], buf[i + 2])
@@ -256,20 +264,19 @@ async fn read_compact_length(reader: &mut (impl AsyncRead + Unpin)) -> Result<us
 mod tests {
     use super::*;
 
-    /// Matches `rfb_encodings`' hardcoded R,G,B,pad byte order.
+    /// The format the client asks for; red is not in the lowest byte.
     fn reference_fmt() -> PixelFormat {
-        PixelFormat {
-            bits_per_pixel: 32,
-            depth: 24,
-            big_endian: false,
-            true_colour: true,
-            red_max: 255,
-            green_max: 255,
-            blue_max: 255,
-            red_shift: 0,
-            green_shift: 8,
-            blue_shift: 16,
-        }
+        PixelFormat::rgba32()
+    }
+
+    #[tokio::test]
+    async fn a_red_fill_is_red() {
+        let mut wire: &[u8] = &[0x80, 0xff, 0, 0];
+        let px = TightStreams::new()
+            .decode(&mut wire, 1, 1, &reference_fmt())
+            .await
+            .unwrap();
+        assert_eq!(px, [255, 0, 0, 255]);
     }
 
     fn solid_image(w: usize, h: usize, rgb: (u8, u8, u8)) -> Vec<u8> {
