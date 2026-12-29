@@ -415,9 +415,9 @@ pub async fn trust_certificate(host: String, port: u16, fingerprint: String) -> 
     vnc::vencrypt::pin_certificate_persistent(&host, port, &fingerprint)
 }
 
-/// Forget the pin for `host:port`; returns whether one existed.
+/// Forget the pin for `host:port`; returns false if it may still be stored.
 pub async fn forget_certificate(host: String, port: u16) -> bool {
-    vnc::vencrypt::forget_pin(&host, port)
+    vnc::vencrypt::clear_pin(&host, port)
 }
 
 #[frb(init)]

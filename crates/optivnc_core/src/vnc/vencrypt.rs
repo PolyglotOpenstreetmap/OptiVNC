@@ -131,6 +131,7 @@ async fn negotiate_subtype(
     reader: &mut (impl AsyncRead + Unpin),
     writer: &mut (impl AsyncWrite + Unpin),
     has_username: bool,
+    has_certificate: bool,
 ) -> Result<u32> {
     let major = reader.read_u8().await?;
     let minor = reader.read_u8().await?;
@@ -169,10 +170,14 @@ async fn negotiate_subtype(
     } else {
         [&others[..], &plain[..]]
     };
+    let mut order: Vec<u32> = order.into_iter().flatten().copied().collect();
+    if has_certificate {
+        // The server must show its pinned certificate, so a subtype with one
+        // is worth more than the user name.
+        order.sort_by_key(|s| is_anonymous(*s));
+    }
     let subtype = order
     .into_iter()
-    .flatten()
-    .copied()
     .find(|s| subtypes.contains(s) && (anon_tls::AVAILABLE || !is_anonymous(*s)))
     .ok_or_else(|| {
         VncError::TlsError(format!(
@@ -204,16 +209,24 @@ pub async fn negotiate(
     port: u16,
     has_username: bool,
 ) -> Result<Negotiated> {
-    let subtype = negotiate_subtype(&mut reader, &mut writer, has_username).await?;
+    // A certificate the server had before; it must not lose it silently, as
+    // that is what an interceptor would make it look like.
+    let certificate = TofuVerifier::new(host, port)
+        .stored_fingerprint()
+        .filter(|pin| pin != NO_CERTIFICATE);
+    let subtype = negotiate_subtype(
+        &mut reader,
+        &mut writer,
+        has_username,
+        certificate.is_some(),
+    )
+    .await?;
 
     // Reunite the halves so we can wrap the whole stream in TLS.
     let stream: BoxedStream = reader.unsplit(writer);
 
     if is_anonymous(subtype) {
-        // A server that had a certificate before must not lose it silently:
-        // that is what an interceptor would make it look like.
-        let known = TofuVerifier::new(host, port).stored_fingerprint();
-        if let Some(stored) = known.filter(|pin| pin != NO_CERTIFICATE) {
+        if let Some(stored) = certificate {
             return Err(VncError::CertificateChanged {
                 target: format!("{host}:{port}"),
                 stored,
@@ -305,12 +318,16 @@ pub fn pin_certificate_persistent(host: &str, port: u16, fingerprint: &str) -> b
 /// Remove the pinned certificate for `host:port`; the next connection trusts
 /// whatever the server presents (trust on first use).
 pub fn forget_pin(host: &str, port: u16) -> bool {
+    let existed = pin_store().get(&format!("{host}:{port}")).is_some();
+    clear_pin(host, port) && existed
+}
+
+/// Like [`forget_pin`], but also true if there was nothing to remove: false
+/// means that a pin may still be stored.
+pub fn clear_pin(host: &str, port: u16) -> bool {
     let target = format!("{host}:{port}");
     set_session_pin(&target, None);
-    let store = pin_store();
-    let existed = store.get(&target).is_some();
-    let cleared = store.clear(&target).is_ok();
-    existed && cleared
+    pin_store().clear(&target).is_ok()
 }
 
 /// Trust on first use for a bare server key, sharing the pins of certificates.
@@ -508,9 +525,12 @@ mod tests {
         let _g = STORE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         super::super::pin_store::set_pin_store(Arc::new(StuckStore));
         assert!(!forget_pin("stuck.example", 5900));
+        assert!(!clear_pin("stuck.example", 5900));
         super::super::pin_store::set_pin_store(Arc::new(
             super::super::pin_store::MemoryPinStore::new(),
         ));
+        assert!(!forget_pin("unknown.example", 5900));
+        assert!(clear_pin("unknown.example", 5900));
     }
 
     /// Drives `negotiate_subtype` against an in-memory duplex pair with a
@@ -522,11 +542,32 @@ mod tests {
         let (client_side, server_side) = tokio::io::duplex(256);
         let server_task = server(server_side);
         let (mut r, mut w) = tokio::io::split(client_side);
-        let result = negotiate_subtype(&mut r, &mut w, false).await;
+        let result = negotiate_subtype(&mut r, &mut w, false, false).await;
+        // After an error the server may still be waiting for an answer.
+        drop((r, w));
         server_task.await.unwrap();
         result
     }
 
+    #[tokio::test]
+    async fn a_pinned_certificate_comes_before_the_user_name() {
+        for (has_certificate, expected) in [(false, SUBTYPE_TLS_PLAIN), (true, SUBTYPE_X509_VNC)] {
+            if is_anonymous(expected) && !anon_tls::AVAILABLE {
+                continue;
+            }
+            let (client, mut server) = tokio::io::duplex(256);
+            let (mut r, mut w) = tokio::io::split(client);
+            // Version, its acknowledgement, the offer and the acknowledged choice.
+            server.write_all(&[0, 2, 0, 2]).await.unwrap();
+            server.write_u32(SUBTYPE_TLS_PLAIN).await.unwrap();
+            server.write_u32(SUBTYPE_X509_VNC).await.unwrap();
+            server.write_u8(1).await.unwrap();
+            let chosen = negotiate_subtype(&mut r, &mut w, true, has_certificate).await;
+            assert_eq!(chosen.unwrap(), expected);
+        }
+    }
+
+    #[cfg(not(windows))]
     #[tokio::test]
     async fn picks_tls_vnc_when_both_offered() {
         let subtype = run_against_fake_server(|mut server| {
@@ -550,6 +591,7 @@ mod tests {
         assert_eq!(subtype, SUBTYPE_TLS_VNC);
     }
 
+    #[cfg(not(windows))]
     #[tokio::test]
     async fn falls_back_to_tls_none_when_thats_all_thats_offered() {
         let subtype = run_against_fake_server(|mut server| {

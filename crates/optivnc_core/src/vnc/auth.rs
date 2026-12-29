@@ -38,6 +38,7 @@ pub async fn vnc_challenge(
 
     writer.write_all(ga1.as_slice()).await?;
     writer.write_all(ga2.as_slice()).await?;
+    writer.flush().await?;
     Ok(())
 }
 

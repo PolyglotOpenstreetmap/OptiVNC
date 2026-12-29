@@ -327,6 +327,7 @@ impl VncClient {
 
         // ClientInit: request shared session
         writer.write_u8(1).await?;
+        writer.flush().await?;
 
         // ServerInit
         let server_info = read_server_init(&mut reader).await?;
@@ -470,6 +471,7 @@ impl VncClient {
                 buf.extend_from_slice(&(bytes.len() as u32).to_be_bytes());
                 buf.extend_from_slice(&bytes);
                 w.write_all(&buf).await?;
+                w.flush().await?;
                 Ok(())
             })
             .await
@@ -644,6 +646,7 @@ impl InputHandle {
             buf[1] = down as u8;
             buf[4..8].copy_from_slice(&keysym.to_be_bytes());
             w.write_all(&buf).await?;
+            w.flush().await?;
             Ok(())
         })
         .await
@@ -657,6 +660,7 @@ impl InputHandle {
             buf[2..4].copy_from_slice(&x.to_be_bytes());
             buf[4..6].copy_from_slice(&y.to_be_bytes());
             w.write_all(&buf).await?;
+            w.flush().await?;
             Ok(())
         })
         .await
@@ -694,6 +698,7 @@ impl KeepaliveHandle {
                 buf[6..8].copy_from_slice(&width.to_be_bytes());
                 buf[8..10].copy_from_slice(&height.to_be_bytes());
                 w.write_all(&buf).await?;
+                w.flush().await?;
                 Ok(())
             })
             .await
@@ -881,6 +886,7 @@ async fn send_set_pixel_format(writer: &mut VncWriter, fmt: &PixelFormat) -> Res
     buf.put_u8(fmt.blue_shift);
     buf.put_bytes(0, 3);
     writer.write_all(&buf).await?;
+    writer.flush().await?;
     Ok(())
 }
 
@@ -893,6 +899,7 @@ async fn send_set_encodings(writer: &mut VncWriter, encodings: &[i32]) -> Result
         buf.put_i32(enc);
     }
     writer.write_all(&buf).await?;
+    writer.flush().await?;
     Ok(())
 }
 
@@ -912,6 +919,7 @@ async fn send_fb_update_request(
     buf[6..8].copy_from_slice(&w.to_be_bytes());
     buf[8..10].copy_from_slice(&h.to_be_bytes());
     writer.write_all(&buf).await?;
+    writer.flush().await?;
     Ok(())
 }
 
@@ -1145,7 +1153,14 @@ mod live_tests {
                 None => true,
             };
             let ok = bad && matches!(good, Ok(encrypted) if encrypted.to_string() == part[5]);
-            println!("{} {line}: {good:?}, refuses: {bad}", if ok { "ok  " } else { "FAIL" });
+            // Not the whole line: it holds the password.
+            println!(
+                "{} {}:{port} user {} {}: {good:?}, refuses: {bad}",
+                if ok { "ok  " } else { "FAIL" },
+                part[0],
+                part[2],
+                part[4],
+            );
             failed += u32::from(!ok);
         }
         assert_eq!(failed, 0);

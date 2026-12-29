@@ -250,6 +250,34 @@ fn download_parent(path: &Path) -> &Path {
 const SSH_FOLDER: &str = ".ssh";
 const AUTHORIZED_KEYS: &str = ".ssh/authorized_keys";
 
+/// The key in a line of `authorized_keys`, without its type, options and
+/// comment.
+fn authorized_key(line: &str) -> Option<&str> {
+    let is_type = |word: &str| {
+        ["ssh-", "ecdsa-", "sk-"]
+            .iter()
+            .any(|start| word.starts_with(start))
+    };
+    let mut line = line.trim();
+    if line.starts_with('#') {
+        return None;
+    }
+    if !is_type(line) {
+        // Options end at the first space outside quotes.
+        let (mut quoted, mut escaped) = (false, false);
+        let end = line.find(|c: char| {
+            let ends = c.is_whitespace() && !quoted;
+            quoted ^= c == '"' && !escaped;
+            escaped = c == '\\' && !escaped;
+            ends
+        })?;
+        line = line[end..].trim_start();
+    }
+    let mut words = line.split_whitespace();
+    words.next().filter(|word| is_type(word))?;
+    words.next()
+}
+
 impl Sftp {
     /// Allow `key` to log in to this account by adding it to
     /// `authorized_keys`. Keys already there are kept. Returns whether the
@@ -273,15 +301,19 @@ impl Sftp {
         } else {
             self.inner.read(AUTHORIZED_KEYS).await.map_err(error)?
         };
-        let present = String::from_utf8_lossy(&before).lines().any(|l| {
-            !l.trim_start().starts_with('#') && l.split_whitespace().any(|word| word == blob)
-        });
+        let holds_key = |file: &[u8]| {
+            String::from_utf8_lossy(file)
+                .lines()
+                .any(|l| authorized_key(l) == Some(blob))
+        };
+        let present = holds_key(&before);
         if !present {
-            // Write only past the end: whatever goes wrong, the keys already
-            // there stay as they are.
+            // Only append: whatever goes wrong, the keys already there stay as
+            // they are, also those another connection adds meanwhile. The
+            // position is for servers that ignore the flag.
             let mut file = self
                 .inner
-                .open_with_flags(AUTHORIZED_KEYS, OpenFlags::CREATE | OpenFlags::WRITE)
+                .open_with_flags(AUTHORIZED_KEYS, OpenFlags::CREATE | OpenFlags::WRITE | OpenFlags::APPEND)
                 .await
                 .map_err(error)?;
             if created {
@@ -303,7 +335,7 @@ impl Sftp {
                 .await
                 .map_err(|e| format!("Cannot write {AUTHORIZED_KEYS}: {e}"))?;
             let after = self.inner.read(AUTHORIZED_KEYS).await.map_err(error)?;
-            if after != [&before[..], added.as_bytes()].concat() {
+            if !after.starts_with(&before) || !holds_key(&after) {
                 return Err(format!(
                     "{AUTHORIZED_KEYS} is not as expected after adding the key. Check the file"
                 ));
@@ -735,5 +767,22 @@ mod tests {
         assert_eq!(a, Some(1_600_000_000));
         set_local_file_times(&f, None, None); // no-op
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn finds_the_key_in_authorized_keys() {
+        let key = authorized_key;
+        assert_eq!(key("ssh-ed25519 AAAA me@home"), Some("AAAA"));
+        assert_eq!(key("  ecdsa-sha2-nistp256 BBBB"), Some("BBBB"));
+        assert_eq!(key("no-pty ssh-rsa CCCC"), Some("CCCC"));
+        assert_eq!(
+            key(r#"command="echo \"ssh-rsa XXXX\" y",no-pty ssh-rsa CCCC c"#),
+            Some("CCCC")
+        );
+        // Not a key, or another key that only mentions ours.
+        assert_eq!(key("ssh-ed25519 AAAA replaced-by DDDD"), Some("AAAA"));
+        assert_eq!(key("# ssh-ed25519 AAAA"), None);
+        assert_eq!(key("nonsense AAAA"), None);
+        assert_eq!(key(""), None);
     }
 }

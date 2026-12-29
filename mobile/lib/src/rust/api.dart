@@ -49,7 +49,7 @@ Future<bool> trustCertificate({
   fingerprint: fingerprint,
 );
 
-/// Forget the pin for `host:port`; returns whether one existed.
+/// Forget the pin for `host:port`; returns false if it may still be stored.
 Future<bool> forgetCertificate({required String host, required int port}) =>
     OptiVncRust.instance.api.crateApiForgetCertificate(host: host, port: port);
 

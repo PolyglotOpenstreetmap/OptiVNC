@@ -9,12 +9,15 @@ abstract final class AppPlatform {
 
   /// Call [onLink] for the link the app was started with and for later ones.
   static Future<void> listenForLinks(void Function(String link) onLink) async {
+    var newer = false;
     _channel.setMethodCallHandler((call) async {
-      if (call.method == 'link') onLink(call.arguments as String);
+      if (call.method != 'link') return;
+      newer = true;
+      onLink(call.arguments as String);
     });
     try {
       final link = await _channel.invokeMethod<String>('takeInitialLink');
-      if (link != null) onLink(link);
+      if (link != null && !newer) onLink(link);
     } on MissingPluginException {
       // Links are Android only.
     }
