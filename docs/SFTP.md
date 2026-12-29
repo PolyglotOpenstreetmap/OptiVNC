@@ -27,6 +27,8 @@ folders when they are empty. Transfers show progress by selected item.
 
 Only files can be uploaded, not folders. If you disconnect during an upload,
 the file being sent is finished in the background and no other is started.
+Until then that tab cannot connect again, and no other upload can write that
+file.
 Closing OptiVNC or losing the network can still leave part of a file on the
 server. The remote pane does not show names with `:` or a backslash, but says
 how many it leaves out.

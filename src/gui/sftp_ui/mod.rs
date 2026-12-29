@@ -447,6 +447,8 @@ struct Tab {
     /// Saved and presented fingerprints of a server whose key changed.
     key_change: Option<(String, String)>,
     worker: Option<Worker>,
+    /// The events of a worker that finishes an upload after Disconnect.
+    finishing: Option<mpsc::Receiver<Event>>,
     connected: bool,
     activity: Option<Activity>,
     notice: String,
@@ -486,6 +488,7 @@ impl Tab {
             trust_request: None,
             key_change: None,
             worker: None,
+            finishing: None,
             connected: false,
             activity: None,
             notice: String::new(),
@@ -771,6 +774,10 @@ impl Tab {
     }
 
     fn connect(&mut self, ctx: &Context, prefs: &Preferences) {
+        if self.finishing.is_some() {
+            self.set_notice("The last upload is still being finished. Connect again when it is done.", true);
+            return;
+        }
         match self.draft() {
             Ok(profile) => {
                 self.set_notice("", false);
@@ -786,7 +793,7 @@ impl Tab {
 
     fn disconnect(&mut self) {
         let uploading = self.activity.as_ref().is_some_and(|activity| activity.label == "Uploading");
-        self.worker = None;
+        self.finishing = self.worker.take().filter(|_| uploading).map(Worker::finish);
         self.connected = false;
         self.activity = None;
         self.trust_request = None;
@@ -816,12 +823,36 @@ impl Tab {
                 progress: None,
             });
         } else {
-            self.disconnect();
-            self.set_notice("Connection closed. Reconnect to continue.", true);
+            self.connection_lost();
+        }
+    }
+
+    fn connection_lost(&mut self) {
+        self.disconnect();
+        self.finishing = None;
+        self.set_notice("Connection closed. Reconnect to continue.", true);
+    }
+
+    /// Report the end of an upload that went on after Disconnect.
+    fn poll_finishing(&mut self) {
+        while let Some(events) = &self.finishing {
+            match events.try_recv() {
+                Ok(Event::Complete(Err(error))) => {
+                    self.finishing = None;
+                    self.set_notice(format!("The last upload failed: {error}"), true);
+                }
+                Ok(_) => {}
+                Err(mpsc::TryRecvError::Empty) => return,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.finishing = None;
+                    self.set_notice("Disconnected. The file being uploaded has finished.", false);
+                }
+            }
         }
     }
 
     fn poll(&mut self, ctx: &Context) {
+        self.poll_finishing();
         if self.local_initial {
             self.local_initial = false;
             self.local.open(ctx, self.local.path.clone());
@@ -860,8 +891,7 @@ impl Tab {
             let event = match self.worker.as_ref().map(|worker| worker.events.try_recv()) {
                 Some(Ok(event)) => event,
                 Some(Err(mpsc::TryRecvError::Disconnected)) => {
-                    self.disconnect();
-                    self.set_notice("Connection closed. Reconnect to continue.", true);
+                    self.connection_lost();
                     break;
                 }
                 _ => break,
@@ -1685,13 +1715,20 @@ impl Tab {
             });
             if forget {
                 // Another tab may have replaced it since: that one stays.
-                if let Some(endpoint) = endpoint
-                    && prefs.host_keys.get(&endpoint) == Some(expected)
-                {
-                    prefs.host_keys.remove(&endpoint);
-                }
+                let replaced = endpoint.is_some_and(|endpoint| match prefs.host_keys.get(&endpoint) {
+                    Some(saved) if saved == expected => {
+                        prefs.host_keys.remove(&endpoint);
+                        false
+                    }
+                    other => other.is_some(),
+                });
                 self.key_change = None;
-                self.set_notice("Saved key forgotten. Connect again to verify the new one.", false);
+                let notice = if replaced {
+                    "Another key was trusted since, and is kept. Connect again to use it."
+                } else {
+                    "Saved key forgotten. Connect again to verify the new one."
+                };
+                self.set_notice(notice, false);
             } else if response.should_close() {
                 self.key_change = None;
             }
