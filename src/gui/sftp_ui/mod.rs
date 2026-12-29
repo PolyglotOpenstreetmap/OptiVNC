@@ -677,7 +677,11 @@ impl Tab {
             }
             None => {
                 self.focus = Some(FocusField::Password);
-                self.set_notice("Enter the password to connect.", false);
+                if crate::credentials::unavailable() {
+                    self.set_notice(crate::credentials::NOTICE, true);
+                } else {
+                    self.set_notice("Enter the password to connect.", false);
+                }
             }
         }
     }
@@ -845,13 +849,18 @@ impl Tab {
                     self.connected = true;
                     self.activity = None;
                     if let Err(error) = self.remember_password() {
-                        self.set_notice(
+                        let message = if self.remember {
                             format!(
                                 "Connected, but the password was not saved ({error}). Enter it \
                                  each time you connect."
-                            ),
-                            true,
-                        );
+                            )
+                        } else {
+                            format!(
+                                "Connected, but the password saved earlier could not be removed \
+                                 ({error}). It may still be stored."
+                            )
+                        };
+                        self.set_notice(message, true);
                     } else {
                         self.set_notice("Connected. Host key verified.", false);
                     }

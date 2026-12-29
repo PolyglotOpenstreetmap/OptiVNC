@@ -287,7 +287,7 @@ pub async fn negotiate(
     })?;
     // Only now has the server proved that the certificate is its own.
     if let Some(new) = tofu.first_seen.lock().ok().and_then(|mut m| m.take()) {
-        tofu.store_fingerprint(&new);
+        tofu.store_first(&new)?;
     }
 
     let boxed: BoxedStream = Box::new(tls_stream);
@@ -385,10 +385,11 @@ impl KeyPin {
     }
 
     /// Pin the key if it is new.
-    pub(super) fn remember(self) {
-        if !self.known {
-            self.verifier.store_fingerprint(&self.fingerprint);
+    pub(super) fn remember(self) -> Result<()> {
+        if self.known {
+            return Ok(());
         }
+        self.verifier.store_first(&self.fingerprint)
     }
 }
 
@@ -419,6 +420,25 @@ impl TofuVerifier {
             Some(pin) if pin != STORE_UNAVAILABLE => Some(pin),
             unknown => session_pin(&self.target).or(unknown),
         }
+    }
+
+    /// Pin a server seen for the first time, unless another connection pinned
+    /// a different one since.
+    fn store_first(&self, fingerprint: &str) -> Result<()> {
+        static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
+        let _guard = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        match self.stored_fingerprint() {
+            None => self.store_fingerprint(fingerprint),
+            Some(stored) if stored == fingerprint => {}
+            Some(stored) => {
+                return Err(VncError::CertificateChanged {
+                    target: self.target.clone(),
+                    stored,
+                    presented: fingerprint.into(),
+                });
+            }
+        }
+        Ok(())
     }
 
     fn store_fingerprint(&self, fingerprint: &str) {
@@ -650,6 +670,16 @@ mod tests {
             .unwrap();
         assert_eq!(verifier.stored_fingerprint(), None);
         assert!(verifier.first_seen.lock().unwrap().is_some());
+    }
+
+    #[test]
+    fn of_two_first_connections_only_one_server_is_trusted() {
+        let _g = test_store();
+        let check = |key: &[u8]| KeyPin::check("twice.example", 5900, key).unwrap();
+        let (one, other, same) = (check(b"one"), check(b"other"), check(b"one"));
+        one.remember().unwrap();
+        assert!(other.remember().is_err());
+        same.remember().unwrap();
     }
 
     #[test]

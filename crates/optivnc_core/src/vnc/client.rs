@@ -138,16 +138,24 @@ impl VncClient {
         password: Option<&str>,
         policy: TlsPolicy,
     ) -> Result<Self> {
+        // One limit for all attempts together.
+        let login = Self::connect_securely(host, port, username, password, policy);
+        tokio::time::timeout(CONNECT_TIMEOUT, login)
+            .await
+            .map_err(|_| VncError::Timeout(format!("the login at {host}:{port}")))?
+    }
+
+    async fn connect_securely(
+        host: &str,
+        port: u16,
+        username: Option<&str>,
+        password: Option<&str>,
+        policy: TlsPolicy,
+    ) -> Result<Self> {
         // Set when the server also offers RSA-AES for the whole session.
         let rsa_aes = AtomicBool::new(false);
         let connect_once = |security: Security| {
-            let attempt =
-                Self::connect_once(host, port, username, password, security, &rsa_aes);
-            async move {
-                tokio::time::timeout(CONNECT_TIMEOUT, attempt)
-                    .await
-                    .map_err(|_| VncError::Timeout(format!("the login at {host}:{port}")))?
-            }
+            Self::connect_once(host, port, username, password, security, &rsa_aes)
         };
         if policy == TlsPolicy::Off {
             return connect_once(Security::Any).await;
@@ -243,13 +251,14 @@ impl VncClient {
                 ra2_session.is_some() && types.contains(&SECURITY_VENCRYPT),
                 Ordering::Relaxed,
             );
-            if tls_only && !types.contains(&SECURITY_VENCRYPT) && ra2_session.is_none() {
+            let vencrypt = use_vencrypt && types.contains(&SECURITY_VENCRYPT);
+            if tls_only && !vencrypt && ra2_session.is_none() {
                 return Err(VncError::TlsError(
                     "encryption required but the server offers neither VeNCrypt nor RSA-AES"
                         .into(),
                 ));
             }
-            if tls_first && use_vencrypt && types.contains(&SECURITY_VENCRYPT) {
+            if tls_first && vencrypt {
                 SECURITY_VENCRYPT
             } else if tls_first && let Some(ra2) = ra2_session {
                 ra2
@@ -352,7 +361,7 @@ impl VncClient {
             // Only RSA-AES types are left, from the 3.7/3.8 list path.
             ra2_type => {
                 writer.write_u8(ra2_type).await?;
-                (reader, writer) = ra2::negotiate(
+                let negotiated = ra2::negotiate(
                     reader,
                     writer,
                     host,
@@ -361,7 +370,13 @@ impl VncClient {
                     username,
                     password.unwrap_or(""),
                 )
-                .await?;
+                .await;
+                (reader, writer) = match negotiated {
+                    Err(e @ (VncError::Io(_) | VncError::Protocol(_))) => {
+                        return Err(VncError::TlsError(e.to_string()));
+                    }
+                    other => other?,
+                };
             }
         }
 
@@ -484,16 +499,19 @@ impl VncClient {
     }
 
     pub async fn request_update(&self, incremental: bool) -> Result<()> {
-        // Before the write, whose deadline is not for waiting on this lock.
+        // The size as it is once it is our turn to write, but read before the
+        // write, whose deadline is not for waiting on this lock.
+        let mut w = self.input.lock_writer().await?;
         let (width, height) = {
             let fb = self.framebuffer.read().await;
             (fb.width, fb.height)
         };
-        self.input
-            .write_with("request_update", move |mut w| async move {
-                send_fb_update_request(&mut *w, incremental, 0, 0, width, height).await
-            })
-            .await
+        timeout_write(
+            &self.input.broken,
+            "request_update",
+            send_fb_update_request(&mut *w, incremental, 0, 0, width, height),
+        )
+        .await
     }
 
     /// Fetch the whole screen and wait until its pixels are here. A server may
@@ -745,6 +763,10 @@ impl InputHandle {
         let mut w = self.lock_writer().await?;
         let unfinished = BreakOnDrop(&self.broken);
         for part in message.chunks(16 * 1024) {
+            // Closed meanwhile.
+            if self.broken.load(Ordering::Relaxed) {
+                return Err(VncError::ConnectionClosed);
+            }
             timeout_write(&self.broken, what, async {
                 w.write_all(part).await?;
                 w.flush().await?;
@@ -1452,9 +1474,68 @@ mod scripted_tests {
     }
 
     #[tokio::test]
+    async fn prefer_falls_back_when_rsa_aes_fails_too() {
+        let (listener, port) = listen().await;
+        let types = &[SECURITY_RA2, SECURITY_VNC_AUTH];
+        let server = tokio::spawn(async move {
+            let (s, first) = offer(&listener, b"RFB 003.008\n", types).await;
+            drop(s);
+            [first, offer(&listener, b"RFB 003.008\n", types).await.1]
+        });
+        assert!(connect(port, TlsPolicy::Prefer).await.is_err());
+        assert_eq!(&server.await.unwrap(), types);
+    }
+
+    #[tokio::test]
     async fn prefer_falls_back_when_the_server_hangs_up() {
         let types = &[SECURITY_VENCRYPT, SECURITY_VNC_AUTH];
         assert_eq!(picks(TlsPolicy::Prefer, types, true).await, types);
+    }
+
+    /// The offer changes between the two attempts: no encryption the client can
+    /// use is left, and `Require` must not settle for less.
+    #[tokio::test]
+    async fn require_never_settles_for_an_unencrypted_login() {
+        let (listener, port) = listen().await;
+        let server = tokio::spawn(async move {
+            let greeting = b"RFB 003.008\n";
+            let types = [SECURITY_VENCRYPT, SECURITY_RA2, SECURITY_NONE];
+            let (mut s, _) = offer(&listener, greeting, &types).await;
+            s.write_all(&[9, 9]).await.unwrap();
+            let (mut s, _) = listener.accept().await.unwrap();
+            s.write_all(greeting).await.unwrap();
+            s.read_exact(&mut [0; 12]).await.unwrap();
+            s.write_all(&[2, SECURITY_VENCRYPT, SECURITY_NONE]).await.unwrap();
+            // The client leaves without picking anything.
+            s.read_u8().await.is_err()
+        });
+        assert!(matches!(
+            connect(port, TlsPolicy::Require).await,
+            Err(VncError::TlsError(_))
+        ));
+        assert!(server.await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn closing_stops_a_large_clipboard() {
+        let (client, mut peer) = piped();
+        let client = Arc::new(client);
+        let sender = Arc::clone(&client);
+        let send = tokio::spawn(async move {
+            sender.send_client_cut_text(&"x".repeat(200_000)).await
+        });
+        peer.read_exact(&mut [0; 100]).await.unwrap();
+        client.close();
+        let mut read = 0;
+        while !send.is_finished() {
+            let mut part = [0; 1000];
+            tokio::select! {
+                n = peer.read(&mut part) => read += n.unwrap(),
+                () = tokio::time::sleep(Duration::from_millis(5)) => {}
+            }
+        }
+        assert!(send.await.unwrap().is_err());
+        assert!(read < 40_000, "{read} more bytes");
     }
 
     fn piped() -> (VncClient, tokio::io::DuplexStream) {

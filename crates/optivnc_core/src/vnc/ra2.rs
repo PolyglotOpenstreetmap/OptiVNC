@@ -234,7 +234,7 @@ pub async fn negotiate(
         return Err(protocol("the server's proof of its key does not match"));
     }
     // Only now has the server shown that the key is its own.
-    pin.remember();
+    pin.remember()?;
 
     let user = match sealed.read_u8().await? {
         SUBTYPE_USER_PASSWORD => match username {
