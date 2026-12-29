@@ -3995,7 +3995,7 @@ dependencies = [
 
 [[package]]
 name = "optivnc"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "base64",
@@ -4029,7 +4029,7 @@ dependencies = [
 
 [[package]]
 name = "optivnc_core"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "aes 0.9.4",
  "anyhow",
@@ -4057,7 +4057,7 @@ dependencies = [
 
 [[package]]
 name = "optivnc_ffi"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "flutter_rust_bridge",
@@ -4068,7 +4068,7 @@ dependencies = [
 
 [[package]]
 name = "optivnc_ssh"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "cap-std",
  "cap-tempfile",
