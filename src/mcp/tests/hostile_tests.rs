@@ -92,10 +92,13 @@ fn every_tool_refuses_absurd_arguments() {
     let server = open(&fake);
     for tool in tools(&server) {
         let name = tool["name"].as_str().unwrap();
-        if name == "save_recording" {
-            // Needs something that was recorded.
-            call(&server, "click", json!({"host": "Tower", "x": 1, "y": 2}));
-        }
+        // Saving a recording needs something that was recorded, each time.
+        let record = || {
+            if name == "save_recording" {
+                call(&server, "click", json!({"host": "Tower", "x": 1, "y": 2}));
+            }
+        };
+        record();
         let good = call(&server, name, valid(name));
         if cfg!(not(feature = "macros")) && said(&good).contains("built without macros") {
             continue;
@@ -108,6 +111,7 @@ fn every_tool_refuses_absurd_arguments() {
             for value in absurd() {
                 let mut arguments = valid(name);
                 arguments[argument] = value.clone();
+                record();
                 let before = done(&fake);
                 let answer = call(&server, name, arguments);
                 let fits = json_type(&value) == wanted.replace("integer", "number")

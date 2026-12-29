@@ -284,6 +284,7 @@ fn forget_removes_only_the_key_the_prompt_showed() {
         .insert(profile().endpoint(), "SHA256:new".into());
     click(&ctx, &mut tab, &mut prefs, "Forget saved key");
     assert!(tab.key_change.is_none(), "the button was clicked");
+    assert!(tab.notice.contains("is kept"), "{}", tab.notice);
     assert_eq!(
         prefs
             .host_keys

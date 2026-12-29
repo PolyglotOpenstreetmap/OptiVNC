@@ -27,10 +27,6 @@ async fn read(sent: Vec<u8>) -> VncError {
     .expect_err("the server hung up")
 }
 
-fn hung_up(error: &VncError) -> bool {
-    matches!(error, VncError::Io(e) if e.kind() == std::io::ErrorKind::UnexpectedEof)
-}
-
 /// An update with one rectangle.
 fn update(x: u16, y: u16, w: u16, h: u16, encoding: i32, body: &[u8]) -> Vec<u8> {
     let mut sent = vec![0, 0, 0, 1];
@@ -114,9 +110,13 @@ fn messages() -> Vec<(String, Vec<u8>)> {
 #[tokio::test]
 async fn the_messages_of_the_sweep_are_valid_to_begin_with() {
     for (name, sent) in messages() {
-        // Nothing is wrong but the end, so all of it was understood.
-        let error = read([sent, vec![2]].concat()).await;
-        assert!(hung_up(&error), "{name}: {error}");
+        // The unknown message after it is seen as one, so this one was read
+        // to its end and no further.
+        let error = read([sent, vec![255]].concat()).await;
+        assert!(
+            matches!(&error, VncError::Protocol(e) if e == "Unknown server message type: 255"),
+            "{name}: {error}"
+        );
     }
 }
 
