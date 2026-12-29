@@ -535,6 +535,32 @@ fn a_lost_connection_is_a_failure() {
 }
 
 #[test]
+fn a_connection_lost_while_idle_is_noticed_at_once() {
+    // Paused by the user, paused by a failed step, and in a long wait.
+    for (steps, pause) in [
+        (vec![wait(100), wait(1)], true),
+        (vec![wait_for_red(0, 0, 1, vec![])], false),
+        (vec![wait(60_000)], false),
+    ] {
+        let server = Server::start(4, |_| {});
+        let waits = steps.len() == 1 && matches!(steps[0], MacroStep::WaitMs { .. });
+        let bridge = play(&server, steps, 1.0);
+        if pause {
+            bridge.cmd_tx.send(VncCommand::PlayPause).unwrap();
+        }
+        if !waits {
+            assert!(outcome(&bridge).starts_with("PlaybackPaused"));
+        }
+        server.hang_up.store(true, Ordering::SeqCst);
+        let end = outcome(&bridge);
+        assert!(
+            end.starts_with("PlaybackFailed") && end.contains("Connection lost"),
+            "{end}"
+        );
+    }
+}
+
+#[test]
 fn a_jump_to_a_missing_label_fails() {
     let jump = MacroStep::JumpTo {
         label: "nowhere".into(),

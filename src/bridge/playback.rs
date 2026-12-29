@@ -71,6 +71,8 @@ enum PlayCtrl {
     Pause,
     Skip,
     Stop,
+    /// The server hung up during a pause.
+    Lost,
 }
 
 /// The pause or stop asked for since the last step, if any.
@@ -88,8 +90,8 @@ fn poll_play_ctrl(cmd_rx: &mpsc::Receiver<VncCommand>) -> PlayCtrl {
     }
 }
 
-/// Async wait while paused: polls every 50 ms for Resume / Skip / Stop. Writes
-/// something to the server every `keep_alive`, as the bridge loop does.
+/// Async wait while paused: polls every 50 ms for Resume / Skip / Stop and
+/// for a lost connection. Writes something to the server every `keep_alive`, as the bridge loop does.
 async fn wait_for_resume(
     client: &Option<VncClient>,
     cmd_rx: &mut mpsc::Receiver<VncCommand>,
@@ -102,6 +104,9 @@ async fn wait_for_resume(
         tokio::time::sleep(Duration::from_millis(50)).await;
         if stop_asked() {
             return PlayCtrl::Stop;
+        }
+        if client.as_ref().is_some_and(|c| !c.is_connected()) {
+            return PlayCtrl::Lost;
         }
         if let Some(c) = client
             && last_sent.elapsed() >= keep_alive
@@ -356,11 +361,7 @@ pub(super) async fn execute_macro(
         }
         // Most sends in a step ignore errors; do not call a lost session done.
         if client.as_ref().is_some_and(|c| !c.is_connected()) {
-            let _ = event_tx.send(BridgeEvent::PlaybackFailed {
-                step: i,
-                reason: "Connection lost".into(),
-            });
-            return;
+            return connection_lost(i, event_tx);
         }
 
         // A pending Pause or Stop, after a successful step. Also after one
@@ -378,6 +379,9 @@ pub(super) async fn execute_macro(
                 release_mouse(client).await;
                 let _ = event_tx.send(BridgeEvent::PlaybackStopped);
                 return;
+            }
+            if ctrl == PlayCtrl::Lost {
+                return connection_lost(i, event_tx);
             }
         }
 
@@ -439,10 +443,9 @@ pub(super) async fn execute_macro(
                             let _ = event_tx.send(BridgeEvent::PlaybackStopped);
                             return;
                         }
-                        PlayCtrl::Pause => {
-                            let _ = event_tx.send(BridgeEvent::PlaybackFailed { step: i, reason });
-                            return;
-                        }
+                        PlayCtrl::Lost => return connection_lost(i, event_tx),
+                        // Not an answer to a pause.
+                        PlayCtrl::Pause => {}
                     }
                 }
             }
@@ -465,6 +468,14 @@ pub(super) async fn execute_macro(
         BridgeEvent::PlaybackStopped
     } else {
         BridgeEvent::PlaybackDone
+    });
+}
+
+/// End the playback because the server hung up during step `step`.
+fn connection_lost(step: usize, event_tx: &EventTx) {
+    let _ = event_tx.send(BridgeEvent::PlaybackFailed {
+        step,
+        reason: "Connection lost".into(),
     });
 }
 
@@ -892,6 +903,9 @@ async fn run_step(
                 tokio::time::sleep(Duration::from_millis(50)).await;
                 if stop_requested(cmd_rx) {
                     return Err("Stopped by user".into());
+                }
+                if !c.is_connected() {
+                    return Err("Connection lost".into());
                 }
                 c.request_update(true).await.ok();
                 c.wait_for_update(16).await.ok();
