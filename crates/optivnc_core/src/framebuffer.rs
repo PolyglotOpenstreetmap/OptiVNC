@@ -50,7 +50,7 @@ impl Framebuffer {
     #[inline]
     pub fn get_pixel(&self, x: usize, y: usize) -> (u8, u8, u8, u8) {
         if x >= self.width as usize || y >= self.height as usize {
-            return (0, 0, 0, 0);
+            return (0, 0, 0, 255);
         }
         let i = (y * self.width as usize + x) * 4;
         (
@@ -138,6 +138,9 @@ impl Framebuffer {
 
     /// Average RGB colour of a rectangular region.
     pub fn region_avg_color(&self, x: u16, y: u16, w: u16, h: u16) -> (u8, u8, u8) {
+        // Only the part on screen counts.
+        let w = w.min(self.width.saturating_sub(x));
+        let h = h.min(self.height.saturating_sub(y));
         let count = w as u64 * h as u64;
         if count == 0 {
             return (0, 0, 0);
@@ -152,5 +155,23 @@ impl Framebuffer {
             }
         }
         ((rs / count) as u8, (gs / count) as u8, (bs / count) as u8)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_region_past_the_edge_averages_what_is_on_screen() {
+        let mut fb = Framebuffer::new(10, 10);
+        fb.blit_rect(0, 0, 10, 10, &[255; 400]);
+        assert_eq!(fb.region_avg_color(8, 0, 4, 4), (255, 255, 255));
+        assert_eq!(fb.region_avg_color(10, 0, 4, 4), (0, 0, 0));
+    }
+
+    #[test]
+    fn pixels_off_screen_are_opaque() {
+        assert_eq!(Framebuffer::new(1, 1).get_pixel(5, 5), (0, 0, 0, 255));
     }
 }

@@ -89,7 +89,8 @@ pub enum BridgeEvent {
         /// Id of the Connect command this answers (see `VncCommand::Connect`).
         attempt: u64,
     },
-    /// The server's TLS certificate differs from the pinned one. The
+    /// The server's TLS certificate differs from the pinned one, or the pin
+    /// cannot be read (`stored` is then `STORE_UNAVAILABLE`). The
     /// connection was refused; the UI may ask the user to trust the new one.
     CertificateChanged {
         host: String,
@@ -398,9 +399,14 @@ async fn handle_command(
                     let h = c.server_info.height;
                     let name = c.server_info.name.clone();
                     let encrypted = c.encrypted;
-                    c.request_update(false).await.ok();
-                    // Wait for initial full frame
-                    c.wait_for_update(10_000).await.ok();
+                    if let Err(e) = c.fetch_screen(10_000).await {
+                        if !c.is_connected() {
+                            let _ = event_tx.send(BridgeEvent::Error(format!("Connection lost: {e}")));
+                            return;
+                        }
+                        // Slow, but alive: the picture may still come.
+                        warn!("No picture yet from {host}:{port}: {e}");
+                    }
                     {
                         let fb = c.framebuffer.read().await;
                         let _ = event_tx.send(BridgeEvent::Frame {
@@ -465,7 +471,7 @@ async fn handle_command(
             if let Some(c) = client {
                 for ch in text.chars() {
                     let sym = keysym::from_char(ch);
-                    if ch.is_ascii_uppercase() {
+                    if ch.is_uppercase() {
                         // Hold Shift and send the uppercase keysym itself (XK_A,
                         // not XK_a). Embedded RFB servers map a keysym straight to
                         // a glyph, so the lowercase keysym + a separate Shift keysym

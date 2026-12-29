@@ -152,6 +152,24 @@ async fn clipboard_goes_out_and_comes_in() {
 }
 
 #[tokio::test]
+async fn disconnecting_stops_text_being_typed() {
+    let (s, mut peer) = session_with_peer();
+    let v = Arc::new(VncSession::from_session(s));
+    let typing = tokio::spawn({
+        let v = Arc::clone(&v);
+        async move { v.type_text("x".repeat(1000)).await }
+    });
+    peer.read_exact(&mut [0; 16]).await.unwrap();
+    v.disconnect().await;
+    let mut rest = Vec::new();
+    // The connection closes, soon and with hardly a key more.
+    let closed = tokio::time::timeout(Duration::from_secs(2), peer.read_to_end(&mut rest)).await;
+    assert!(closed.is_ok());
+    assert!(rest.len() <= 32, "{} more bytes", rest.len());
+    assert!(typing.await.unwrap().is_err());
+}
+
+#[tokio::test]
 async fn disconnected_session_reports_typed_error() {
     let (s, _peer) = session_with_peer();
     let v = VncSession::from_session(s);

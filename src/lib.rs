@@ -1,6 +1,7 @@
 pub mod automation;
 pub mod bridge;
 pub mod connections;
+pub mod credentials;
 pub mod gui;
 pub mod hosts;
 pub mod keyring_pins;

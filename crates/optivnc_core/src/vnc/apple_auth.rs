@@ -91,8 +91,10 @@ pub async fn login(
         rand::rng().fill(&mut secret[..]);
         let ours = exchange.power(&generator.to_be_bytes(), &secret, len);
         let shared = exchange.power(&theirs, &secret, len);
-        // Zero and one would make the key known to everyone listening.
-        if shared[..len - 1].iter().all(|b| *b == 0) && shared[len - 1] < 2 {
+        // Zero, one and minus one (whose square is one) would make the key
+        // known to everyone listening.
+        let trivial = |n: &[u8]| n[..len - 1].iter().all(|b| *b == 0) && n[len - 1] < 2;
+        if trivial(&shared) || trivial(&exchange.power(&shared, &[2], len)) {
             return Err(VncError::Protocol("invalid login key".into()));
         }
         let mut plain = [field("user name", username)?, field("password", password)?].concat();
@@ -155,5 +157,20 @@ mod tests {
         assert_eq!(small.power(&[0], &[10], 2), [0, 0]);
         assert!(Exchange::new(&[100]).is_none());
         assert!(Exchange::new(&[0]).is_none());
+    }
+
+    #[tokio::test]
+    async fn a_key_anyone_can_guess_is_refused() {
+        // Minus one gives one or minus one, whatever our secret is.
+        let mut theirs = prime();
+        *theirs.last_mut().unwrap() -= 1;
+        for _ in 0..8 {
+            let (mut client, mut server) = tokio::io::duplex(4096);
+            let hello = [&[0, 2, 0, 66][..], &prime(), &theirs].concat();
+            server.write_all(&hello).await.unwrap();
+            let (mut r, mut w) = tokio::io::split(&mut client);
+            let result = login(&mut r, &mut w, Some("me"), "secret").await;
+            assert!(matches!(result, Err(VncError::Protocol(_))));
+        }
     }
 }

@@ -53,11 +53,16 @@ struct ReaderExitGuard {
 /// `wait_for_update_after` caller is woken (a `Notify` permit wakes one).
 struct UpdateCounter {
     count: AtomicU64,
+    /// Those that brought pixels, not only a cursor or a size.
+    pictures: AtomicU64,
     wake: Notify,
 }
 
 impl UpdateCounter {
-    fn bump(&self) {
+    fn bump(&self, picture: bool) {
+        if picture {
+            self.pictures.fetch_add(1, Ordering::Release);
+        }
         self.count.fetch_add(1, Ordering::Release);
         self.wake.notify_waiters();
     }
@@ -95,6 +100,20 @@ pub enum TlsPolicy {
     Require,
 }
 
+/// How long a server may take to say anything at all.
+const GREETING_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+/// For the whole login: someone may have to allow it at the other end.
+const CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// What one connection attempt may use.
+#[derive(Clone, Copy)]
+enum Security {
+    /// Unencrypted types first.
+    Any,
+    /// Encrypted types first, or `only` those; VeNCrypt just if `tls`.
+    Encrypted { only: bool, tls: bool },
+}
+
 impl VncClient {
     /// Connects with the default [`TlsPolicy`] (`Require`).
     pub async fn connect(host: &str, port: u16, password: Option<&str>) -> Result<Self> {
@@ -119,22 +138,43 @@ impl VncClient {
         password: Option<&str>,
         policy: TlsPolicy,
     ) -> Result<Self> {
-        let connect_once = |tls_first, tls_only| {
-            Self::connect_once(host, port, username, password, tls_first, tls_only)
+        // One limit for all attempts together.
+        let login = Self::connect_securely(host, port, username, password, policy);
+        tokio::time::timeout(CONNECT_TIMEOUT, login)
+            .await
+            .map_err(|_| VncError::Timeout(format!("the login at {host}:{port}")))?
+    }
+
+    async fn connect_securely(
+        host: &str,
+        port: u16,
+        username: Option<&str>,
+        password: Option<&str>,
+        policy: TlsPolicy,
+    ) -> Result<Self> {
+        // Set when the server also offers RSA-AES for the whole session.
+        let rsa_aes = AtomicBool::new(false);
+        let connect_once = |security: Security| {
+            Self::connect_once(host, port, username, password, security, &rsa_aes)
         };
-        match policy {
-            TlsPolicy::Off => connect_once(false, false).await,
-            TlsPolicy::Require => connect_once(true, true).await,
-            TlsPolicy::Prefer => {
-                match connect_once(true, false).await {
-                    // A changed certificate is never downgraded to plaintext.
-                    Err(VncError::TlsError(e)) => {
-                        warn!("Encrypted connect failed ({e}); retrying without encryption");
-                        connect_once(false, false).await
-                    }
-                    other => other,
-                }
+        if policy == TlsPolicy::Off {
+            return connect_once(Security::Any).await;
+        }
+        let only = policy == TlsPolicy::Require;
+        let mut result = connect_once(Security::Encrypted { only, tls: true }).await;
+        // A changed certificate is never downgraded.
+        if let Err(VncError::TlsError(e)) = &result
+            && rsa_aes.load(Ordering::Relaxed)
+        {
+            warn!("TLS connect failed ({e}); retrying with RSA-AES");
+            result = connect_once(Security::Encrypted { only, tls: false }).await;
+        }
+        match result {
+            Err(VncError::TlsError(e)) if !only => {
+                warn!("Encrypted connect failed ({e}); retrying without encryption");
+                connect_once(Security::Any).await
             }
+            result => result,
         }
     }
 
@@ -143,9 +183,13 @@ impl VncClient {
         port: u16,
         username: Option<&str>,
         password: Option<&str>,
-        tls_first: bool,
-        tls_only: bool,
+        security: Security,
+        rsa_aes: &AtomicBool,
     ) -> Result<Self> {
+        let (tls_first, tls_only, use_vencrypt) = match security {
+            Security::Any => (false, false, true),
+            Security::Encrypted { only, tls } => (true, only, tls),
+        };
         let stream = tokio::time::timeout(
             std::time::Duration::from_secs(10),
             // The tuple form also accepts an IPv6 literal, which `"host:port"`
@@ -164,21 +208,25 @@ impl VncClient {
 
         // --- Version negotiation ---
         let mut ver_buf = [0u8; 12];
-        reader.read_exact(&mut ver_buf).await?;
+        tokio::time::timeout(GREETING_TIMEOUT, reader.read_exact(&mut ver_buf))
+            .await
+            .map_err(|_| VncError::Timeout(format!("a VNC greeting from {host}:{port}")))??;
         let server_ver = String::from_utf8_lossy(&ver_buf).to_string();
         debug!("Server version: {}", server_ver.trim());
 
         // Pick highest version we share with the server
-        let use_38 = speaks_rfb_38(&server_ver);
-        let client_ver = if use_38 {
-            "RFB 003.008\n"
-        } else {
-            "RFB 003.003\n"
+        let version = Version::of(&server_ver);
+        let client_ver = match version {
+            Version::V38 => "RFB 003.008\n",
+            Version::V37 => "RFB 003.007\n",
+            Version::V33 => "RFB 003.003\n",
         };
+        // Since 3.7 the server lists its login types and the client picks one.
+        let picks_type = version != Version::V33;
         writer.write_all(client_ver.as_bytes()).await?;
 
         // --- Security negotiation ---
-        let security_type: u8 = if use_38 {
+        let security_type: u8 = if picks_type {
             // 3.7/3.8: server sends count + list
             let num = reader.read_u8().await?;
             if num == 0 {
@@ -199,13 +247,22 @@ impl VncClient {
             .into_iter()
             .find(|t| types.contains(t));
             let ra2_session = ra2.filter(|t| ra2::encrypts_session(*t));
-            if tls_only && !types.contains(&SECURITY_VENCRYPT) && ra2_session.is_none() {
+            rsa_aes.store(
+                ra2_session.is_some() && types.contains(&SECURITY_VENCRYPT),
+                Ordering::Relaxed,
+            );
+            let vencrypt = use_vencrypt && types.contains(&SECURITY_VENCRYPT);
+            // RealVNC's own login alone: no encryption setting helps here.
+            if types.iter().all(|t| *t == 192) {
+                return Err(VncError::UnsupportedSecurity(192));
+            }
+            if tls_only && !vencrypt && ra2_session.is_none() {
                 return Err(VncError::TlsError(
                     "encryption required but the server offers neither VeNCrypt nor RSA-AES"
                         .into(),
                 ));
             }
-            if tls_first && types.contains(&SECURITY_VENCRYPT) {
+            if tls_first && vencrypt {
                 SECURITY_VENCRYPT
             } else if tls_first && let Some(ra2) = ra2_session {
                 ra2
@@ -252,15 +309,17 @@ impl VncClient {
         };
 
         // --- Perform auth ---
+        // Whether the server checked nothing, not even inside another type.
+        let mut no_login = security_type == SECURITY_NONE;
         match security_type {
             SECURITY_NONE => {
-                if use_38 {
+                if picks_type {
                     writer.write_u8(SECURITY_NONE).await?;
                 }
                 // No challenge for None
             }
             SECURITY_VNC_AUTH => {
-                if use_38 {
+                if picks_type {
                     writer.write_u8(SECURITY_VNC_AUTH).await?;
                 }
                 auth::vnc_challenge(&mut reader, &mut writer, password.unwrap_or("")).await?;
@@ -270,7 +329,7 @@ impl VncClient {
                 writer.write_u8(SECURITY_TIGHT).await?;
                 let chosen = tight_auth::negotiate(&mut reader, &mut writer).await?;
                 match chosen {
-                    SECURITY_NONE => {}
+                    SECURITY_NONE => no_login = true,
                     SECURITY_VNC_AUTH => {
                         auth::vnc_challenge(&mut reader, &mut writer, password.unwrap_or(""))
                             .await?;
@@ -283,7 +342,13 @@ impl VncClient {
                 writer.write_u8(SECURITY_VENCRYPT).await?;
                 let has_username = username.is_some_and(|name| !name.is_empty());
                 let negotiated =
-                    vencrypt::negotiate(reader, writer, host, port, has_username).await?;
+                    match vencrypt::negotiate(reader, writer, host, port, has_username).await {
+                        // A server that hangs up has failed at encryption too.
+                        Err(e @ (VncError::Io(_) | VncError::Protocol(_))) => {
+                            return Err(VncError::TlsError(e.to_string()));
+                        }
+                        other => other?,
+                    };
                 reader = negotiated.reader;
                 writer = negotiated.writer;
                 if vencrypt::subtype_uses_vnc_auth(negotiated.subtype) {
@@ -300,7 +365,7 @@ impl VncClient {
             // Only RSA-AES types are left, from the 3.7/3.8 list path.
             ra2_type => {
                 writer.write_u8(ra2_type).await?;
-                (reader, writer) = ra2::negotiate(
+                let negotiated = ra2::negotiate(
                     reader,
                     writer,
                     host,
@@ -309,19 +374,28 @@ impl VncClient {
                     username,
                     password.unwrap_or(""),
                 )
-                .await?;
+                .await;
+                (reader, writer) = match negotiated {
+                    Err(e @ (VncError::Io(_) | VncError::Protocol(_))) => {
+                        return Err(VncError::TlsError(e.to_string()));
+                    }
+                    other => other?,
+                };
             }
         }
 
-        // --- SecurityResult (always in 3.8; in 3.3 only for VNC auth) ---
-        let check_result = use_38 || security_type == SECURITY_VNC_AUTH;
-        if check_result {
+        // --- SecurityResult (before 3.8 only after a login) ---
+        if version == Version::V38 || !no_login {
             let result = reader.read_u32().await?;
             if result != 0 {
-                if use_38 {
-                    return Err(VncError::AuthFailed(read_reason(&mut reader).await?));
-                }
-                return Err(VncError::AuthFailed("Authentication failed".into()));
+                // Only 3.8 gives a reason, and not every server does.
+                let reason = match version {
+                    Version::V38 => read_reason(&mut reader).await.ok(),
+                    _ => None,
+                };
+                return Err(VncError::AuthFailed(
+                    reason.unwrap_or_else(|| "the server refused the login".into()),
+                ));
             }
         }
 
@@ -374,6 +448,7 @@ impl VncClient {
         };
         let updates = Arc::new(UpdateCounter {
             count: AtomicU64::new(0),
+            pictures: AtomicU64::new(0),
             wake: Notify::new(),
         });
         let updates_clone = Arc::clone(&updates);
@@ -428,13 +503,50 @@ impl VncClient {
     }
 
     pub async fn request_update(&self, incremental: bool) -> Result<()> {
-        let framebuffer = Arc::clone(&self.framebuffer);
-        self.input
-            .write_with("request_update", move |mut w| async move {
-                let fb = framebuffer.read().await;
-                send_fb_update_request(&mut *w, incremental, 0, 0, fb.width, fb.height).await
-            })
+        // The size as it is once it is our turn to write, but read before the
+        // write, whose deadline is not for waiting on this lock.
+        let mut w = self.input.lock_writer().await?;
+        let (width, height) = {
+            let fb = self.framebuffer.read().await;
+            (fb.width, fb.height)
+        };
+        timeout_write(
+            &self.input.broken,
+            "request_update",
+            send_fb_update_request(&mut *w, incremental, 0, 0, width, height),
+        )
+        .await
+    }
+
+    /// Fetch the whole screen and wait until its pixels are here. A server may
+    /// first answer with only a cursor or its screen size (TigerVNC does so
+    /// every time); the pixels then come with the next request.
+    pub async fn fetch_screen(&self, timeout_ms: u64) -> Result<()> {
+        let pictures = || self.updates.pictures.load(Ordering::Acquire);
+        let before = pictures();
+        let fetch = async {
+            let mut seen = self.update_count();
+            self.request_update(false).await?;
+            loop {
+                self.wait_for_update_after(seen, timeout_ms).await?;
+                seen = self.update_count();
+                if pictures() > before {
+                    return Ok(());
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                self.request_update(true).await?;
+            }
+        };
+        tokio::time::timeout(std::time::Duration::from_millis(timeout_ms), fetch)
             .await
+            .map_err(|_| VncError::Timeout("the screen".into()))?
+    }
+
+    /// Close the connection now, also for operations still running: they fail
+    /// at their next step instead of going on until they are done.
+    pub fn close(&self) {
+        self.input.broken.store(true, Ordering::Relaxed);
+        self.reader_task.abort();
     }
 
     pub async fn send_key(&self, keysym: u32, down: bool) -> Result<()> {
@@ -463,18 +575,12 @@ impl VncClient {
             .chars()
             .map(|c| u8::try_from(u32::from(c)).unwrap_or(b'?'))
             .collect();
-        self.input
-            .write_with("send_client_cut_text", move |mut w| async move {
-                let mut buf = Vec::with_capacity(8 + bytes.len());
-                buf.push(6); // ClientCutText
-                buf.extend_from_slice(&[0, 0, 0]);
-                buf.extend_from_slice(&(bytes.len() as u32).to_be_bytes());
-                buf.extend_from_slice(&bytes);
-                w.write_all(&buf).await?;
-                w.flush().await?;
-                Ok(())
-            })
-            .await
+        let mut buf = Vec::with_capacity(8 + bytes.len());
+        buf.push(6); // ClientCutText
+        buf.extend_from_slice(&[0, 0, 0]);
+        buf.extend_from_slice(&(bytes.len() as u32).to_be_bytes());
+        buf.extend_from_slice(&bytes);
+        self.input.write_long("send_client_cut_text", &buf).await
     }
 
     pub async fn wait_for_update(&self, timeout_ms: u64) -> Result<()> {
@@ -597,14 +703,25 @@ async fn timeout_write<T>(
     what: &str,
     fut: impl std::future::Future<Output = Result<T>>,
 ) -> Result<T> {
+    let unfinished = BreakOnDrop(broken);
     let result = match tokio::time::timeout(WRITE_TIMEOUT, fut).await {
         Ok(r) => r,
         Err(_) => Err(VncError::Timeout(format!("{what} (network write stalled)"))),
     };
-    if result.is_err() {
-        broken.store(true, Ordering::Relaxed);
+    if result.is_ok() {
+        std::mem::forget(unfinished);
     }
     result
+}
+
+/// Marks the connection broken unless the write was finished; also when its
+/// caller was cancelled halfway.
+struct BreakOnDrop<'a>(&'a AtomicBool);
+
+impl Drop for BreakOnDrop<'_> {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
 }
 
 /// Cloneable sender for key and pointer events on one connection.
@@ -627,6 +744,11 @@ impl InputHandle {
     where
         Fut: std::future::Future<Output = Result<T>>,
     {
+        let guard = self.lock_writer().await?;
+        timeout_write(&self.broken, what, op(guard)).await
+    }
+
+    async fn lock_writer(&self) -> Result<OwnedMutexGuard<VncWriter>> {
         if self.broken.load(Ordering::Relaxed) {
             return Err(VncError::ConnectionClosed);
         }
@@ -636,7 +758,28 @@ impl InputHandle {
         if self.broken.load(Ordering::Relaxed) {
             return Err(VncError::ConnectionClosed);
         }
-        timeout_write(&self.broken, what, op(guard)).await
+        Ok(guard)
+    }
+
+    /// Send a message that may be large. The deadline is for each part, so a
+    /// slow link is not taken for a stalled one.
+    async fn write_long(&self, what: &str, message: &[u8]) -> Result<()> {
+        let mut w = self.lock_writer().await?;
+        let unfinished = BreakOnDrop(&self.broken);
+        for part in message.chunks(16 * 1024) {
+            // Closed meanwhile.
+            if self.broken.load(Ordering::Relaxed) {
+                return Err(VncError::ConnectionClosed);
+            }
+            timeout_write(&self.broken, what, async {
+                w.write_all(part).await?;
+                w.flush().await?;
+                Ok(())
+            })
+            .await?;
+        }
+        std::mem::forget(unfinished);
+        Ok(())
     }
 
     pub async fn send_key(&self, keysym: u32, down: bool) -> Result<()> {
@@ -707,36 +850,51 @@ impl KeepaliveHandle {
 
 // --- Protocol helpers ---
 
-/// Whether the server's 12-byte `RFB xxx.yyy\n` greeting means it speaks 3.7 or
-/// later, so we answer with 3.8. A minor above 8 (RealVNC announces `003.889`)
-/// is treated as 3.8, as RFC 6143 §7.1.1 directs; a missing or odd greeting
-/// falls back to 3.3.
-fn speaks_rfb_38(greeting: &str) -> bool {
-    let Some(rest) = greeting.trim().strip_prefix("RFB ") else {
-        return false;
-    };
-    let Some((major, minor)) = rest.split_once('.') else {
-        return false;
-    };
-    match (major.parse::<u32>(), minor.parse::<u32>()) {
-        (Ok(major), _) if major > 3 => true,
-        (Ok(3), Ok(minor)) => minor >= 7,
-        _ => false,
+/// The protocol version to speak with a server.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Version {
+    V33,
+    V37,
+    V38,
+}
+
+impl Version {
+    /// From the server's 12-byte `RFB xxx.yyy\n` greeting. A minor above 8
+    /// (RealVNC announces `003.889`) is treated as 3.8, as RFC 6143 §7.1.1
+    /// directs; a missing or odd greeting falls back to 3.3.
+    fn of(greeting: &str) -> Self {
+        let numbers = greeting
+            .trim()
+            .strip_prefix("RFB ")
+            .and_then(|rest| rest.split_once('.'));
+        let Some((major, minor)) = numbers else {
+            return Self::V33;
+        };
+        match (major.parse::<u32>(), minor.parse::<u32>()) {
+            (Ok(major), _) if major > 3 => Self::V38,
+            (Ok(3), Ok(minor)) if minor >= 8 => Self::V38,
+            (Ok(3), Ok(7)) => Self::V37,
+            _ => Self::V33,
+        }
     }
 }
 
 #[cfg(test)]
 mod version_tests {
-    use super::speaks_rfb_38;
+    use super::Version;
 
     #[test]
     fn picks_the_right_protocol_version() {
-        assert!(speaks_rfb_38("RFB 003.008\n"));
-        assert!(speaks_rfb_38("RFB 003.007\n"));
-        assert!(speaks_rfb_38("RFB 003.889\n")); // RealVNC
-        assert!(!speaks_rfb_38("RFB 003.003\n"));
-        assert!(!speaks_rfb_38("RFB 003.006\n"));
-        assert!(!speaks_rfb_38("garbage\n"));
+        for (greeting, version) in [
+            ("RFB 003.008\n", Version::V38),
+            ("RFB 003.007\n", Version::V37),
+            ("RFB 003.889\n", Version::V38), // RealVNC
+            ("RFB 003.003\n", Version::V33),
+            ("RFB 003.006\n", Version::V33),
+            ("garbage\n", Version::V33),
+        ] {
+            assert_eq!(Version::of(greeting), version, "{greeting}");
+        }
     }
 
     /// As TightVNC does it: an authentication method we do not know comes
@@ -986,6 +1144,15 @@ async fn reader_loop(
     }
 }
 
+/// Start over with an empty screen, unless the size is the one it has: servers
+/// also announce that, and do not send the picture again.
+async fn resize(framebuffer: &RwLock<Framebuffer>, w: u16, h: u16) {
+    let mut fb = framebuffer.write().await;
+    if (fb.width, fb.height) != (w, h) {
+        *fb = Framebuffer::new(w, h);
+    }
+}
+
 async fn handle_fb_update(
     reader: &mut VncReader,
     framebuffer: &Arc<RwLock<Framebuffer>>,
@@ -1001,6 +1168,7 @@ async fn handle_fb_update(
     // LastRect pseudo-encoding instead of a rectangle count.
     let unbounded = num_rects == 0xFFFF;
 
+    let mut picture = false;
     let mut i: u32 = 0;
     loop {
         if !unbounded && i >= num_rects as u32 {
@@ -1028,6 +1196,15 @@ async fn handle_fb_update(
             _ => check_dims(w, h, "rectangle")?,
         }
 
+        picture |= w > 0
+            && h > 0
+            && !matches!(
+                encoding,
+                ENCODING_LAST_RECT
+                    | ENCODING_CURSOR
+                    | ENCODING_DESKTOP_SIZE
+                    | ENCODING_EXT_DESKTOP_SIZE
+            );
         match encoding {
             ENCODING_LAST_RECT => break,
             ENCODING_RAW => {
@@ -1066,10 +1243,8 @@ async fn handle_fb_update(
             }
             ENCODING_DESKTOP_SIZE => {
                 // DesktopSize pseudo-encoding: new dimensions are in w/h, no body bytes.
-                // Resize the framebuffer to avoid out-of-bounds access on future updates.
                 debug!("DesktopSize pseudo-encoding: new size {w}×{h}");
-                let mut fb = framebuffer.write().await;
-                *fb = Framebuffer::new(w, h);
+                resize(framebuffer, w, h).await;
             }
             ENCODING_EXT_DESKTOP_SIZE => {
                 // Rect header repurposed: x=reason, y=status (0=OK), w/h=new size.
@@ -1082,8 +1257,7 @@ async fn handle_fb_update(
                 reader.read_exact(&mut skip).await?;
                 if y == 0 {
                     debug!("ExtendedDesktopSize: new size {w}×{h}");
-                    let mut fb = framebuffer.write().await;
-                    *fb = Framebuffer::new(w, h);
+                    resize(framebuffer, w, h).await;
                 }
             }
             ENCODING_CURSOR => {
@@ -1111,9 +1285,325 @@ async fn handle_fb_update(
         i += 1;
     }
 
-    updates.bump();
+    updates.bump(picture);
     notify.notify_one();
     Ok(())
+}
+
+/// Against scripted servers with a 2x1 screen.
+#[cfg(test)]
+mod scripted_tests {
+    use super::*;
+    use std::time::Duration;
+    use tokio::net::TcpListener;
+
+    async fn listen() -> (TcpListener, u16) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        (listener, port)
+    }
+
+    /// Greet, offer login `types` and return the one the client picks.
+    async fn offer(listener: &TcpListener, greeting: &[u8; 12], types: &[u8]) -> (TcpStream, u8) {
+        let (mut s, _) = listener.accept().await.unwrap();
+        s.write_all(greeting).await.unwrap();
+        let mut version = [0; 12];
+        s.read_exact(&mut version).await.unwrap();
+        assert_eq!(&version, greeting);
+        s.write_u8(types.len() as u8).await.unwrap();
+        s.write_all(types).await.unwrap();
+        let picked = s.read_u8().await.unwrap();
+        (s, picked)
+    }
+
+    async fn server_init(s: &mut TcpStream) {
+        s.read_u8().await.unwrap();
+        s.write_all(&[0, 2, 0, 1]).await.unwrap();
+        s.write_all(&[32, 24, 0, 1, 0, 255, 0, 255, 0, 255, 16, 8, 0, 0, 0, 0])
+            .await
+            .unwrap();
+        s.write_u32(0).await.unwrap();
+        // Our pixel format and encodings.
+        let mut setup = vec![0; 20 + 4 + 4 * SUPPORTED_ENCODINGS.len()];
+        s.read_exact(&mut setup).await.unwrap();
+    }
+
+    /// The incremental flag of the next update request.
+    async fn request(s: &mut TcpStream) -> u8 {
+        let mut request = [0; 10];
+        s.read_exact(&mut request).await.unwrap();
+        assert_eq!(request[0], MSG_FB_UPDATE_REQUEST);
+        request[1]
+    }
+
+    /// One update that only repeats the size of the screen.
+    fn same_size() -> Vec<u8> {
+        let mut update = vec![0, 0, 0, 1, 0, 0, 0, 0, 0, 2, 0, 1];
+        update.extend(ENCODING_EXT_DESKTOP_SIZE.to_be_bytes());
+        update.extend([1, 0, 0, 0]);
+        update.extend([0; 16]);
+        update
+    }
+
+    fn white() -> Vec<u8> {
+        let mut update = vec![0, 0, 0, 1, 0, 0, 0, 0, 0, 2, 0, 1, 0, 0, 0, 0];
+        update.extend([255; 8]);
+        update
+    }
+
+    async fn connect(port: u16, policy: TlsPolicy) -> Result<VncClient> {
+        VncClient::connect_as("127.0.0.1", port, None, Some("x"), policy).await
+    }
+
+    #[tokio::test]
+    async fn a_realvnc_only_login_is_not_blamed_on_encryption() {
+        for policy in [TlsPolicy::Require, TlsPolicy::Prefer, TlsPolicy::Off] {
+            let (listener, port) = listen().await;
+            let server = tokio::spawn(async move {
+                let (mut s, _) = listener.accept().await.unwrap();
+                s.write_all(b"RFB 003.008\n").await.unwrap();
+                s.read_exact(&mut [0; 12]).await.unwrap();
+                s.write_all(&[1, 192]).await.unwrap();
+                // Until the client hangs up, without having picked anything.
+                assert!(s.read_u8().await.is_err());
+            });
+            let refused = connect(port, policy).await.err();
+            assert!(
+                matches!(refused, Some(VncError::UnsupportedSecurity(192))),
+                "{refused:?}"
+            );
+            server.await.unwrap();
+        }
+    }
+
+    /// As TigerVNC does it: every full request is answered with the size
+    /// first, and the pixels come with the next one.
+    #[tokio::test]
+    async fn fetching_the_screen_waits_for_pixels_and_keeps_the_old_ones() {
+        let (listener, port) = listen().await;
+        let server = tokio::spawn(async move {
+            let (mut s, _) = offer(&listener, b"RFB 003.008\n", &[1]).await;
+            s.write_u32(0).await.unwrap();
+            server_init(&mut s).await;
+            for _ in 0..2 {
+                assert_eq!(request(&mut s).await, 0);
+                s.write_all(&same_size()).await.unwrap();
+                assert_eq!(request(&mut s).await, 1);
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                s.write_all(&white()).await.unwrap();
+            }
+            s
+        });
+        let client = connect(port, TlsPolicy::Off).await.unwrap();
+        let white = (255, 255, 255, 255);
+        client.fetch_screen(5_000).await.unwrap();
+        assert_eq!(client.framebuffer.read().await.get_pixel(1, 0), white);
+        let seen = client.update_count();
+        let (fetched, ()) = tokio::join!(client.fetch_screen(5_000), async {
+            client.wait_for_update_after(seen, 5_000).await.unwrap();
+            // Only the size has come yet; the picture must not go black.
+            assert_eq!(client.framebuffer.read().await.get_pixel(1, 0), white);
+        });
+        fetched.unwrap();
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_connection_lost_before_the_picture_is_an_error() {
+        let (listener, port) = listen().await;
+        tokio::spawn(async move {
+            let (mut s, _) = offer(&listener, b"RFB 003.008\n", &[1]).await;
+            s.write_u32(0).await.unwrap();
+            server_init(&mut s).await;
+        });
+        let client = connect(port, TlsPolicy::Off).await.unwrap();
+        assert!(!matches!(
+            client.fetch_screen(5_000).await,
+            Ok(()) | Err(VncError::Timeout(_))
+        ));
+    }
+
+    /// Stops the clock once connected, so that only the time limits pass.
+    #[tokio::test]
+    async fn a_silent_server_does_not_hang_the_client() {
+        for greets in [false, true] {
+            let (listener, port) = listen().await;
+            let server = tokio::spawn(async move {
+                let (mut s, _) = listener.accept().await.unwrap();
+                if greets {
+                    s.write_all(b"RFB 003.008\n").await.unwrap();
+                    s.read_exact(&mut [0; 12]).await.unwrap();
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                tokio::time::pause();
+                std::future::pending::<()>().await;
+                drop(s);
+            });
+            let error = connect(port, TlsPolicy::Require).await.err().unwrap();
+            let expected = if greets { "login" } else { "greeting" };
+            assert!(
+                matches!(&error, VncError::Timeout(what) if what.contains(expected)),
+                "{error}"
+            );
+            server.abort();
+            tokio::time::resume();
+        }
+    }
+
+    #[tokio::test]
+    async fn rfb_37_sends_no_result_without_a_login_and_no_reason() {
+        let (listener, port) = listen().await;
+        let server = tokio::spawn(async move {
+            let (mut s, _) = offer(&listener, b"RFB 003.007\n", &[1]).await;
+            server_init(&mut s).await;
+            let (mut s, picked) = offer(&listener, b"RFB 003.007\n", &[2]).await;
+            assert_eq!(picked, SECURITY_VNC_AUTH);
+            s.write_all(&[7; 16]).await.unwrap();
+            s.read_exact(&mut [0; 16]).await.unwrap();
+            s.write_u32(1).await.unwrap();
+        });
+        connect(port, TlsPolicy::Off).await.unwrap();
+        let refused = connect(port, TlsPolicy::Off).await;
+        assert!(matches!(refused, Err(VncError::AuthFailed(_))));
+        server.await.unwrap();
+    }
+
+    /// The types picked when VeNCrypt fails, one per connection.
+    async fn picks(policy: TlsPolicy, types: &'static [u8], hang_up: bool) -> Vec<u8> {
+        let (listener, port) = listen().await;
+        let server = tokio::spawn(async move {
+            let mut picks = Vec::new();
+            loop {
+                let (mut s, picked) = offer(&listener, b"RFB 003.008\n", types).await;
+                picks.push(picked);
+                if picked != SECURITY_VENCRYPT {
+                    return picks;
+                }
+                if !hang_up {
+                    // A version of VeNCrypt that nobody speaks.
+                    s.write_all(&[9, 9]).await.unwrap();
+                }
+            }
+        });
+        assert!(connect(port, policy).await.is_err());
+        server.await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn other_encryption_is_tried_before_none() {
+        let types = &[SECURITY_VENCRYPT, SECURITY_RA2, SECURITY_VNC_AUTH];
+        for policy in [TlsPolicy::Prefer, TlsPolicy::Require] {
+            let expected = [SECURITY_VENCRYPT, SECURITY_RA2];
+            assert_eq!(picks(policy, types, false).await[..2], expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn prefer_falls_back_when_rsa_aes_fails_too() {
+        let (listener, port) = listen().await;
+        let types = &[SECURITY_RA2, SECURITY_VNC_AUTH];
+        let server = tokio::spawn(async move {
+            let (s, first) = offer(&listener, b"RFB 003.008\n", types).await;
+            drop(s);
+            [first, offer(&listener, b"RFB 003.008\n", types).await.1]
+        });
+        assert!(connect(port, TlsPolicy::Prefer).await.is_err());
+        assert_eq!(&server.await.unwrap(), types);
+    }
+
+    #[tokio::test]
+    async fn prefer_falls_back_when_the_server_hangs_up() {
+        let types = &[SECURITY_VENCRYPT, SECURITY_VNC_AUTH];
+        assert_eq!(picks(TlsPolicy::Prefer, types, true).await, types);
+    }
+
+    /// The offer changes between the two attempts: no encryption the client can
+    /// use is left, and `Require` must not settle for less.
+    #[tokio::test]
+    async fn require_never_settles_for_an_unencrypted_login() {
+        let (listener, port) = listen().await;
+        let server = tokio::spawn(async move {
+            let greeting = b"RFB 003.008\n";
+            let types = [SECURITY_VENCRYPT, SECURITY_RA2, SECURITY_NONE];
+            let (mut s, _) = offer(&listener, greeting, &types).await;
+            s.write_all(&[9, 9]).await.unwrap();
+            let (mut s, _) = listener.accept().await.unwrap();
+            s.write_all(greeting).await.unwrap();
+            s.read_exact(&mut [0; 12]).await.unwrap();
+            s.write_all(&[2, SECURITY_VENCRYPT, SECURITY_NONE]).await.unwrap();
+            // The client leaves without picking anything.
+            s.read_u8().await.is_err()
+        });
+        assert!(matches!(
+            connect(port, TlsPolicy::Require).await,
+            Err(VncError::TlsError(_))
+        ));
+        assert!(server.await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn closing_stops_a_large_clipboard() {
+        let (client, mut peer) = piped();
+        let client = Arc::new(client);
+        let sender = Arc::clone(&client);
+        let send = tokio::spawn(async move {
+            sender.send_client_cut_text(&"x".repeat(200_000)).await
+        });
+        peer.read_exact(&mut [0; 100]).await.unwrap();
+        client.close();
+        let mut read = 0;
+        while !send.is_finished() {
+            let mut part = [0; 1000];
+            tokio::select! {
+                n = peer.read(&mut part) => read += n.unwrap(),
+                () = tokio::time::sleep(Duration::from_millis(5)) => {}
+            }
+        }
+        assert!(send.await.unwrap().is_err());
+        assert!(read < 40_000, "{read} more bytes");
+    }
+
+    fn piped() -> (VncClient, tokio::io::DuplexStream) {
+        let (ours, theirs) = tokio::io::duplex(1024);
+        let (r, w) = tokio::io::split(Box::new(ours) as BoxedStream);
+        let info = ServerInfo {
+            width: 2,
+            height: 1,
+            name: String::new(),
+            pixel_format: PixelFormat::rgba32(),
+        };
+        let client = VncClient::start(r, w, info, PixelFormat::rgba32(), false);
+        (client, theirs)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_large_clipboard_may_take_longer_than_one_write() {
+        let (client, mut peer) = piped();
+        let text = "x".repeat(200_000);
+        let reader = tokio::spawn(async move {
+            let mut message = vec![0; 200_008];
+            for part in message.chunks_mut(10_000) {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                peer.read_exact(part).await.unwrap();
+            }
+            (message, peer)
+        });
+        client.send_client_cut_text(&text).await.unwrap();
+        let (message, _peer) = reader.await.unwrap();
+        assert_eq!(&message[8..], text.as_bytes());
+        assert!(client.is_connected());
+    }
+
+    #[tokio::test]
+    async fn a_send_cancelled_halfway_closes_the_connection() {
+        let (client, _peer) = piped();
+        let text = "x".repeat(200_000);
+        let send = client.send_client_cut_text(&text);
+        let cancelled = tokio::time::timeout(Duration::from_millis(50), send).await;
+        assert!(cancelled.is_err());
+        assert!(!client.is_connected());
+        assert!(client.send_key(1, true).await.is_err());
+    }
 }
 
 #[cfg(test)]

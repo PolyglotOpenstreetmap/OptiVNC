@@ -24,6 +24,7 @@ pub use session::{
     AcceptAllHostKeys, ClientHandler, HostKeyPolicy, PublicKey, SshConnectOptions, SshSession,
 };
 pub use sftp::{
-    DownloadSummary, Sftp, SftpConnection, SftpEntry, local_file_times, set_local_file_times,
+    DownloadSummary, Sftp, SftpConnection, SftpEntry, SkippedDownload, TreeDownload,
+    local_file_times, set_local_file_times,
 };
 pub use tunnel::PortForward;

@@ -9,6 +9,8 @@ use tracing::{debug, warn};
 
 use crate::bridge::{Bridge, BridgeEvent, TlsPolicy, VncCommand};
 use crate::connections::SavedConnection;
+use crate::credentials::noted;
+use crate::vnc::STORE_UNAVAILABLE;
 use crate::hosts::{HostAddress, HostList};
 use crate::rules::Rules;
 use crate::gui::overlay::screen_to_vnc;
@@ -663,7 +665,7 @@ impl OptiVncApp {
         let key = format!("{host}:{port_str}");
         let entry = keyring::Entry::new("optivnc", &key);
         let raw = match &entry {
-            Ok(e) => match e.get_password() {
+            Ok(e) => match noted(e.get_password()) {
                 Ok(pw) => Some(pw),
                 Err(e) => {
                     debug!("keyring: no credential for '{key}' ({e})");
@@ -719,9 +721,11 @@ impl OptiVncApp {
                     stored,
                     presented,
                 } => {
-                    self.s.conn = ConnState::Error(format!(
-                        "The TLS certificate of {host}:{port} changed — connection refused"
-                    ));
+                    self.s.conn = ConnState::Error(if stored == STORE_UNAVAILABLE {
+                        format!("Confirm the certificate of {host}:{port} to connect")
+                    } else {
+                        format!("The TLS certificate of {host}:{port} changed — connection refused")
+                    });
                     self.s.cert_prompt = Some(CertPrompt {
                         host,
                         port,
@@ -757,7 +761,7 @@ impl OptiVncApp {
                             } else {
                                 &self.s.password
                             };
-                            match entry.set_password(stored) {
+                            match noted(entry.set_password(stored)) {
                                 Ok(()) => {
                                     debug!("keyring: saved credential for '{keyring_key}'")
                                 }
@@ -1045,6 +1049,7 @@ impl OptiVncApp {
                             });
                             ui.end_row();
                         });
+                    crate::credentials::notice(ui);
 
                     // Enter in any field triggers connect
                     let enter = ui.ctx().input(|i| i.key_pressed(egui::Key::Enter));
@@ -1095,7 +1100,7 @@ impl OptiVncApp {
                             "optivnc",
                             &format!("{}:{}", self.s.host, self.s.port_str),
                         ) {
-                            entry.set_password(&self.s.password).ok();
+                            noted(entry.set_password(&self.s.password)).ok();
                         }
                     }
 
@@ -1198,29 +1203,48 @@ impl OptiVncApp {
             let mut trust = false;
             let mut cancel = false;
             if let Some(p) = &self.s.cert_prompt {
-                egui::Window::new("⚠ Server certificate changed")
+                let unknown = p.stored == STORE_UNAVAILABLE;
+                egui::Window::new(if unknown {
+                    "⚠ Is this the right server?"
+                } else {
+                    "⚠ Server certificate changed"
+                })
                     .collapsible(false)
                     .resizable(false)
                     .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
                     .show(ui.ctx(), |ui| {
-                        ui.label(format!(
-                            "The TLS certificate presented by {}:{} differs from the one \
-                             saved earlier.",
-                            p.host, p.port
-                        ));
-                        ui.label(
-                            "This is expected if the device's certificate was renewed or the \
-                             device was replaced or reset. It can also mean someone is \
-                             intercepting the connection.",
-                        );
-                        ui.add_space(6.0);
-                        ui.label("Saved:");
-                        ui.monospace(format_fingerprint(&p.stored));
+                        if unknown {
+                            ui.label(format!(
+                                "OptiVNC cannot use your system's password store, so it cannot \
+                                 tell whether {}:{} is the server you connected to before.",
+                                p.host, p.port
+                            ));
+                            ui.label(
+                                "Compare this with the certificate on the server itself. If it \
+                                 cannot be saved, you will be asked again the next time you \
+                                 start OptiVNC.",
+                            );
+                            ui.add_space(6.0);
+                        } else {
+                            ui.label(format!(
+                                "The TLS certificate presented by {}:{} differs from the one \
+                                 saved earlier.",
+                                p.host, p.port
+                            ));
+                            ui.label(
+                                "This is expected if the device's certificate was renewed or the \
+                                 device was replaced or reset. It can also mean someone is \
+                                 intercepting the connection.",
+                            );
+                            ui.add_space(6.0);
+                            ui.label("Saved:");
+                            ui.monospace(format_fingerprint(&p.stored));
+                        }
                         ui.label("Now presented:");
                         ui.monospace(format_fingerprint(&p.presented));
                         ui.add_space(8.0);
                         ui.horizontal(|ui| {
-                            if ui.button("Trust new certificate").clicked() {
+                            if ui.button(if unknown { "Trust this certificate" } else { "Trust new certificate" }).clicked() {
                                 trust = true;
                             }
                             if ui.button("Cancel").clicked() {
@@ -1231,13 +1255,9 @@ impl OptiVncApp {
             }
             if trust {
                 if let Some(p) = self.s.cert_prompt.take() {
-                    if crate::vnc::vencrypt::pin_certificate(&p.host, p.port, &p.presented) {
-                        self.do_connect();
-                    } else {
-                        self.s.conn = ConnState::Error(
-                            "Could not save the new certificate to the OS credential store".into(),
-                        );
-                    }
+                    // If it cannot be saved, it holds until OptiVNC closes.
+                    crate::vnc::vencrypt::pin_certificate(&p.host, p.port, &p.presented);
+                    self.do_connect();
                 }
             } else if cancel {
                 self.s.cert_prompt = None;
@@ -1615,7 +1635,7 @@ impl OptiVncApp {
         // usable credential even if the user hasn't connected yet this session.
         if self.s.host == host && self.s.port_str == port.to_string() && !self.s.password.is_empty() {
             if let Ok(entry) = keyring::Entry::new("optivnc", &format!("{host}:{port}")) {
-                entry.set_password(&self.s.password).ok();
+                noted(entry.set_password(&self.s.password)).ok();
             }
         }
         if let Some(existing) = self.hosts.get(&nickname) {
@@ -1887,7 +1907,7 @@ impl OptiVncApp {
                         // keysym + Shift yields 'a' — the separate Shift keysym is
                         // ignored. The X keysym for an ASCII char equals its code
                         // point, so `ch as u32` is already correct.
-                        if ch.is_ascii_uppercase() {
+                        if ch.is_uppercase() {
                             self.send_key(keysym::SHIFT_L, true);
                             self.send_key(ch as u32, true);
                             self.send_key(ch as u32, false);

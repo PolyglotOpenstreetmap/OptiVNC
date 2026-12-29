@@ -108,7 +108,9 @@ async fn a_server_may_ask_for_both() {
     let port = serve(&key, true).await;
     connect(port, Some(&key), &["good"]).await.unwrap();
     let missing = connect(port, Some(&key), &[]).await.unwrap_err();
-    assert!(missing.contains("password"), "{missing}");
+    assert!(missing.contains("also wants a password"), "{missing}");
+    let wrong = connect(port, Some(&key), &["bad"]).await.unwrap_err();
+    assert!(wrong.contains("not the password"), "{wrong}");
 }
 
 #[test]
@@ -215,6 +217,28 @@ async fn installs_a_key_over_sftp() {
     let copy = home.path().join("copy");
     assert_eq!(std::fs::read_to_string(&copy).unwrap(), "contents");
     assert_eq!(copy.metadata().unwrap().permissions().mode() & 0o133, 0);
+
+    // A folder arrives without what cannot be saved.
+    let folder = home.path().join("folder");
+    std::fs::create_dir(&folder).unwrap();
+    std::fs::write(folder.join("ok"), "ok").unwrap();
+    std::fs::write(folder.join("12:30"), "").unwrap();
+    for (name, target) in [("up", ".."), ("broken", "nowhere"), ("zero", "/dev/zero")] {
+        std::os::unix::fs::symlink(target, folder.join(name)).unwrap();
+    }
+    let pipe = std::process::Command::new("mkfifo").arg(folder.join("pipe")).status();
+    assert!(pipe.unwrap().success());
+    let saved = tempfile::tempdir().unwrap();
+    let targets = [("folder".to_string(), true)];
+    let summary = sftp.download_many(&targets, saved.path(), |_| ()).await.unwrap();
+    let mut skipped: Vec<_> = summary.skipped.iter().map(|s| s.path.as_str()).collect();
+    skipped.sort();
+    assert_eq!(summary.files, 1);
+    assert_eq!(
+        skipped,
+        ["folder/12:30", "folder/broken", "folder/pipe", "folder/up", "folder/zero"]
+    );
+    assert_eq!(std::fs::read_to_string(saved.path().join("folder/ok")).unwrap(), "ok");
 
     let keys = home.path().join(".ssh/authorized_keys");
     let mode = |path: &std::path::Path| path.metadata().unwrap().permissions().mode() & 0o777;

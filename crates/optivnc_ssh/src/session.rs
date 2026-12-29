@@ -185,7 +185,10 @@ impl SshSession {
             }
         }
         Err(match (&opts.key, opts.passwords.is_empty()) {
-            (Some(_), _) if key_accepted => "The server accepted the key but also wants a password",
+            (Some(_), true) if key_accepted => {
+                "The server accepted the key but also wants a password"
+            }
+            (Some(_), false) if key_accepted => "The server accepted the key but not the password",
             (Some(_), true) => "The server does not accept this key for this user",
             (Some(_), false) => "The server accepted neither the key nor the password",
             (None, _) => "Credentials rejected by server",

@@ -1,5 +1,6 @@
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::time::Duration;
 
 use tokio::net::TcpListener;
 use tokio::task::JoinHandle;
@@ -18,6 +19,22 @@ use super::SshSession;
 pub struct PortForward {
     local_addr: SocketAddr,
     accept_task: JoinHandle<()>,
+}
+
+/// Retry until a connection is accepted: running out of file descriptors, for
+/// example, passes. The growing pause keeps a lasting error cheap.
+async fn accept_patiently<T, F>(mut accept: impl FnMut() -> F) -> T
+where
+    F: Future<Output = std::io::Result<T>>,
+{
+    let mut pause = Duration::from_millis(50);
+    loop {
+        match accept().await {
+            Ok(accepted) => return accepted,
+            Err(_) => tokio::time::sleep(pause).await,
+        }
+        pause = (pause * 2).min(Duration::from_secs(1));
+    }
 }
 
 impl PortForward {
@@ -42,8 +59,7 @@ impl PortForward {
             let mut conns: tokio::task::JoinSet<()> = tokio::task::JoinSet::new();
             loop {
                 tokio::select! {
-                    accepted = listener.accept() => {
-                        let Ok((mut sock, peer)) = accepted else { break };
+                    (mut sock, peer) = accept_patiently(|| listener.accept()) => {
                         let session = session.clone();
                         let remote_host = remote_host.clone();
                         conns.spawn(async move {
@@ -92,5 +108,22 @@ impl PortForward {
 impl Drop for PortForward {
     fn drop(&mut self) {
         self.accept_task.abort();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn a_lasting_accept_error_is_not_retried_in_a_rush() {
+        let mut tries = 0;
+        let failing = accept_patiently(|| {
+            tries += 1;
+            std::future::ready(Err::<(), _>(std::io::Error::other("broken")))
+        });
+        let waited = tokio::time::timeout(Duration::from_secs(60), failing).await;
+        assert!(waited.is_err());
+        assert!((10..80).contains(&tries), "{tries}");
     }
 }

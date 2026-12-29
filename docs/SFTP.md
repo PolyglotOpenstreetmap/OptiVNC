@@ -9,7 +9,17 @@ To store the password separately in the operating system keyring, select
 **Remember password** before connecting. Connecting with it cleared removes the
 password stored for that login earlier.
 
+If the keyring is locked or missing, OptiVNC says so and saves no passwords:
+enter the password each time you connect. For encrypted VNC connections it then
+also asks you to confirm the server's certificate, as it cannot tell whether it
+is the same as before. On the command line, pass the fingerprint from the error
+message with `--trust-certificate`.
+
 Use the local and remote path fields or double-click a folder to navigate.
+A folder download leaves out what it cannot save and tells you which items: names
+with `:` or a backslash, links to folders, broken links, devices and pipes, and
+names that differ only in case if your disk does not tell them apart.
+
 Select files and folders with the mouse (Ctrl/Command and Shift extend the
 selection). Use **Upload** for local files and **Download** for remote files
 and folder trees. Remote deletion asks for confirmation and only removes

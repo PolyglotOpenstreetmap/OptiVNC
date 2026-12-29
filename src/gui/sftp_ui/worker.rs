@@ -209,15 +209,14 @@ async fn run(
         }
         Job::Download { targets, directory } => {
             progress(0, targets.len());
-            let mut files = 0;
-            for (index, target) in targets.iter().enumerate() {
-                files += client
-                    .download_many(std::slice::from_ref(target), &directory)
-                    .await?
-                    .files;
-                progress(index + 1, targets.len());
+            let summary = client
+                .download_many(&targets, &directory, |done| progress(done, targets.len()))
+                .await?;
+            let mut message = format!("Downloaded {} file(s).", summary.files);
+            if let Some(skipped) = summary.skipped_text() {
+                message = format!("{message} {skipped}");
             }
-            Output::Change(format!("Downloaded {files} file(s)."))
+            Output::Change(message)
         }
         Job::Remove(targets) => {
             progress(0, targets.len());

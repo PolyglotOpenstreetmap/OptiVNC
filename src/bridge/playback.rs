@@ -740,7 +740,7 @@ async fn run_step(
                     return Err("Stopped by user".into());
                 }
                 let sym = keysym::from_char(ch);
-                if ch.is_ascii_uppercase() {
+                if ch.is_uppercase() {
                     c.send_key(keysym::SHIFT_L, true).await.ok();
                     c.send_key(sym, true).await.ok();
                     c.send_key(sym, false).await.ok();

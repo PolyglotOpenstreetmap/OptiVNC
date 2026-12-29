@@ -4,7 +4,9 @@
 
 use std::sync::Arc;
 
-use optivnc_core::vnc::{PinStore, set_pin_store};
+use optivnc_core::vnc::{PinStore, STORE_UNAVAILABLE, set_pin_store};
+
+use crate::credentials::noted;
 
 const KEYRING_SERVICE: &str = "optivnc_tls";
 
@@ -12,9 +14,9 @@ pub struct KeyringPinStore;
 
 impl PinStore for KeyringPinStore {
     fn get(&self, target: &str) -> Option<String> {
-        keyring::Entry::new(KEYRING_SERVICE, target)
-            .ok()
-            .and_then(|e| e.get_password().ok())
+        pin_from(noted(
+            keyring::Entry::new(KEYRING_SERVICE, target).and_then(|e| e.get_password()),
+        ))
     }
 
     fn set(&self, target: &str, fingerprint: &str) -> Result<(), String> {
@@ -32,9 +34,34 @@ impl PinStore for KeyringPinStore {
     }
 }
 
+/// Only a keyring that says there is no entry means that there is no pin.
+fn pin_from(answer: Result<String, keyring::Error>) -> Option<String> {
+    match answer {
+        Ok(pin) => Some(pin),
+        Err(keyring::Error::NoEntry) => None,
+        Err(error) => {
+            tracing::warn!("keyring: could not read a saved certificate: {error}");
+            Some(STORE_UNAVAILABLE.into())
+        }
+    }
+}
+
 /// Make the OS keyring the store for all TLS pins in this process. Safe to
 /// call from every entry point; only the first call installs.
 pub fn install() {
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| set_pin_store(Arc::new(KeyringPinStore)));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_unreadable_keyring_is_not_a_missing_pin() {
+        let locked = keyring::Error::NoStorageAccess("locked".into());
+        assert_eq!(pin_from(Err(locked)).as_deref(), Some(STORE_UNAVAILABLE));
+        assert_eq!(pin_from(Err(keyring::Error::NoEntry)), None);
+        assert_eq!(pin_from(Ok("ab".into())).as_deref(), Some("ab"));
+    }
 }

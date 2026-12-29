@@ -38,26 +38,42 @@ use tokio_rustls::rustls::{
 use tracing::{info, warn};
 
 use super::anon_tls;
-use super::pin_store::pin_store;
+use super::pin_store::{STORE_UNAVAILABLE, pin_store};
 use super::stream::{BoxedStream, VncReader, VncWriter};
 use crate::error::{Result, VncError};
 
 /// Pins made during this process, keyed by `host:port`. They back up the OS
 /// keyring: when it is unavailable (locked, no service, headless) the pin would
 /// otherwise never be found again and every connection would be a "first" one.
-fn session_pins() -> &'static Mutex<HashMap<String, String>> {
-    static PINS: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
+/// The flag tells whether the store has the pin too.
+fn session_pins() -> &'static Mutex<HashMap<String, (String, bool)>> {
+    static PINS: OnceLock<Mutex<HashMap<String, (String, bool)>>> = OnceLock::new();
     PINS.get_or_init(Mutex::default)
 }
 
 fn session_pin(target: &str) -> Option<String> {
-    session_pins().lock().ok()?.get(target).cloned()
+    Some(session_pins().lock().ok()?.get(target)?.0.clone())
 }
 
-fn set_session_pin(target: &str, fingerprint: Option<&str>) {
+/// A pin the store refused to save. It is newer than what the store has.
+fn unsaved_pin(target: &str) -> Option<String> {
+    match session_pins().lock().ok()?.get(target)? {
+        (pin, false) => Some(pin.clone()),
+        _ => None,
+    }
+}
+
+/// Remember a pin for this process and save it. False if it was not saved.
+fn save_pin(target: &str, fingerprint: &str) -> bool {
+    let saved = pin_store().set(target, fingerprint).is_ok();
+    set_session_pin(target, Some((fingerprint, saved)));
+    saved
+}
+
+fn set_session_pin(target: &str, pin: Option<(&str, bool)>) {
     if let Ok(mut pins) = session_pins().lock() {
-        match fingerprint {
-            Some(f) => pins.insert(target.to_string(), f.to_string()),
+        match pin {
+            Some((f, saved)) => pins.insert(target.to_string(), (f.to_string(), saved)),
             None => pins.remove(target),
         };
     }
@@ -246,19 +262,18 @@ pub async fn negotiate(
     });
 
     let verifier = Arc::new(TofuVerifier::new(host, port));
-    let mismatch = Arc::clone(&verifier.mismatch);
+    let tofu = Arc::clone(&verifier);
     let config = ClientConfig::builder()
         .dangerous()
         .with_custom_certificate_verifier(verifier)
         .with_no_client_auth();
     let connector = TlsConnector::from(Arc::new(config));
 
-    let server_name = ServerName::try_from(host.to_string())
-        .map_err(|e| VncError::TlsError(format!("invalid TLS server name {host:?}: {e}")))?;
+    let server_name = server_name(host)?;
 
     let tls_stream = connector.connect(server_name, stream).await.map_err(|e| {
         let msg = e.to_string();
-        let seen = mismatch.lock().ok().and_then(|mut m| m.take());
+        let seen = tofu.mismatch.lock().ok().and_then(|mut m| m.take());
         match seen {
             Some((stored, presented)) if msg.contains(PIN_MISMATCH_MARKER) => {
                 VncError::CertificateChanged {
@@ -270,6 +285,10 @@ pub async fn negotiate(
             _ => VncError::TlsError(format!("TLS handshake failed: {msg}")),
         }
     })?;
+    // Only now has the server proved that the certificate is its own.
+    if let Some(new) = tofu.first_seen.lock().ok().and_then(|mut m| m.take()) {
+        tofu.store_first(&new)?;
+    }
 
     let boxed: BoxedStream = Box::new(tls_stream);
     let (reader, writer) = tokio::io::split(boxed);
@@ -279,6 +298,13 @@ pub async fn negotiate(
         writer,
         subtype,
     })
+}
+
+/// The zone of an IPv6 address (`%eth0`) means nothing to the server.
+fn server_name(host: &str) -> Result<ServerName<'static>> {
+    let name = host.split_once('%').map_or(host, |(address, _)| address);
+    ServerName::try_from(name.to_string())
+        .map_err(|e| VncError::TlsError(format!("invalid TLS server name {host:?}: {e}")))
 }
 
 /// Trust-on-first-use certificate verifier — see the module doc for the
@@ -292,16 +318,16 @@ struct TofuVerifier {
     supported_algs: WebPkiSupportedAlgorithms,
     /// Filled with `(pinned, presented)` fingerprints when a mismatch is
     /// refused, so the caller can show them to the user.
-    mismatch: Arc<std::sync::Mutex<Option<(String, String)>>>,
+    mismatch: Mutex<Option<(String, String)>>,
+    /// The fingerprint of a server without a pin, to save after the handshake.
+    first_seen: Mutex<Option<String>>,
 }
 
 /// Pin `fingerprint` (SHA-256 hex) as the trusted certificate for `host:port`,
-/// replacing any earlier pin. Used after the user confirms a changed certificate.
+/// replacing any earlier pin. Used after the user confirms a certificate.
+/// False if it could not be saved: it then holds until this program exits.
 pub fn pin_certificate(host: &str, port: u16, fingerprint: &str) -> bool {
-    set_session_pin(&format!("{host}:{port}"), Some(fingerprint));
-    pin_store()
-        .set(&format!("{host}:{port}"), fingerprint)
-        .is_ok()
+    save_pin(&format!("{host}:{port}"), fingerprint)
 }
 
 /// Like [`pin_certificate`], but the in-process pin is installed only after the
@@ -311,14 +337,15 @@ pub fn pin_certificate_persistent(host: &str, port: u16, fingerprint: &str) -> b
     if pin_store().set(&target, fingerprint).is_err() {
         return false;
     }
-    set_session_pin(&target, Some(fingerprint));
+    set_session_pin(&target, Some((fingerprint, true)));
     true
 }
 
 /// Remove the pinned certificate for `host:port`; the next connection trusts
 /// whatever the server presents (trust on first use).
 pub fn forget_pin(host: &str, port: u16) -> bool {
-    let existed = pin_store().get(&format!("{host}:{port}")).is_some();
+    let target = format!("{host}:{port}");
+    let existed = session_pin(&target).is_some() || pin_store().get(&target).is_some();
     clear_pin(host, port) && existed
 }
 
@@ -358,17 +385,19 @@ impl KeyPin {
     }
 
     /// Pin the key if it is new.
-    pub(super) fn remember(self) {
-        if !self.known {
-            self.verifier.store_fingerprint(&self.fingerprint);
+    pub(super) fn remember(self) -> Result<()> {
+        if self.known {
+            return Ok(());
         }
+        self.verifier.store_first(&self.fingerprint)
     }
 }
 
 impl TofuVerifier {
     fn new(host: &str, port: u16) -> Self {
         Self {
-            mismatch: Arc::default(),
+            mismatch: Mutex::default(),
+            first_seen: Mutex::default(),
             target: format!("{host}:{port}"),
             supported_algs: tokio_rustls::rustls::crypto::ring::default_provider()
                 .signature_verification_algorithms,
@@ -380,20 +409,42 @@ impl TofuVerifier {
         digest.iter().map(|b| format!("{b:02x}")).collect()
     }
 
-    /// The pinned fingerprint: the store's, or — when the store is
-    /// unavailable or refused the write — the one pinned earlier in this process.
+    /// The pinned fingerprint: the store's, or the one pinned earlier in this
+    /// process if the store lacks it or cannot be read. A store that cannot be
+    /// read is not a store without a pin: it gives [`STORE_UNAVAILABLE`].
     fn stored_fingerprint(&self) -> Option<String> {
-        pin_store()
-            .get(&self.target)
-            .or_else(|| session_pin(&self.target))
+        if let Some(pin) = unsaved_pin(&self.target) {
+            return Some(pin);
+        }
+        match pin_store().get(&self.target) {
+            Some(pin) if pin != STORE_UNAVAILABLE => Some(pin),
+            unknown => session_pin(&self.target).or(unknown),
+        }
+    }
+
+    /// Pin a server seen for the first time, unless another connection pinned
+    /// a different one since.
+    fn store_first(&self, fingerprint: &str) -> Result<()> {
+        static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
+        let _guard = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        match self.stored_fingerprint() {
+            None => self.store_fingerprint(fingerprint),
+            Some(stored) if stored == fingerprint => {}
+            Some(stored) => {
+                return Err(VncError::CertificateChanged {
+                    target: self.target.clone(),
+                    stored,
+                    presented: fingerprint.into(),
+                });
+            }
+        }
+        Ok(())
     }
 
     fn store_fingerprint(&self, fingerprint: &str) {
         // Always remember it for this process, so an unusable keyring cannot
         // turn "trust on first use" into "trust on every use".
-        set_session_pin(&self.target, Some(fingerprint));
-        let persisted = pin_store().set(&self.target, fingerprint).is_ok();
-        if !persisted {
+        if !save_pin(&self.target, fingerprint) {
             warn!(
                 "TLS: could not save the certificate pin for {} to the pin store; it is only \
                  remembered until this program exits",
@@ -435,7 +486,9 @@ impl ServerCertVerifier for TofuVerifier {
                     "TLS: trusting {} on first connection (fingerprint {fingerprint})",
                     self.target
                 );
-                self.store_fingerprint(&fingerprint);
+                if let Ok(mut m) = self.first_seen.lock() {
+                    *m = Some(fingerprint);
+                }
                 Ok(ServerCertVerified::assertion())
             }
         }
@@ -531,6 +584,110 @@ mod tests {
         ));
         assert!(!forget_pin("unknown.example", 5900));
         assert!(clear_pin("unknown.example", 5900));
+    }
+
+    /// Holds the pin `ab` but, like a locked keyring, neither gives nor takes.
+    struct LockedStore;
+    impl super::super::pin_store::PinStore for LockedStore {
+        fn get(&self, _: &str) -> Option<String> {
+            Some(STORE_UNAVAILABLE.into())
+        }
+        fn set(&self, _: &str, _: &str) -> std::result::Result<(), String> {
+            Err("locked".into())
+        }
+        fn clear(&self, _: &str) -> std::result::Result<(), String> {
+            Err("locked".into())
+        }
+    }
+
+    #[test]
+    fn an_unreadable_store_asks_before_trusting() {
+        let _g = test_store();
+        super::super::pin_store::set_pin_store(Arc::new(LockedStore));
+        let check = |key: &[u8]| KeyPin::check("locked.example", 5900, key);
+        let Err(VncError::CertificateChanged {
+            stored, presented, ..
+        }) = check(b"key")
+        else {
+            panic!("trusted unasked");
+        };
+        assert_eq!(stored, STORE_UNAVAILABLE);
+        // The user confirms: good for this server key until the program exits.
+        assert!(!pin_certificate("locked.example", 5900, &presented));
+        assert!(check(b"key").is_ok());
+        assert!(check(b"other").is_err());
+        super::super::pin_store::set_pin_store(Arc::new(
+            super::super::pin_store::MemoryPinStore::new(),
+        ));
+    }
+
+    #[test]
+    fn a_confirmed_certificate_holds_when_it_cannot_be_saved() {
+        /// Still has the old pin and is read-only.
+        struct ReadOnly;
+        impl super::super::pin_store::PinStore for ReadOnly {
+            fn get(&self, _: &str) -> Option<String> {
+                Some("old".into())
+            }
+            fn set(&self, _: &str, _: &str) -> std::result::Result<(), String> {
+                Err("read-only".into())
+            }
+            fn clear(&self, _: &str) -> std::result::Result<(), String> {
+                Err("read-only".into())
+            }
+        }
+        let _g = test_store();
+        super::super::pin_store::set_pin_store(Arc::new(ReadOnly));
+        let verifier = TofuVerifier::new("readonly.example", 5900);
+        assert_eq!(verifier.stored_fingerprint().as_deref(), Some("old"));
+        assert!(!pin_certificate("readonly.example", 5900, "new"));
+        assert_eq!(verifier.stored_fingerprint().as_deref(), Some("new"));
+        super::super::pin_store::set_pin_store(Arc::new(
+            super::super::pin_store::MemoryPinStore::new(),
+        ));
+    }
+
+    #[test]
+    fn forgetting_a_pin_that_was_never_saved_counts() {
+        let _g = test_store();
+        super::super::pin_store::set_pin_store(Arc::new(RefusingStore));
+        assert!(!pin_certificate("unsaved.example", 5900, "ab"));
+        assert!(forget_pin("unsaved.example", 5900));
+        assert!(!forget_pin("unsaved.example", 5900));
+        super::super::pin_store::set_pin_store(Arc::new(
+            super::super::pin_store::MemoryPinStore::new(),
+        ));
+    }
+
+    #[test]
+    fn a_certificate_is_not_pinned_before_the_handshake_is_done() {
+        let _g = test_store();
+        let verifier = TofuVerifier::new("unproven.example", 5900);
+        let certificate = CertificateDer::from(vec![1, 2, 3]);
+        let name = server_name("unproven.example").unwrap();
+        verifier
+            .verify_server_cert(&certificate, &[], &name, &[], UnixTime::now())
+            .unwrap();
+        assert_eq!(verifier.stored_fingerprint(), None);
+        assert!(verifier.first_seen.lock().unwrap().is_some());
+    }
+
+    #[test]
+    fn of_two_first_connections_only_one_server_is_trusted() {
+        let _g = test_store();
+        let check = |key: &[u8]| KeyPin::check("twice.example", 5900, key).unwrap();
+        let (one, other, same) = (check(b"one"), check(b"other"), check(b"one"));
+        one.remember().unwrap();
+        assert!(other.remember().is_err());
+        same.remember().unwrap();
+    }
+
+    #[test]
+    fn an_ipv6_zone_is_no_part_of_the_server_name() {
+        assert_eq!(
+            server_name("fe80::1%eth0").unwrap(),
+            server_name("fe80::1").unwrap()
+        );
     }
 
     /// Drives `negotiate_subtype` against an in-memory duplex pair with a

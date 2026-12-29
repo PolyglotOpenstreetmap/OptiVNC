@@ -42,6 +42,7 @@ tokio-openssl = "0.6"
 [dev-dependencies]
 # Independent encoder used only to build fixtures for decoder round-trip tests.
 rfb-encodings = "0.1"
+tokio = { version = "1", features = ["test-util"] }
 
 [features]
 # Exposes `Session::from_stream_for_test` to other crates' tests.

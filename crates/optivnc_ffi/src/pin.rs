@@ -35,15 +35,14 @@ use std::time::Duration;
 
 use flutter_rust_bridge::DartFnFuture;
 use optivnc_core::vnc::PinStore;
+/// Reported by `get` when the Dart store could not be reached.
+pub use optivnc_core::vnc::STORE_UNAVAILABLE;
 
 pub type GetFn = Arc<dyn Fn(String) -> DartFnFuture<Option<String>> + Send + Sync>;
 /// `(target, fingerprint, generation)`
 pub type SetFn = Arc<dyn Fn(String, String, i64) -> DartFnFuture<bool> + Send + Sync>;
 /// `(target, generation)`
 pub type ClearFn = Arc<dyn Fn(String, i64) -> DartFnFuture<bool> + Send + Sync>;
-
-/// Reported by `get` when the Dart store could not be reached.
-pub const STORE_UNAVAILABLE: &str = "pin-store-unavailable";
 
 const CALLBACK_TIMEOUT: Duration = Duration::from_secs(10);
 

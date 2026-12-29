@@ -38,6 +38,12 @@ struct Cli {
     #[arg(long, value_enum, default_value_t = TlsArg::Require)]
     tls: TlsArg,
 
+    /// Trust the server certificate with this fingerprint, as printed when a
+    /// connection is refused because the certificate changed or because the
+    /// saved one cannot be read
+    #[arg(long, value_name = "FINGERPRINT")]
+    trust_certificate: Option<String>,
+
     /// Reconnection attempts on failure (exponential backoff)
     #[arg(short, long, default_value_t = 3)]
     retries: u32,
@@ -216,6 +222,10 @@ fn main() -> anyhow::Result<()> {
             let rt = tokio::runtime::Builder::new_multi_thread()
                 .enable_all()
                 .build()?;
+            if let Some(fingerprint) = &cli.trust_certificate {
+                optivnc::keyring_pins::install();
+                optivnc::vnc::vencrypt::pin_certificate(&cli.host, cli.port, fingerprint);
+            }
             rt.block_on(run_cli(
                 cli.host,
                 cli.port,
@@ -286,6 +296,12 @@ async fn connect_with_retry(
         }
         match VncSession::connect_with_policy(host, port, password, tls).await {
             Ok(s) => return Ok(s),
+            // Trying again does not help; the user has to decide.
+            Err(ref e @ optivnc::error::VncError::CertificateChanged { ref presented, .. }) => {
+                anyhow::bail!(
+                    "{e}\nIf this is the right server, add: --trust-certificate \"{presented}\""
+                );
+            }
             Err(e) => {
                 eprintln!("Connection failed: {e}");
                 last_err = e.into();

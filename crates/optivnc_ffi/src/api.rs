@@ -280,14 +280,18 @@ impl VncSession {
         };
         if let Some(h) = pump {
             h.abort();
+            // No event may follow `Closed`.
+            let _ = h.await;
         }
         if let Some(sink) = sink
             && !self.inner.closed_sent.swap(true, Ordering::AcqRel)
         {
             let _ = sink.add(SessionEvent::Closed { error: None });
         }
-        // Dropping the last reference closes the socket.
-        drop(session);
+        // Something may still use the session, such as text being typed.
+        if let Some(session) = session {
+            session.client.close();
+        }
     }
 
     #[frb(sync)]
