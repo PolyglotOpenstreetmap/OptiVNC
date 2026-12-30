@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter_test/flutter_test.dart';
 import 'package:optivnc_mobile/src/rust/frb_generated.dart';
 import 'package:optivnc_mobile/src/sftp/storage.dart';
@@ -60,5 +62,22 @@ void main() {
     await api.readPin('box:5900');
     await api.clearPin('box:5900', 2);
     expect(store.resetting, isEmpty);
+  });
+
+  test('an old write does not replace a newer pin', () async {
+    final slow = Completer<void>();
+    final store = Store({})..slowWrite = slow.future;
+    // Rust gave up on the first one, and both are under way.
+    final late = api.writePin('box:5900', 'old', 1);
+    final newer = api.writePin('box:5900', 'new', 3);
+    await pumpEventQueue();
+    slow.complete();
+    expect((await late, await newer), (true, true));
+    expect(store.values[pin], 'new');
+    expect(await api.writePin('box:5900', 'old', 2), false);
+    expect(await api.clearPin('box:5900', 2), false);
+    expect(store.values[pin], 'new');
+    // Another server has its own count.
+    expect(await api.writePin('other:5900', 'x', 2), true);
   });
 }
