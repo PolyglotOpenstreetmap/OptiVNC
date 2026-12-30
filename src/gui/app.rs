@@ -613,8 +613,6 @@ impl OptiVncApp {
         let from_file = initial.as_ref().is_some_and(|init| init.vnc_file.is_some());
         let password = launch_password(cli_password, from_file, keyring_password);
 
-        let auto_connect = stored_auto_connect || cli_auto_connect;
-
         let hosts = HostList::load(cc.storage, rules);
         let vnc_file = initial.as_ref().and_then(|init| init.vnc_file.clone());
 
@@ -668,7 +666,7 @@ impl OptiVncApp {
             .storage
             .and_then(|s| eframe::get_value::<TlsPolicy>(s, "tls_policy"))
             .unwrap_or_default();
-        let mut app = Self::assemble(s, hosts, tls_policy, auto_connect, connect_on_first_frame);
+        let mut app = Self::assemble(s, hosts, tls_policy, stored_auto_connect, connect_on_first_frame);
         app.rules = rules.clone();
         app.vnc_file_password = cc
             .storage
@@ -1246,17 +1244,7 @@ impl OptiVncApp {
                     });
 
                     ui.add_space(6.0);
-                    let cb = ui.checkbox(&mut self.auto_connect, "Auto-connect on launch");
-                    if cb.changed() && self.auto_connect && !self.s.password.is_empty() {
-                        // Persist the password right now so it's in the keyring on the
-                        // next launch even if the user never clicked Connect this session.
-                        if let Ok(entry) = keyring::Entry::new(
-                            "optivnc",
-                            &format!("{}:{}", self.s.host, self.s.port_str),
-                        ) {
-                            noted(entry.set_password(&self.s.password)).ok();
-                        }
-                    }
+                    ui.checkbox(&mut self.auto_connect, "Auto-connect on launch");
 
                     ui.add_space(4.0);
                     ui.horizontal(|ui| {

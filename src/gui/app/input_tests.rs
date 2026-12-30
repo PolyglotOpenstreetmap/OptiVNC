@@ -646,3 +646,79 @@ fn a_click_does_not_focus_a_session_embedded_in_the_main_window() {
     r.click(p, 0.0);
     assert_eq!(r.app.sessions.focused(), Some(a));
 }
+/// The program started on `initial`, with these settings from the last run.
+fn started(
+    settings: &crate::settings_file::tests::Memory,
+    initial: Option<crate::gui::InitialSettings>,
+) -> OptiVncApp {
+    test_passwords::install();
+    let mut cc = eframe::CreationContext::_new_kittest(egui::Context::default());
+    cc.storage = Some(settings);
+    OptiVncApp::with_rules(&cc, initial, &Rules::default())
+}
+#[test]
+fn opening_a_link_does_not_turn_on_auto_connect() {
+    for stored in [false, true] {
+        let mut settings = Default::default();
+        eframe::set_value(&mut settings, "auto_connect", &stored);
+        let link = crate::gui::InitialSettings {
+            host: "link.example".into(),
+            port: 5900,
+            password: None,
+            auto_connect: true,
+            vnc_file: None,
+        };
+        let mut app = started(&settings, Some(link));
+        assert!(app.connect_on_first_frame, "the link itself connects");
+        eframe::App::save(&mut app, &mut settings);
+        assert_eq!(eframe::get_value(&settings, "auto_connect"), Some(stored));
+    }
+}
+#[test]
+fn ticking_auto_connect_does_not_replace_a_password_that_works() {
+    let mut r = Rig::new(false);
+    let store = |password| {
+        keyring::Entry::new("optivnc", "tick.example:5900").unwrap().set_password(password).unwrap()
+    };
+    store("works");
+    r.state(|s| {
+        s.host = "tick.example".into();
+        s.password = "untested".into();
+    });
+    r.frame(vec![]);
+    click_text(&mut r, "Auto-connect on launch");
+    assert!(r.app.auto_connect);
+    assert_eq!(saved("tick.example:5900").as_deref(), Some("works"));
+}
+#[test]
+fn a_ticked_auto_connect_works_once_a_connection_has() {
+    let mut r = Rig::new(false);
+    r.state(|s| {
+        s.host = "auto.example".into();
+        s.password = "typed".into();
+    });
+    r.frame(vec![]);
+    click_text(&mut r, "Auto-connect on launch");
+    let mut settings = Default::default();
+    eframe::App::save(&mut r.app, &mut settings);
+    // No password is known yet: the next start does not try without one.
+    let next = started(&settings, None);
+    assert!(next.auto_connect && !next.connect_on_first_frame);
+
+    r.app.with_focused(|a| a.do_connect());
+    let attempt = r.state(|s| s.attempt_seq);
+    r.a.1
+        .send(BridgeEvent::Connected {
+            width: 8,
+            height: 6,
+            name: "auto".into(),
+            encrypted: false,
+            attempt,
+        })
+        .unwrap();
+    r.frame(vec![]);
+    eframe::App::save(&mut r.app, &mut settings);
+    let next = started(&settings, None);
+    assert!(next.auto_connect && next.connect_on_first_frame);
+    assert_eq!(next.focused_state().unwrap().password, "typed");
+}
