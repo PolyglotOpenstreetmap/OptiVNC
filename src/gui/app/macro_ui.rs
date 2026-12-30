@@ -43,7 +43,7 @@ enum FlowSubView {
 // ── Branch editor context ─────────────────────────────────────────────────────
 
 /// Identifies which nested `Vec<MacroStep>` the branch editor is currently operating on.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 enum BranchCtx {
     GroupSteps(usize),  // steps[i].steps
     RepeatSteps(usize), // steps[i].steps  (for Repeat)
@@ -130,8 +130,8 @@ impl BranchCtx {
 
     fn set_steps(
         &self,
-        steps: &mut Vec<MacroStep>,
-        subs: &mut Vec<Sub>,
+        steps: &mut [MacroStep],
+        subs: &mut [Sub],
         new_steps: Vec<MacroStep>,
     ) {
         match self {
@@ -170,6 +170,24 @@ impl BranchCtx {
                 }
             }
         }
+    }
+}
+
+/// Every list of steps a step can have, seen from the step alone.
+const OWN_LISTS: [BranchCtx; 5] = [
+    BranchCtx::GroupSteps(0),
+    BranchCtx::RepeatSteps(0),
+    BranchCtx::IfPass(0),
+    BranchCtx::IfFail(0),
+    BranchCtx::OnTimeout(0),
+];
+
+/// Give `new`, made in the step dialog, the steps inside the step it
+/// replaces: the dialog does not show those.
+fn keep_children(new: &mut MacroStep, old: &MacroStep) {
+    for list in OWN_LISTS {
+        let steps = list.get_steps(std::slice::from_ref(old), &[]).to_vec();
+        list.set_steps(std::slice::from_mut(new), &mut [], steps);
     }
 }
 
@@ -325,8 +343,6 @@ pub(super) struct MacroState {
     branch_sel: Option<usize>,
     /// When true the step-editor dialog writes into the branch instead of main steps.
     branch_edit_mode: bool,
-    branch_draft: StepDraft,
-    branch_edit_target: Option<usize>,
 
     // ── Playback control ──────────────────────────────────────────────────────
     play_paused: bool,
@@ -338,7 +354,8 @@ pub(super) struct MacroState {
 
     // ── Step editor ───────────────────────────────────────────────────────────
     step_editor_open: bool,
-    /// `Some(i)` = editing existing step i; `None` = adding a new step
+    /// `Some(i)` = editing existing step i (of the branch in
+    /// `branch_edit_mode`); `None` = adding a new step
     edit_target: Option<usize>,
     step_draft: StepDraft,
 
@@ -386,8 +403,6 @@ impl Default for MacroState {
             branch_ctx: None,
             branch_sel: None,
             branch_edit_mode: false,
-            branch_draft: StepDraft::default(),
-            branch_edit_target: None,
             play_paused: false,
             play_paused_reason: String::new(),
             record_w: 0,
@@ -416,6 +431,88 @@ impl MacroState {
         self.playing_step = None;
         self.playback_step_start = None;
         true
+    }
+
+    /// Open the step dialog, to change step `target` or to add one. With
+    /// `in_branch` the step is one of the list `branch_ctx`.
+    fn open_step_editor(&mut self, draft: StepDraft, target: Option<usize>, in_branch: bool) {
+        self.step_draft = draft;
+        self.edit_target = target;
+        self.branch_edit_mode = in_branch;
+        self.step_editor_open = true;
+    }
+
+    fn close_step_editor(&mut self) {
+        self.step_editor_open = false;
+        self.edit_target = None;
+        self.branch_edit_mode = false;
+    }
+
+    /// Put what was filled in in the step dialog where it belongs.
+    fn apply_step(&mut self, mut step: MacroStep) {
+        if self.branch_edit_mode {
+            let Some(ctx) = self.branch_ctx.clone() else {
+                return;
+            };
+            let mut working = ctx.get_steps(&self.steps, &self.subs).to_vec();
+            if let Some(idx) = self.edit_target {
+                keep_children(&mut step, &working[idx]);
+                working[idx] = step;
+            } else {
+                let at = self.branch_sel.map_or(working.len(), |s| (s + 1).min(working.len()));
+                working.insert(at, step);
+                self.branch_sel = Some(at);
+                if self.flow_branch().as_ref() == Some(&ctx) {
+                    self.flow_sub_selected = Some(at);
+                }
+            }
+            ctx.set_steps(&mut self.steps, &mut self.subs, working);
+        } else if let Some(idx) = self.edit_target {
+            // Cascade-rename: if a Label's name changed, update all
+            // JumpTo steps (everywhere) that pointed to the old name.
+            if let (MacroStep::Label { name: new }, MacroStep::Label { name: old }) =
+                (&step, &self.steps[idx])
+                && new != old
+            {
+                let old = old.clone();
+                rename_label_references(&mut self.steps, &old, new);
+                for sub in &mut self.subs {
+                    rename_label_references(&mut sub.steps, &old, new);
+                }
+            }
+            keep_children(&mut step, &self.steps[idx]);
+            self.steps[idx] = step;
+        } else {
+            let at = self.selected_step.map_or(self.steps.len(), |s| (s + 1).min(self.steps.len()));
+            self.steps.insert(at, step);
+            self.selected_step = Some(at);
+        }
+    }
+
+    /// The list of steps the flow panel shows, if not the main one.
+    fn flow_branch(&self) -> Option<BranchCtx> {
+        match self.flow_sub_view.as_ref()? {
+            FlowSubView::Sub(name) => {
+                self.subs.iter().position(|sub| &sub.name == name).map(BranchCtx::SubSteps)
+            }
+            FlowSubView::Group(i) => Some(BranchCtx::GroupSteps(*i)),
+            FlowSubView::Repeat(i) => Some(BranchCtx::RepeatSteps(*i)),
+        }
+    }
+
+    /// Insert a step into the list of steps the flow panel shows.
+    fn insert_in_flow(&mut self, at: usize, step: MacroStep) {
+        if let Some(ctx) = self.flow_branch() {
+            let mut branch = ctx.get_steps(&self.steps, &self.subs).to_vec();
+            let at = at.min(branch.len());
+            branch.insert(at, step);
+            ctx.set_steps(&mut self.steps, &mut self.subs, branch);
+            self.flow_sub_selected = Some(at);
+        } else {
+            let at = at.min(self.steps.len());
+            self.steps.insert(at, step);
+            self.selected_step = Some(at);
+        }
     }
 
     pub(super) fn halt(&mut self) {
@@ -571,11 +668,7 @@ impl OptiVncApp {
             // Save / Load
             if ui.button("💾 Save").clicked() {
                 let default_name = format!("{}.json", self.s.mac.macro_name);
-                if let Some(path) = rfd::FileDialog::new()
-                    .add_filter("Macro JSON", &["json"])
-                    .set_file_name(&default_name)
-                    .save_file()
-                {
+                if let Some(path) = ask_for_file(Some(&default_name)) {
                     let path_str = path.to_string_lossy().to_string();
                     let m = Macro {
                         name: self.s.mac.macro_name.clone(),
@@ -592,10 +685,7 @@ impl OptiVncApp {
             }
 
             if ui.button("📂 Load").clicked() {
-                if let Some(path) = rfd::FileDialog::new()
-                    .add_filter("Macro JSON", &["json"])
-                    .pick_file()
-                {
+                if let Some(path) = ask_for_file(None) {
                     match Macro::load(path.to_str().unwrap_or("")) {
                         Ok(m) => {
                             self.s.mac.macro_name = m.name.clone();
@@ -1333,10 +1423,8 @@ impl OptiVncApp {
         }
 
         if let Some(idx) = to_edit {
-            self.s.mac.branch_edit_mode = false;
-            self.s.mac.step_draft = step_to_draft(&self.s.mac.steps[idx]);
-            self.s.mac.edit_target = Some(idx);
-            self.s.mac.step_editor_open = true;
+            let draft = step_to_draft(&self.s.mac.steps[idx]);
+            self.s.mac.open_step_editor(draft, Some(idx), false);
         }
 
         if let Some(ctx) = open_branch {
@@ -1373,9 +1461,7 @@ impl OptiVncApp {
         // ── Add step button ───────────────────────────────────────────────────
         ui.separator();
         if ui.button("➕ Add step").clicked() {
-            self.s.mac.step_draft = StepDraft::for_type(0);
-            self.s.mac.edit_target = None;
-            self.s.mac.step_editor_open = true;
+            self.s.mac.open_step_editor(StepDraft::for_type(0), None, false);
         }
 
         // ── Subroutines ───────────────────────────────────────────────────────
@@ -2146,107 +2232,21 @@ impl OptiVncApp {
 
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
-                    let is_branch = self.s.mac.branch_edit_mode;
-                    let edit_tgt = if is_branch {
-                        self.s.mac.branch_edit_target
-                    } else {
-                        self.s.mac.edit_target
-                    };
-                    let btn_label = if edit_tgt.is_some() { "Apply" } else { "Add" };
-                    if ui.button(btn_label).clicked() {
-                        let draft = if is_branch {
-                            self.s.mac.branch_draft.clone()
-                        } else {
-                            self.s.mac.step_draft.clone()
-                        };
-                        if let Some(mut step) = draft_to_step(&draft) {
-                            if is_branch {
-                                if let Some(ctx) = &self.s.mac.branch_ctx {
-                                    let mut working =
-                                        ctx.get_steps(&self.s.mac.steps, &self.s.mac.subs).to_vec();
-                                    if let Some(idx) = self.s.mac.branch_edit_target {
-                                        if let (
-                                            MacroStep::Group { steps: ns, .. },
-                                            MacroStep::Group { steps: os, .. },
-                                        ) = (&mut step, &working[idx])
-                                        {
-                                            *ns = os.clone();
-                                        }
-                                        working[idx] = step;
-                                    } else {
-                                        let at = self
-                                            .s.mac.branch_sel
-                                            .map(|s| (s + 1).min(working.len()))
-                                            .unwrap_or(working.len());
-                                        working.insert(at, step);
-                                        self.s.mac.branch_sel = Some(at);
-                                    }
-                                    ctx.clone()
-                                        .set_steps(&mut self.s.mac.steps, &mut self.s.mac.subs, working);
-                                }
-                                self.s.mac.branch_edit_target = None;
-                            } else {
-                                if let Some(idx) = self.s.mac.edit_target {
-                                    // Cascade-rename: if a Label's name changed, update all
-                                    // JumpTo steps (everywhere) that pointed to the old name.
-                                    if let (
-                                        MacroStep::Label { name: new_name },
-                                        MacroStep::Label { name: old_name },
-                                    ) = (&step, &self.s.mac.steps[idx])
-                                    {
-                                        if new_name != old_name {
-                                            let old = old_name.clone();
-                                            let new = new_name.clone();
-                                            rename_label_references(&mut self.s.mac.steps, &old, &new);
-                                            for sub in &mut self.s.mac.subs {
-                                                rename_label_references(&mut sub.steps, &old, &new);
-                                            }
-                                        }
-                                    }
-                                    // Preserve child steps when editing a Group or Repeat
-                                    if let (
-                                        MacroStep::Group { steps: new_s, .. },
-                                        MacroStep::Group { steps: old_s, .. },
-                                    ) = (&mut step, &self.s.mac.steps[idx])
-                                    {
-                                        *new_s = old_s.clone();
-                                    }
-                                    if let (
-                                        MacroStep::Repeat { steps: new_s, .. },
-                                        MacroStep::Repeat { steps: old_s, .. },
-                                    ) = (&mut step, &self.s.mac.steps[idx])
-                                    {
-                                        *new_s = old_s.clone();
-                                    }
-                                    self.s.mac.steps[idx] = step;
-                                } else {
-                                    let insert_at = self
-                                        .s.mac.selected_step
-                                        .map(|s| (s + 1).min(self.s.mac.steps.len()))
-                                        .unwrap_or(self.s.mac.steps.len());
-                                    self.s.mac.steps.insert(insert_at, step);
-                                    self.s.mac.selected_step = Some(insert_at);
-                                }
-                                self.s.mac.edit_target = None;
-                            }
-                            self.s.mac.step_editor_open = false;
-                            self.s.mac.branch_edit_mode = false;
-                        }
+                    let btn_label = if self.s.mac.edit_target.is_some() { "Apply" } else { "Add" };
+                    if ui.button(btn_label).clicked()
+                        && let Some(step) = draft_to_step(&self.s.mac.step_draft)
+                    {
+                        self.s.mac.apply_step(step);
+                        self.s.mac.close_step_editor();
                     }
                     if ui.button("Cancel").clicked() {
-                        self.s.mac.step_editor_open = false;
-                        self.s.mac.edit_target = None;
-                        self.s.mac.branch_edit_mode = false;
-                        self.s.mac.branch_edit_target = None;
+                        self.s.mac.close_step_editor();
                     }
                 });
             });
 
         if !open {
-            self.s.mac.step_editor_open = false;
-            self.s.mac.edit_target = None;
-            self.s.mac.branch_edit_mode = false;
-            self.s.mac.branch_edit_target = None;
+            self.s.mac.close_step_editor();
         }
     }
 
@@ -2411,12 +2411,7 @@ impl OptiVncApp {
 
                 ui.separator();
                 if ui.button("➕ Add step").clicked() {
-                    self.s.mac.branch_draft = StepDraft::for_type(0);
-                    self.s.mac.branch_edit_target = None;
-                    self.s.mac.branch_edit_mode = true;
-                    self.s.mac.step_editor_open = true;
-                    // Copy current draft selection to branch draft
-                    self.s.mac.step_draft = self.s.mac.branch_draft.clone();
+                    self.s.mac.open_step_editor(StepDraft::for_type(0), None, true);
                 }
 
                 // Apply mutations to working copy then write back.
@@ -2428,11 +2423,7 @@ impl OptiVncApp {
                     }
                 }
                 if let Some(j) = to_edit {
-                    self.s.mac.branch_draft = step_to_draft(&working[j]);
-                    self.s.mac.branch_edit_target = Some(j);
-                    self.s.mac.branch_edit_mode = true;
-                    self.s.mac.step_editor_open = true;
-                    self.s.mac.step_draft = self.s.mac.branch_draft.clone();
+                    self.s.mac.open_step_editor(step_to_draft(&working[j]), Some(j), true);
                 }
                 if let Some(sel) = self.s.mac.branch_sel {
                     if move_up && sel > 0 {
@@ -2604,30 +2595,14 @@ impl OptiVncApp {
                     .button("➕")
                     .on_hover_text(format!("Add step ({hint})"))
                     .clicked()
-                    && !in_sub
                 {
-                    self.s.mac.step_draft = StepDraft::for_type(0);
-                    self.s.mac.edit_target = None;
-                    self.s.mac.branch_edit_mode = false;
-                    self.s.mac.step_editor_open = true;
-                    // Temporarily set selected_step so the editor inserts at the right place
-                    if let Some(s) = selected {
-                        self.s.mac.selected_step = Some(s);
+                    let branch = self.s.mac.flow_branch();
+                    let in_branch = branch.is_some();
+                    if in_branch {
+                        self.s.mac.branch_ctx = branch;
+                        self.s.mac.branch_sel = selected;
                     }
-                }
-                if ui
-                    .button("➕")
-                    .on_hover_text(format!("Add step ({hint})"))
-                    .clicked()
-                    && in_sub
-                {
-                    self.s.mac.branch_draft = StepDraft::for_type(0);
-                    self.s.mac.branch_edit_target = None;
-                    self.s.mac.branch_edit_mode = true;
-                    self.s.mac.step_editor_open = true;
-                    if let Some(ctx) = &self.s.mac.branch_ctx {
-                        let _ = ctx; // keep borrow alive
-                    }
+                    self.s.mac.open_step_editor(StepDraft::for_type(0), None, in_branch);
                 }
 
                 ui.separator();
@@ -2661,19 +2636,7 @@ impl OptiVncApp {
                         n += 1;
                     };
                     let new_step = MacroStep::Label { name: label_name };
-                    if in_sub {
-                        // Insert into the sub/group/repeat being viewed
-                        if let Some(ctx) = self.s.mac.branch_ctx.clone() {
-                            let mut branch = ctx.get_steps(&self.s.mac.steps, &self.s.mac.subs).to_vec();
-                            branch.insert(insert_pos.min(branch.len()), new_step);
-                            ctx.set_steps(&mut self.s.mac.steps, &mut self.s.mac.subs, branch);
-                            self.s.mac.flow_sub_selected = Some(insert_pos.min(display_steps.len()));
-                        }
-                    } else {
-                        let pos = insert_pos.min(self.s.mac.steps.len());
-                        self.s.mac.steps.insert(pos, new_step);
-                        self.s.mac.selected_step = Some(pos);
-                    }
+                    self.s.mac.insert_in_flow(insert_pos, new_step);
                 }
 
                 ui.separator();
@@ -2699,11 +2662,7 @@ impl OptiVncApp {
                             for lbl in &labels {
                                 if ui.selectable_label(false, lbl.as_str()).clicked() {
                                     let new_step = MacroStep::JumpTo { label: lbl.clone() };
-                                    if !in_sub {
-                                        let pos = insert_pos.min(self.s.mac.steps.len());
-                                        self.s.mac.steps.insert(pos, new_step);
-                                        self.s.mac.selected_step = Some(pos);
-                                    }
+                                    self.s.mac.insert_in_flow(insert_pos, new_step);
                                 }
                             }
                         });
@@ -2871,10 +2830,8 @@ impl OptiVncApp {
                                     self.s.mac.flow_sub_selected = None;
                                 }
                                 _ => {
-                                    self.s.mac.branch_edit_mode = false;
-                                    self.s.mac.step_draft = step_to_draft(step);
-                                    self.s.mac.edit_target = Some(layout.step_idx);
-                                    self.s.mac.step_editor_open = true;
+                                    let at = Some(layout.step_idx);
+                                    self.s.mac.open_step_editor(step_to_draft(step), at, false);
                                 }
                             }
                         } else {
@@ -3188,6 +3145,18 @@ impl OptiVncApp {
 }
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
+
+/// Ask for the file to save as (with a suggested name) or to open.
+#[cfg(not(test))]
+fn ask_for_file(save_as: Option<&str>) -> Option<std::path::PathBuf> {
+    let dialog = rfd::FileDialog::new().add_filter("Macro JSON", &["json"]);
+    match save_as {
+        Some(name) => dialog.set_file_name(name).save_file(),
+        None => dialog.pick_file(),
+    }
+}
+#[cfg(test)]
+use ui_tests::ask_for_file;
 
 fn fmt_step(s: &MacroStep) -> String {
     match s {
@@ -3799,6 +3768,10 @@ fn sample_region_color(
     }
     ((rs / n) as u8, (gs / n) as u8, (bs / n) as u8)
 }
+
+#[cfg(test)]
+#[path = "macro_ui_tests.rs"]
+mod ui_tests;
 
 #[cfg(test)]
 mod tests {

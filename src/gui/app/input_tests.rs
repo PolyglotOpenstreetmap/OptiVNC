@@ -7,7 +7,7 @@ use crate::test_passwords::{self, saved};
 use std::sync::mpsc::{Receiver, Sender, channel, sync_channel};
 
 // ── The app on an egui context, with the bridge's far ends in hand ───────────
-type Ends = (Receiver<VncCommand>, Sender<BridgeEvent>);
+pub(super) type Ends = (Receiver<VncCommand>, Sender<BridgeEvent>);
 fn session(host: &str, connected: bool) -> (VncSession, Ends) {
     let (cmd_tx, cmd_rx) = sync_channel(128);
     let (ev_tx, event_rx) = channel();
@@ -27,21 +27,21 @@ fn session(host: &str, connected: bool) -> (VncSession, Ends) {
     }
     (s, (cmd_rx, ev_tx))
 }
-fn picture(width: u16, height: u16) -> BridgeEvent {
+pub(super) fn picture(width: u16, height: u16) -> BridgeEvent {
     BridgeEvent::Frame {
         data: vec![255; width as usize * height as usize * 4],
         width,
         height,
     }
 }
-struct Rig {
+pub(super) struct Rig {
     ctx: egui::Context,
-    app: OptiVncApp,
-    a: Ends,
-    time: f64,
+    pub(super) app: OptiVncApp,
+    pub(super) a: Ends,
+    pub(super) time: f64,
     img: Rect,
-    texts: Vec<(String, Pos2)>,
-    mods: Modifiers,
+    pub(super) texts: Vec<(String, Pos2)>,
+    pub(super) mods: Modifiers,
 }
 fn walk(shape: &Shape, rig: &mut (Rect, Vec<(String, Pos2)>)) {
     match shape {
@@ -56,7 +56,7 @@ fn walk(shape: &Shape, rig: &mut (Rect, Vec<(String, Pos2)>)) {
     }
 }
 impl Rig {
-    fn new(connected: bool) -> Self {
+    pub(super) fn new(connected: bool) -> Self {
         test_passwords::install();
         let (s, a) = session("a.example", connected);
         let app = OptiVncApp::assemble(s, HostList::default(), TlsPolicy::default(), false, false);
@@ -74,7 +74,7 @@ impl Rig {
         }
         rig
     }
-    fn frame(&mut self, mut events: Vec<Event>) -> Vec<String> {
+    pub(super) fn frame(&mut self, mut events: Vec<Event>) -> Vec<String> {
         if self.mods.any() {
             events.insert(0, Event::ModifiersChanged(self.mods));
         }
@@ -98,10 +98,10 @@ impl Rig {
         out.textures_delta.clear();
         sent(&self.a.0)
     }
-    fn at(&self, fx: f32, fy: f32) -> Pos2 {
+    pub(super) fn at(&self, fx: f32, fy: f32) -> Pos2 {
         self.img.min + self.img.size() * vec2(fx, fy)
     }
-    fn click(&mut self, pos: Pos2, hold: f64) -> Vec<String> {
+    pub(super) fn click(&mut self, pos: Pos2, hold: f64) -> Vec<String> {
         let button = |pressed| Event::PointerButton {
             pos,
             button: PointerButton::Primary,
@@ -116,7 +116,7 @@ impl Rig {
         all.extend(self.frame(vec![]));
         all
     }
-    fn state<R>(&mut self, f: impl FnOnce(&mut VncSession) -> R) -> R {
+    pub(super) fn state<R>(&mut self, f: impl FnOnce(&mut VncSession) -> R) -> R {
         self.app.with_focused(|a| f(&mut a.s)).unwrap()
     }
 }
@@ -137,7 +137,7 @@ fn sent(rx: &Receiver<VncCommand>) -> Vec<String> {
         })
         .collect()
 }
-fn key(key: Key, pressed: bool, modifiers: Modifiers) -> Event {
+pub(super) fn key(key: Key, pressed: bool, modifiers: Modifiers) -> Event {
     Event::Key {
         key,
         physical_key: Some(key),
