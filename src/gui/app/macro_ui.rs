@@ -10,7 +10,7 @@ use super::OptiVncApp;
 use crate::bridge::{BridgeEvent, VncCommand};
 use crate::gui::overlay::{DragState, RegionStatus, VerifyOverlay, screen_to_vnc};
 use crate::input::keysym;
-use crate::macro_engine::{Macro, MacroStep, Sub};
+use crate::macro_engine::{Macro, MacroStep, Sub, fit_area};
 
 #[derive(PartialEq)]
 enum Mode {
@@ -317,6 +317,8 @@ pub(super) struct MacroState {
     drag: Option<DragState>,
     // ── Label dialog ──────────────────────────────────────────────────────────
     pending_region: Option<(u16, u16, u16, u16)>,
+    /// The size of the remote screen `pending_region` was drawn on.
+    pending_size: (u16, u16),
     pending_label: String,
     pending_verify_mode: VerifyMode,
     /// Text recognized (or edited) for the pending OCR verify step
@@ -389,6 +391,7 @@ impl Default for MacroState {
             mode: Mode::Normal,
             drag: None,
             pending_region: None,
+            pending_size: (0, 0),
             pending_label: String::new(),
             pending_verify_mode: VerifyMode::Color,
             pending_ocr_text: String::new(),
@@ -521,7 +524,9 @@ impl MacroState {
         if self.branch_edit_mode {
             self.close_step_editor();
         }
-        self.branch_sel = self.branch_sel.filter(|sel| *sel < steps.len());
+        if self.branch_ctx.as_ref() == Some(ctx) {
+            self.branch_sel = self.branch_sel.filter(|sel| *sel < steps.len());
+        }
         self.flow_sub_selected = None;
         ctx.set_steps(&mut self.steps, &mut self.subs, steps);
     }
@@ -643,6 +648,10 @@ impl MacroState {
             let at = at.min(branch.len());
             branch.insert(at, step);
             self.set_branch(&ctx, branch);
+            if self.branch_ctx.as_ref() == Some(&ctx) {
+                // The window with the same steps stays on the step it was on.
+                self.branch_sel = self.branch_sel.map(|sel| if sel >= at { sel + 1 } else { sel });
+            }
             self.flow_sub_selected = Some(at);
         } else {
             let at = at.min(self.steps.len());
@@ -1717,6 +1726,7 @@ impl OptiVncApp {
                 let (x, y, w, h) = d.region();
                 if w > 3 && h > 3 {
                     self.s.mac.pending_region = Some((x, y, w, h));
+                    self.s.mac.pending_size = (self.s.vnc_w, self.s.vnc_h);
                     self.s.mac.pending_label = String::new();
                     self.s.mac.pending_ocr_text = String::new();
                     self.s.mac.ocr_ran_empty = false;
@@ -1729,9 +1739,12 @@ impl OptiVncApp {
     // ── Label dialog ──────────────────────────────────────────────────────────
 
     fn label_dialog(&mut self, ctx: &egui::Context) {
-        let Some((x, y, w, h)) = self.s.mac.pending_region else {
+        let Some(drawn) = self.s.mac.pending_region else {
             return;
         };
+        // Where it is now: the remote screen may have changed size since.
+        let drawn_on = self.s.mac.pending_size;
+        let (x, y, w, h) = fit_area(drawn, drawn_on, (self.s.vnc_w, self.s.vnc_h));
 
         let mut open = true;
         egui::Window::new("Label Verify Region")
@@ -1851,13 +1864,20 @@ impl OptiVncApp {
                         }
                     };
                     if ui.add_enabled(add_ok, egui::Button::new("Add")).clicked() || (add_ok && enter) {
+                        if self.s.mac.record_w == 0 || self.s.mac.record_h == 0 {
+                            // As when recording: the macro is for this size.
+                            self.fit_to_screen();
+                        }
+                        // The steps have positions for the size recorded at.
+                        let recorded_at = (self.s.mac.record_w, self.s.mac.record_h);
+                        let at = fit_area(drawn, drawn_on, recorded_at);
                         match self.s.mac.pending_verify_mode {
                             VerifyMode::Color => {
                                 let (er, eg, eb) = sample_region_color(
                                     &self.s.last_frame, self.s.vnc_w, self.s.vnc_h, x, y, w, h,
                                 );
                                 self.s.mac.steps.push(MacroStep::VerifyRegion {
-                                    x, y, w, h,
+                                    x: at.0, y: at.1, w: at.2, h: at.3,
                                     expected_r: er, expected_g: eg, expected_b: eb,
                                     tolerance: 20,
                                     timeout_ms: 3_000,
@@ -1876,7 +1896,7 @@ impl OptiVncApp {
                             VerifyMode::Image => {
                                 let lbl = self.s.mac.pending_label.clone();
                                 self.s.mac.steps.push(MacroStep::VerifyRegionImage {
-                                    x, y, w, h,
+                                    x: at.0, y: at.1, w: at.2, h: at.3,
                                     reference_png: capture_region_png(
                                         &self.s.last_frame, self.s.vnc_w, self.s.vnc_h, x, y, w, h,
                                     ),
@@ -1895,7 +1915,7 @@ impl OptiVncApp {
                             VerifyMode::Ocr => {
                                 let text = self.s.mac.pending_ocr_text.trim().to_string();
                                 self.s.mac.steps.push(MacroStep::VerifyRegionOcr {
-                                    x, y, w, h,
+                                    x: at.0, y: at.1, w: at.2, h: at.3,
                                     expected_text: text.clone(),
                                     timeout_ms: 5_000,
                                     label: self.s.mac.pending_label.clone(),

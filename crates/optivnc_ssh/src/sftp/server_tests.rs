@@ -471,6 +471,37 @@ async fn a_slow_download_is_not_given_up() {
     assert_eq!(std::fs::read(copy).unwrap(), b"slow");
 }
 
+/// A link that has gone silent, noticed before the connection is given up.
+#[tokio::test(start_paused = true)]
+async fn a_download_that_gets_no_answer_says_so() {
+    let (sftp, tree) = serve(&[("/f", file("silent"))]).await;
+    tree.lock().unwrap().read_time = Duration::from_secs(3600);
+    let local = tempfile::tempdir().unwrap();
+    let copy = local.path().join("f");
+    let error = sftp.download_file("/f", &copy).await.unwrap_err();
+    assert_eq!(error, "Cannot download /f: the server did not answer in time");
+    assert!(!copy.exists());
+
+    // The same between two files: nothing at all comes back any more.
+    let (near, far) = tokio::io::duplex(1 << 16);
+    let (server_side, relayed) = tokio::io::duplex(1 << 16);
+    russh_sftp::server::run(server_side, Server { tree, listed: false }).await;
+    let (silence, silent) = tokio::sync::oneshot::channel();
+    tokio::spawn(async move {
+        let (mut far, mut relayed) = (far, relayed);
+        tokio::select! {
+            _ = tokio::io::copy_bidirectional(&mut far, &mut relayed) => {}
+            _ = silent => std::future::pending().await,
+        }
+    });
+    let sftp = Sftp::start(near).await.unwrap();
+    silence.send(()).unwrap();
+    let error = sftp.download_file("/f", &copy).await.unwrap_err();
+    assert_eq!(error, "Cannot open /f: the server did not answer in time");
+    let error = sftp.fetch_tree("/", &copy, &[], |_| false).await.unwrap_err();
+    assert_eq!(error, "Cannot list /: the server did not answer in time");
+}
+
 /// A large file is not read into memory first: what happens to it during the
 /// upload shows in the copy.
 #[tokio::test]

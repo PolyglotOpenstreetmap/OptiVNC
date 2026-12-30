@@ -194,6 +194,31 @@ pub struct Macro {
     pub subs: Vec<Sub>,
 }
 
+/// Where an area `length` pixels long goes when positions are multiplied by
+/// `by`, kept on a screen `side` pixels long: its new start and length. The
+/// start and the end are moved together, so areas that touched still touch;
+/// the area keeps at least one pixel.
+fn fit_span(start: u64, length: u64, by: f64, side: u16) -> (u16, u16) {
+    let from = (start as f64 * by).round().clamp(0.0, side.saturating_sub(1) as f64);
+    let to = ((start + length) as f64 * by).round().clamp(from + 1.0, side.max(1) as f64);
+    (from as u16, (to - from) as u16)
+}
+
+/// The area `(x, y, w, h)` of a screen of size `from` on one of size `to`.
+/// Unchanged when one of the sizes is not known (0).
+pub(crate) fn fit_area(
+    area: (u16, u16, u16, u16),
+    from: (u16, u16),
+    to: (u16, u16),
+) -> (u16, u16, u16, u16) {
+    if from == to || [from.0, from.1, to.0, to.1].contains(&0) {
+        return area;
+    }
+    let (x, w) = fit_span(area.0.into(), area.2.into(), to.0 as f64 / from.0 as f64, to.0);
+    let (y, h) = fit_span(area.1.into(), area.3.into(), to.1 as f64 / from.1 as f64, to.1);
+    (x, y, w, h)
+}
+
 impl Macro {
     pub fn new(name: impl Into<String>) -> Self {
         Self {
@@ -237,13 +262,8 @@ impl Macro {
                 }
             }
             if let Some(length) = length {
-                // The start and the end are moved together, so areas that
-                // touched still touch; the area keeps at least one pixel.
-                let start = (origin.unwrap_or(0) as f64 * by).round().clamp(0.0, last);
-                let end = ((origin.unwrap_or(0) + length) as f64 * by)
-                    .round()
-                    .clamp(start + 1.0, side.max(1) as f64);
-                fields.insert(extent.into(), serde_json::json!((end - start) as u16));
+                let (_, length) = fit_span(origin.unwrap_or(0), length, by, side);
+                fields.insert(extent.into(), serde_json::json!(length));
             }
         }
         fn fit(value: &mut serde_json::Value, across: f64, down: f64, size: (u16, u16)) {
@@ -290,9 +310,7 @@ impl Macro {
 
     pub fn save(&self, path: &str) -> anyhow::Result<()> {
         let json = serde_json::to_string_pretty(self)?;
-        // The file itself is replaced, not a link to it.
-        let path = std::fs::canonicalize(path).unwrap_or_else(|_| path.into());
-        crate::settings_file::write_whole(&path, json.as_bytes())?;
+        crate::settings_file::overwrite(path.as_ref(), json.as_bytes())?;
         Ok(())
     }
 
@@ -316,6 +334,43 @@ mod save_tests {
         new.save(link.to_str().unwrap()).unwrap();
         assert!(link.is_symlink());
         assert_eq!(Macro::load(file.to_str().unwrap()).unwrap().name, "new");
+    }
+
+    #[test]
+    fn saving_through_a_link_makes_the_file_it_leads_to() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("macros")).unwrap();
+        let link = |to: &str, name: &str| {
+            let link = dir.path().join(name);
+            std::os::unix::fs::symlink(to, &link).unwrap();
+            link
+        };
+        let relative = link("macros/a.json", "a.json");
+        let absolute = link(dir.path().join("macros/b.json").to_str().unwrap(), "b.json");
+        link("macros/c.json", "between.json");
+        let chain = link("between.json", "c.json");
+        for (link, target) in [(relative, "a"), (absolute, "b"), (chain, "c")] {
+            Macro::new(target).save(link.to_str().unwrap()).unwrap();
+            assert!(link.is_symlink(), "{target}: the link was replaced");
+            let file = dir.path().join(format!("macros/{target}.json"));
+            assert_eq!(Macro::load(file.to_str().unwrap()).unwrap().name, target);
+        }
+        assert!(dir.path().join("between.json").is_symlink());
+    }
+
+    #[test]
+    fn a_read_only_macro_is_not_replaced() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("m.json");
+        let path = file.to_str().unwrap();
+        Macro::new("old").save(path).unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o444)).unwrap();
+        // Root may write it all the same.
+        let writable = std::fs::File::options().write(true).open(&file).is_ok();
+        let saved = Macro::new("new").save(path);
+        assert_eq!(saved.is_ok(), writable, "{saved:?}");
+        assert_eq!(Macro::load(path).unwrap().name, if writable { "new" } else { "old" });
     }
 }
 

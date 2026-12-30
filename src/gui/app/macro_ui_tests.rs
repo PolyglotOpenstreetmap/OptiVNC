@@ -311,6 +311,38 @@ fn deleting_in_a_group_closes_the_dialog_for_a_step_in_it() {
 }
 
 #[test]
+fn a_step_added_in_the_flow_does_not_change_which_step_is_selected() {
+    let mut r = rig(vec![
+        group("g", vec![wait(1), wait(2), wait(3)]),
+        MacroStep::Label { name: "top".into() },
+    ]);
+    let jump = || MacroStep::JumpTo { label: "top".into() };
+    press_on_row(&mut r, true, "◆ g", "▶");
+    press_in_window(&mut r, " 2.   Wait 2 ms");
+    r.state(|s| {
+        s.mac.flow_sub_view = Some(FlowSubView::Group(0));
+        s.mac.insert_in_flow(1, jump());
+        s.mac.insert_in_flow(3, jump());
+    });
+    settle(&mut r);
+    press_in_window(&mut r, "↑");
+    let moved = group("g", vec![wait(1), wait(2), jump(), jump(), wait(3)]);
+    assert_eq!(steps(&mut r)[0], moved);
+}
+
+#[test]
+fn a_change_in_another_list_leaves_the_selected_step_alone() {
+    let mut r = rig(vec![group("a", vec![wait(1), wait(2)]), group("b", vec![])]);
+    press_on_row(&mut r, true, "◆ a", "▶");
+    press_in_window(&mut r, " 2.   Wait 2 ms");
+    r.state(|s| {
+        s.mac.flow_sub_view = Some(FlowSubView::Group(1));
+        s.mac.insert_in_flow(0, wait(3));
+        assert_eq!(s.mac.branch_sel, Some(1));
+    });
+}
+
+#[test]
 fn a_dialog_for_a_step_in_a_group_does_not_follow_to_another_group() {
     let mut r = rig(vec![group("a", vec![]), group("b", vec![])]);
     press_on_row(&mut r, true, "◆ a", "▶");
@@ -505,6 +537,86 @@ fn recording_at_another_screen_size_moves_the_steps_there_are() {
     let steps = steps(&mut r);
     assert_eq!(steps[0], MacroStep::Click { x: 250, y: 150 });
     assert_eq!(steps.last(), Some(&MacroStep::Click { x: 200, y: 150 }));
+}
+
+/// A remote screen that is red in the area `draw_area` draws, else blue.
+fn screen_with_red_area(width: u16, height: u16) -> crate::bridge::BridgeEvent {
+    let inside = |at: u16, side: u16| (0.24..0.51).contains(&(at as f32 / side as f32));
+    let mut data = Vec::new();
+    for y in 0..height {
+        for x in 0..width {
+            let red = inside(x, width) && inside(y, height);
+            data.extend(if red { [255, 0, 0, 255] } else { [0, 0, 255, 255] });
+        }
+    }
+    crate::bridge::BridgeEvent::Frame { data, width, height }
+}
+
+/// Draw an area to check from a quarter to half of the screen.
+fn draw_area(r: &mut Rig) {
+    r.state(|s| s.mac.mode = Mode::DrawVerify);
+    let (from, to) = (r.at(0.25, 0.25), r.at(0.5, 0.5));
+    let button = |pos, pressed| Event::PointerButton {
+        pos,
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: Modifiers::NONE,
+    };
+    // A press only becomes a drag, starting there, after some pixels.
+    let before = from - vec2(10.0, 10.0);
+    r.frame(vec![Event::PointerMoved(before)]);
+    r.frame(vec![button(before, true)]);
+    r.frame(vec![Event::PointerMoved(from)]);
+    r.frame(vec![Event::PointerMoved(to)]);
+    r.frame(vec![button(to, false)]);
+    settle(r);
+}
+
+#[test]
+fn an_area_to_check_stays_in_place_when_the_remote_screen_is_resized() {
+    // What the macro was recorded at before, whether the area is drawn before
+    // the change, and whether a key is recorded between that and Add.
+    for (recorded_at, drawn_first, record) in [
+        ((800, 600), true, true),
+        ((800, 600), true, false),
+        ((800, 600), false, true),
+        ((800, 600), false, false),
+        ((0, 0), true, true),
+        ((0, 0), true, false),
+        ((1600, 1200), true, false),
+    ] {
+        let case = format!("{recorded_at:?} drawn first: {drawn_first}, key: {record}");
+        let mut r = rig(vec![]);
+        r.a.1.send(screen_with_red_area(800, 600)).unwrap();
+        settle(&mut r);
+        r.state(|s| (s.mac.record_w, s.mac.record_h) = recorded_at);
+        if drawn_first {
+            draw_area(&mut r);
+        }
+        r.a.1.send(screen_with_red_area(400, 300)).unwrap();
+        settle(&mut r);
+        if !drawn_first {
+            draw_area(&mut r);
+        }
+        if record {
+            r.app.with_focused(|a| {
+                a.s.mac.recording = true;
+                a.record_key(Modifiers::NONE, 97);
+                a.s.mac.recording = false;
+            });
+        }
+        press(&mut r, "Add");
+        let steps = steps(&mut r);
+        let Some(MacroStep::VerifyRegion { x, y, w, h, expected_r, expected_b, .. }) = steps.last()
+        else {
+            panic!("{case}: {steps:?}");
+        };
+        assert_eq!((*expected_r, *expected_b), (255, 0), "{case}: the colour of another place");
+        let across = r.state(|s| s.mac.record_w) as f32;
+        let down = r.state(|s| s.mac.record_h) as f32;
+        let part = [*x as f32 / across, *y as f32 / down, *w as f32 / across, *h as f32 / down];
+        assert!(part.iter().all(|part| (part - 0.25).abs() < 0.01), "{case}: {part:?}");
+    }
 }
 
 // ── Extract to subroutine ────────────────────────────────────────────────────

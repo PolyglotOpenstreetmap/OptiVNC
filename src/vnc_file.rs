@@ -1,7 +1,6 @@
 //! Parse `.vnc` configuration files (INI-like format used by TigerVNC,
 //! TightVNC, RealVNC, and others) and register Windows file associations.
 
-use std::io::Read as _;
 use std::path::Path;
 
 use des::Des;
@@ -169,10 +168,9 @@ pub fn update_vnc_file(
     port: u16,
     password: Option<&str>,
 ) -> Result<(), String> {
-    // Opened for writing too: a read-only file is not to be replaced.
-    let mut old = Vec::new();
-    match std::fs::File::options().read(true).write(true).open(path) {
-        Ok(mut file) => file.read_to_end(&mut old).map_err(|error| error.to_string())?,
+    let host = crate::hosts::bare(host);
+    let old = match std::fs::read(path) {
+        Ok(old) => old,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             return std::fs::write(path, write_vnc_file(host, port, password))
                 .map_err(|error| error.to_string());
@@ -182,11 +180,7 @@ pub fn update_vnc_file(
     if parse_vnc_file(&String::from_utf8_lossy(&old)).is_none() {
         return Err(format!("{} is no longer a .vnc file", path.display()));
     }
-    // The file itself is replaced, not a link to it.
-    path.canonicalize()
-        .and_then(|path| {
-            crate::settings_file::write_whole(&path, &updated_content(&old, host, port, password))
-        })
+    crate::settings_file::overwrite(path, &updated_content(&old, host, port, password))
         .map_err(|error| error.to_string())
 }
 
@@ -564,6 +558,15 @@ mod tests {
         assert_eq!(host("Host=h:5901\n", "fe80::1", 5902), "Host=[fe80::1]:5902");
     }
 
+    /// Typed or stored with its brackets.
+    #[test]
+    fn updating_a_file_writes_the_brackets_of_an_address_once() {
+        let first = |old: &str| updated(old.as_bytes(), "[::1]", 5901, None).lines().next().unwrap().to_string();
+        assert_eq!(first("Host=h:5900\n"), "Host=[::1]:5901");
+        assert_eq!(first("Host=[::1]:5901\n"), "Host=[::1]:5901");
+        assert_eq!(first("Host=::1\n"), "Host=::1");
+    }
+
     #[test]
     fn a_file_that_is_gone_is_written_anew_and_another_kind_is_left_alone() {
         let dir = tempfile::tempdir().unwrap();
@@ -585,5 +588,10 @@ mod tests {
         update_vnc_file(&link, "b", 5900, None).unwrap();
         assert!(link.is_symlink());
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "Host=b\nPort=5900\nother=1\n");
+        // The file is gone, the link is not.
+        std::fs::remove_file(&file).unwrap();
+        update_vnc_file(&link, "c", 5900, None).unwrap();
+        assert!(link.is_symlink());
+        assert_eq!(read_vnc_file(&file).unwrap().host, "c");
     }
 }

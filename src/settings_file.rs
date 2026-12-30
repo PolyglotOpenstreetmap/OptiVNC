@@ -37,6 +37,7 @@ pub(crate) fn write_whole(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     let (draft, mut file) = new_draft(path)?;
     #[cfg(unix)]
     if let Ok(old) = std::fs::metadata(path) {
+        // Else it stays private.
         let _ = file.set_permissions(old.permissions());
     }
     let written = file.write_all(bytes).and_then(|()| file.sync_all());
@@ -48,10 +49,32 @@ pub(crate) fn write_whole(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     done
 }
 
-/// A new file next to `path`, never one that was there.
+/// [`write_whole`] for a file the user chose, with what writing into it does:
+/// a link stays and the file it leads to is changed or made, and a read-only
+/// file is refused.
+pub(crate) fn overwrite(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    match path.canonicalize() {
+        Ok(path) => {
+            File::options().write(true).open(&path)?;
+            write_whole(&path, bytes)
+        }
+        // There is nothing to lose behind a link that leads to no file.
+        Err(_) if path.is_symlink() => std::fs::write(path, bytes),
+        Err(_) => write_whole(path, bytes),
+    }
+}
+
+/// A new file next to `path`, never one that was there. It is private when it
+/// is to replace a file, which may be private too.
 fn new_draft(path: &Path) -> std::io::Result<(PathBuf, File)> {
     static NEXT: AtomicU64 = AtomicU64::new(0);
     let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |time| time.subsec_nanos());
+    let mut options = File::options();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    if !std::fs::metadata(path).is_err_and(|error| error.kind() == ErrorKind::NotFound) {
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    }
     loop {
         // A short name of its own: one made from the file's could be longer
         // than the filesystem allows.
@@ -60,7 +83,7 @@ fn new_draft(path: &Path) -> std::io::Result<(PathBuf, File)> {
             std::process::id(),
             NEXT.fetch_add(1, Ordering::Relaxed)
         ));
-        match File::create_new(&draft) {
+        match options.open(&draft) {
             Ok(file) => return Ok((draft, file)),
             Err(error) if error.kind() == ErrorKind::AlreadyExists => continue,
             Err(error) => return Err(error),
@@ -268,6 +291,23 @@ pub(crate) mod tests {
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
         write_whole(&path, NEW.as_bytes()).unwrap();
         assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_draft_of_an_existing_file_is_private_from_the_start() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mode = |file: &File| file.metadata().unwrap().permissions().mode() & 0o777;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(FILE);
+        let usual = mode(&File::create(dir.path().join("other")).unwrap());
+        assert_eq!(mode(&new_draft(&path).unwrap().1), usual, "a new file");
+        std::fs::write(&path, OLD).unwrap();
+        assert_eq!(mode(&new_draft(&path).unwrap().1), 0o600);
+        // The file itself keeps the mode it has.
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o640)).unwrap();
+        write_whole(&path, NEW.as_bytes()).unwrap();
+        assert_eq!(mode(&File::open(&path).unwrap()), 0o640);
     }
 
     #[test]

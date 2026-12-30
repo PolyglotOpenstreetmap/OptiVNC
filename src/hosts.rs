@@ -120,15 +120,17 @@ fn vnc_saved_default() -> bool {
     true
 }
 
+/// `host` without the brackets an IPv6 address may be written in.
+pub(crate) fn bare(host: &str) -> &str {
+    let host = host.trim();
+    host.strip_prefix('[')
+        .and_then(|host| host.strip_suffix(']'))
+        .unwrap_or(host)
+}
+
 /// Whether two hosts are the same: the same IP address however it is
 /// written, with or without brackets, or the same name apart from case.
 pub fn same_host(a: &str, b: &str) -> bool {
-    fn bare(host: &str) -> &str {
-        let host = host.trim();
-        host.strip_prefix('[')
-            .and_then(|host| host.strip_suffix(']'))
-            .unwrap_or(host)
-    }
     let (a, b) = (bare(a), bare(b));
     match (a.parse::<IpAddr>(), b.parse::<IpAddr>()) {
         (Ok(a), Ok(b)) => a == b,

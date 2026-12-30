@@ -30,9 +30,10 @@ the file being sent is finished in the background and no other is started.
 Until then that tab cannot connect again, and no other upload can write that
 file.
 Closing OptiVNC or losing the network can still leave part of a file on the
-server. A server that stops answering is given up after about a minute, and
-the transfer then fails with "Connection lost". The remote pane does not show names with `:` or a backslash, but says
-how many it leaves out.
+server. A transfer over a link that no longer answers fails after about half a
+minute to a minute, with "the server did not answer in time" or "Connection
+lost". The remote pane does not show names with `:` or a backslash, but says how
+many it leaves out.
 
 Each connection has a tab, a worker, and its own file selection. Tabs can be
 detached and docked. VNC and SFTP sessions remain open when switching
