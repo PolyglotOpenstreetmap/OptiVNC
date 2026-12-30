@@ -285,7 +285,7 @@ fn vnc_endpoint(hosts: &HostList, rules: &Rules, sftp: &sftp_ui::Endpoint) -> (S
 impl DesktopApp {
     pub(super) fn new(
         cc: &eframe::CreationContext<'_>,
-        launch: Option<Launch>,
+        launch: Option<Result<Launch, String>>,
         inbox: Option<Inbox>,
         settings_note: Option<String>,
     ) -> Self {
@@ -300,9 +300,14 @@ impl DesktopApp {
         // Its note is shown in the top bar with (or instead of) a rules
         // problem: see `shown_status`.
         let (modules, modules_status) = load_modules(modules_path.as_deref());
+        let mut launch_error = None;
         let (initial, sftp_launch) = match launch {
-            Some(Launch::Vnc(initial)) => (Some(initial), None),
-            Some(Launch::Sftp(launch)) => (None, Some(launch)),
+            Some(Ok(Launch::Vnc(initial))) => (Some(initial), None),
+            Some(Ok(Launch::Sftp(launch))) => (None, Some(launch)),
+            Some(Err(error)) => {
+                launch_error = Some(error);
+                (None, None)
+            }
             None => (None, None),
         };
         let mut vnc = OptiVncApp::with_rules(cc, initial, &rules);
@@ -312,8 +317,8 @@ impl DesktopApp {
         #[cfg(not(feature = "macros"))]
         let _ = modules;
         let pending_sftp = sftp_launch.map(|launch| launch_target(vnc.hosts(), &rules, &launch));
-        if pending_sftp.is_some() {
-            // Started for SFTP: leave the VNC host of the last run alone.
+        if pending_sftp.is_some() || launch_error.is_some() {
+            // Started for something else: leave the host of the last run alone.
             vnc.skip_startup_connect();
         }
         let vnc_note = vnc.hosts().problem().map(str::to_string);
@@ -348,6 +353,11 @@ impl DesktopApp {
             modules_dialog: None,
         };
         app.merge_hosts_file();
+        if launch_error.is_some() {
+            // Beside a problem with the rules or hosts, but not a mere note.
+            let problem = app.rules_status.take().filter(|(_, error)| *error).map(|(text, _)| text);
+            app.rules_status = join_notes(launch_error, problem).map(|text| (text, true));
+        }
         app
     }
 
@@ -1192,5 +1202,36 @@ username = "other"
         let (rules, status) = load_rules(Some(&dir.join("missing.toml")));
         assert!(rules.is_empty() && status.is_none());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_link_that_cannot_be_used_is_reported_instead_of_connecting_to_the_last_host() {
+        crate::test_passwords::install();
+        // Accepts and says nothing, so that connecting to it takes a while.
+        let last = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = last.local_addr().unwrap().port().to_string();
+        let mut settings = crate::settings_file::tests::Memory::default();
+        eframe::set_value(&mut settings, "host", &"127.0.0.1".to_string());
+        eframe::set_value(&mut settings, "port", &port);
+        eframe::set_value(&mut settings, "auto_connect", &true);
+        keyring::Entry::new("optivnc", &format!("127.0.0.1:{port}"))
+            .unwrap()
+            .set_password("pw")
+            .unwrap();
+        for launch in [None, Some(super::super::launch_for("vnc://user:secret@"))] {
+            let broken = launch.is_some();
+            let ctx = egui::Context::default();
+            let mut cc = eframe::CreationContext::_new_kittest(ctx.clone());
+            cc.storage = Some(&settings);
+            let mut app = DesktopApp::new(&cc, launch, None, None);
+            let mut output = ctx.run_ui(Default::default(), |ui| {
+                eframe::App::ui(&mut app, ui, &mut eframe::Frame::_new_kittest());
+            });
+            output.textures_delta.clear();
+            assert_eq!(app.vnc.window_title().starts_with("Connecting"), !broken);
+            let shown = format!("{:?}", output.shapes);
+            assert_eq!(shown.contains("Not a usable vnc:// link: vnc://user@"), broken);
+            assert!(!shown.contains("secret"));
+        }
     }
 }
