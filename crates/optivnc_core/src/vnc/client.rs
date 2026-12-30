@@ -10,6 +10,7 @@ use tracing::{debug, error, warn};
 use super::apple_auth;
 use super::auth;
 use super::encodings::{self, SUPPORTED_ENCODINGS};
+use super::pin_store::STORE_UNAVAILABLE;
 use super::protocol::*;
 use super::ra2;
 use super::stream::{BoxedStream, VncReader, VncWriter};
@@ -192,7 +193,18 @@ impl VncClient {
             && rsa_aes.load(Ordering::Relaxed)
         {
             warn!("TLS connect failed ({e}); retrying with RSA-AES");
-            result = connect_once(Security::Encrypted { only, tls: false }).await;
+            let retried = connect_once(Security::Encrypted { only, tls: false }).await;
+            // What is saved may be the certificate, which no RSA key matches:
+            // no reason to replace it, nor to go on without encryption.
+            if let Err(VncError::CertificateChanged { target, stored, .. }) = &retried
+                && stored != STORE_UNAVAILABLE
+            {
+                return Err(VncError::TlsError(format!(
+                    "{e}. The server also offers RSA-AES, but with a key other than the \
+                     certificate or key saved for {target}, so it was not used"
+                )));
+            }
+            result = retried;
         }
         match result {
             Err(VncError::TlsError(e)) if !only => {
@@ -1616,6 +1628,61 @@ mod scripted_tests {
         assert_eq!(picks(TlsPolicy::Prefer, types, true).await, types);
     }
 
+    /// The saved pin is the certificate's, so the server's RSA key never
+    /// matches it. That says nothing about the certificate.
+    #[tokio::test]
+    async fn a_failed_tls_is_not_taken_for_a_changed_certificate() {
+        let _store = vencrypt::test_store();
+        for policy in [TlsPolicy::Prefer, TlsPolicy::Require] {
+            let (listener, port) = listen().await;
+            assert!(vencrypt::pin_certificate("127.0.0.1", port, "ab"));
+            let server = async {
+                let types = [SECURITY_VENCRYPT, SECURITY_RA2, SECURITY_NONE];
+                let (mut s, _) = offer(&listener, b"RFB 003.008\n", &types).await;
+                s.write_all(&[9, 9]).await.unwrap();
+                rsa_key(&listener, &types).await
+            };
+            let (client, _) = tokio::join!(connect(port, policy), server);
+            let error = client.err().unwrap();
+            assert!(
+                matches!(&error, VncError::TlsError(e) if e.contains("VeNCrypt version 9.9")),
+                "{error}"
+            );
+            let again = tokio::time::timeout(Duration::from_millis(100), listener.accept()).await;
+            assert!(again.is_err(), "connected a third time");
+            // Still the certificate's.
+            assert!(vencrypt::KeyPin::check("127.0.0.1", port, b"key").is_err());
+            assert!(vencrypt::clear_pin("127.0.0.1", port));
+        }
+    }
+
+    /// Without a failed TLS before it, a changed RSA key is reported as such.
+    #[tokio::test]
+    async fn a_changed_rsa_key_is_reported() {
+        let _store = vencrypt::test_store();
+        let (listener, port) = listen().await;
+        assert!(vencrypt::pin_certificate("127.0.0.1", port, "ab"));
+        let types = [SECURITY_RA2, SECURITY_NONE];
+        let (client, _) =
+            tokio::join!(connect(port, TlsPolicy::Prefer), rsa_key(&listener, &types));
+        assert!(matches!(client.err(), Some(VncError::CertificateChanged { .. })));
+        assert!(vencrypt::clear_pin("127.0.0.1", port));
+    }
+
+    /// Take a connection that picks RSA-AES and send some key for it.
+    async fn rsa_key(listener: &TcpListener, types: &[u8]) {
+        let (mut s, picked) = offer(listener, b"RFB 003.008\n", types).await;
+        assert_eq!(picked, SECURITY_RA2);
+        let mut modulus = [0xff; 256];
+        modulus[0] = 0xc0;
+        let mut exponent = [0; 256];
+        exponent[253..].copy_from_slice(&[1, 0, 1]);
+        s.write_u32(2048).await.unwrap();
+        s.write_all(&modulus).await.unwrap();
+        s.write_all(&exponent).await.unwrap();
+        let _ = s.read_to_end(&mut Vec::new()).await;
+    }
+
     /// The offer changes between the two attempts: no encryption the client can
     /// use is left, and `Require` must not settle for less.
     #[tokio::test]
@@ -1638,6 +1705,91 @@ mod scripted_tests {
             Err(VncError::TlsError(_))
         ));
         assert!(server.await.unwrap());
+    }
+
+    /// A server's key and certificate, self-signed.
+    #[cfg(not(windows))]
+    fn identity() -> (openssl::pkey::PKey<openssl::pkey::Private>, openssl::x509::X509) {
+        use openssl::{asn1::Asn1Time, hash::MessageDigest, pkey::PKey, rsa::Rsa, x509};
+        let key = PKey::from_rsa(Rsa::generate(2048).unwrap()).unwrap();
+        let mut name = x509::X509Name::builder().unwrap();
+        name.append_entry_by_text("CN", "test").unwrap();
+        let name = name.build();
+        let mut certificate = x509::X509::builder().unwrap();
+        certificate.set_version(2).unwrap();
+        certificate.set_subject_name(&name).unwrap();
+        certificate.set_issuer_name(&name).unwrap();
+        certificate.set_pubkey(&key).unwrap();
+        certificate.set_not_before(&Asn1Time::days_from_now(0).unwrap()).unwrap();
+        certificate.set_not_after(&Asn1Time::days_from_now(1).unwrap()).unwrap();
+        certificate.sign(&key, MessageDigest::sha256()).unwrap();
+        (key, certificate.build())
+    }
+
+    #[cfg(not(windows))]
+    fn fingerprint(certificate: &openssl::x509::X509) -> String {
+        let digest = certificate.digest(openssl::hash::MessageDigest::sha256()).unwrap();
+        digest.iter().map(|b| format!("{b:02x}")).collect()
+    }
+
+    /// Take one VeNCrypt connection with a certificate and show a screen.
+    #[cfg(not(windows))]
+    async fn serve_tls(
+        listener: &TcpListener,
+        (key, certificate): &(openssl::pkey::PKey<openssl::pkey::Private>, openssl::x509::X509),
+    ) -> std::io::Result<()> {
+        use openssl::ssl::{Ssl, SslAcceptor, SslMethod};
+        let types = [SECURITY_VENCRYPT, SECURITY_NONE];
+        let (mut s, picked) = offer(listener, b"RFB 003.008\n", &types).await;
+        assert_eq!(picked, SECURITY_VENCRYPT);
+        s.write_all(&[0, 2]).await?;
+        s.read_exact(&mut [0; 2]).await?;
+        s.write_all(&[0, 1]).await?;
+        s.write_u32(vencrypt::SUBTYPE_X509_NONE).await?;
+        s.read_u32().await?;
+        s.write_u8(1).await?;
+        let mut acceptor = SslAcceptor::mozilla_intermediate_v5(SslMethod::tls()).unwrap();
+        acceptor.set_private_key(key).unwrap();
+        acceptor.set_certificate(certificate).unwrap();
+        let ssl = Ssl::new(acceptor.build().context()).unwrap();
+        let mut s = tokio_openssl::SslStream::new(ssl, s).unwrap();
+        std::pin::Pin::new(&mut s).accept().await.map_err(std::io::Error::other)?;
+        s.write_u32(0).await?;
+        s.read_u8().await?;
+        s.write_all(&[0, 2, 0, 1]).await?;
+        s.write_all(&[32, 24, 0, 1, 0, 255, 0, 255, 0, 255, 16, 8, 0, 0, 0, 0]).await?;
+        s.write_u32(0).await?;
+        let _ = s.read_to_end(&mut Vec::new()).await;
+        Ok(())
+    }
+
+    #[cfg(not(windows))]
+    #[tokio::test]
+    async fn a_changed_certificate_is_reported_and_never_downgraded() {
+        let _store = vencrypt::test_store();
+        let (pinned, other) = (identity(), identity());
+        let (listener, port) = listen().await;
+        assert!(vencrypt::pin_certificate("127.0.0.1", port, &fingerprint(&pinned.1)));
+
+        let (client, served) =
+            tokio::join!(connect(port, TlsPolicy::Prefer), serve_tls(&listener, &other));
+        assert!(served.is_err());
+        match client.err() {
+            Some(VncError::CertificateChanged { stored, presented, .. }) => {
+                assert_eq!(stored, fingerprint(&pinned.1));
+                assert_eq!(presented, fingerprint(&other.1));
+            }
+            other => panic!("{other:?}"),
+        }
+        let again = tokio::time::timeout(Duration::from_millis(100), listener.accept()).await;
+        assert!(again.is_err(), "connected a second time");
+
+        let (client, ()) = tokio::join!(
+            async { connect(port, TlsPolicy::Prefer).await.map(|c| c.encrypted) },
+            async { serve_tls(&listener, &pinned).await.unwrap() }
+        );
+        assert!(client.unwrap());
+        assert!(vencrypt::clear_pin("127.0.0.1", port));
     }
 
     #[tokio::test]
