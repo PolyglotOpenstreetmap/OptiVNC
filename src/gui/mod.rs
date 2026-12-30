@@ -112,6 +112,7 @@ pub fn run(
     inbox: Option<crate::single_instance::Inbox>,
 ) -> anyhow::Result<()> {
     crate::keyring_pins::install();
+    let settings_note = settings_folder().and_then(|folder| crate::settings_file::repair(&folder));
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("OptiVNC")
@@ -123,7 +124,7 @@ pub fn run(
     eframe::run_native(
         APP_ID,
         options,
-        Box::new(move |cc| Ok(Box::new(desktop::DesktopApp::new(cc, launch, inbox)))),
+        Box::new(move |cc| Ok(Box::new(desktop::DesktopApp::new(cc, launch, inbox, settings_note)))),
     )
     .map_err(|e| anyhow::anyhow!("eframe error: {e}"))
 }

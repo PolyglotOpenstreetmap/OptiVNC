@@ -18,6 +18,7 @@ pub mod modules;
 pub mod provided_hosts;
 pub mod rules;
 pub mod session_manager;
+mod settings_file;
 pub mod single_instance;
 pub mod vnc_file;
 

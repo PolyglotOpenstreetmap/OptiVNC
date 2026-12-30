@@ -302,6 +302,8 @@ async fn connect_with_retry(
                     "{e}\nIf this is the right server, add: --trust-certificate \"{presented}\""
                 );
             }
+            // It stays refused, and servers lock out who keeps trying.
+            Err(e @ optivnc::error::VncError::AuthFailed(_)) => return Err(e.into()),
             Err(e) => {
                 eprintln!("Connection failed: {e}");
                 last_err = e.into();
@@ -309,4 +311,34 @@ async fn connect_with_retry(
         }
     }
     Err(last_err)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[tokio::test]
+    async fn a_refused_password_is_sent_once() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let logins = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let seen = logins.clone();
+        tokio::spawn(async move {
+            loop {
+                let (mut s, _) = listener.accept().await.unwrap();
+                s.write_all(b"RFB 003.008\n").await.unwrap();
+                s.read_exact(&mut [0; 12]).await.unwrap();
+                s.write_all(&[1, 2]).await.unwrap();
+                assert_eq!(s.read_u8().await.unwrap(), 2);
+                s.write_all(&[0; 16]).await.unwrap();
+                s.read_exact(&mut [0; 16]).await.unwrap();
+                seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                s.write_all(&[0, 0, 0, 1, 0, 0, 0, 2, b'n', b'o']).await.unwrap();
+            }
+        });
+        let result = connect_with_retry("127.0.0.1", port, Some("wrong"), TlsPolicy::Off, 1).await;
+        assert!(result.is_err());
+        assert_eq!(logins.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
 }

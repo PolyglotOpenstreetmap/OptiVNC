@@ -37,8 +37,9 @@ pub fn parse_vnc_file(content: &str) -> Option<VncFileConfig> {
         };
         let (k, v) = (k.trim(), v.trim());
 
-        match k {
-            "Host" => {
+        // TightVNC and UltraVNC write the keys in lower case.
+        match k.to_ascii_lowercase().as_str() {
+            "host" => {
                 // The host field may already embed the port: "hostname:5900".
                 // Some exporters emit a bare
                 // trailing colon with no port digits ("192.0.2.1:") to mean
@@ -50,12 +51,12 @@ pub fn parse_vnc_file(content: &str) -> Option<VncFileConfig> {
                     port = p;
                 }
             }
-            "Port" => {
+            "port" => {
                 if let Ok(p) = v.parse::<u16>() {
                     port = p;
                 }
             }
-            "Password" => {
+            "password" => {
                 if !v.is_empty() {
                     password = decrypt_vnc_password(v);
                 }
@@ -76,7 +77,7 @@ pub fn parse_vnc_file(content: &str) -> Option<VncFileConfig> {
 
 /// Split a `Host=` value into host and optional port.
 ///
-/// Handles `name`, `name:port`, a trailing bare colon (`name:`), a bracketed
+/// Handles `name`, `name:port`, `name::port`, a trailing bare colon (`name:`), a bracketed
 /// IPv6 literal with or without port (`[::1]`, `[::1]:5900`), and a bare IPv6
 /// literal (`fe80::1`), whose colons are part of the address — never a port.
 fn split_host_port(v: &str) -> (String, Option<u16>) {
@@ -86,6 +87,13 @@ fn split_host_port(v: &str) -> (String, Option<u16>) {
             return (addr.to_string(), port);
         }
     }
+    if let Some((name, port)) = v.split_once("::") {
+        if !name.is_empty() && v.parse::<std::net::Ipv6Addr>().is_err() {
+            if let Ok(port) = port.parse::<u16>() {
+                return (name.to_string(), Some(port));
+            }
+        }
+    }
     match v.matches(':').count() {
         0 => (v.to_string(), None),
         1 => {
@@ -93,6 +101,17 @@ fn split_host_port(v: &str) -> (String, Option<u16>) {
             (h.to_string(), p.parse::<u16>().ok())
         }
         _ => (v.to_string(), None),
+    }
+}
+
+/// The password for a server opened from a file: the file's, or else the one
+/// `stored` for that server. The format holds only the first 8 bytes of a
+/// password; when that is what the file has, the stored one is meant.
+pub fn password_to_use(file: Option<String>, stored: String) -> String {
+    match file {
+        Some(start) if start.len() == 8 && stored.starts_with(&start) => stored,
+        Some(password) => password,
+        None => stored,
     }
 }
 
@@ -301,6 +320,32 @@ mod tests {
         assert_eq!(split_host_port("10.1.2.3:"), ("10.1.2.3".to_string(), None));
         let cfg = parse_vnc_file("Host=fe80::1\n").unwrap();
         assert_eq!((cfg.host.as_str(), cfg.port), ("fe80::1", 5900));
+    }
+
+    #[test]
+    fn files_of_other_programs_are_read() {
+        let hex = encrypt_vnc_password("hunter2");
+        let tight = format!("[connection]\nhost=box.example.com\nport=5901\npassword={hex}\n");
+        let cfg = parse_vnc_file(&tight).unwrap();
+        assert_eq!((cfg.host.as_str(), cfg.port), ("box.example.com", 5901));
+        assert_eq!(cfg.password.as_deref(), Some("hunter2"));
+        let cfg = parse_vnc_file("Host=box.example.com::5901\n").unwrap();
+        assert_eq!((cfg.host.as_str(), cfg.port), ("box.example.com", 5901));
+        for ipv6 in ["fe80::5901", "::1", "2001:db8::1:5900"] {
+            assert_eq!(split_host_port(ipv6), (ipv6.to_string(), None));
+        }
+    }
+
+    #[test]
+    fn a_cut_password_in_a_file_gives_way_to_the_stored_one() {
+        let long = "correct horse battery";
+        let file = |password| {
+            parse_vnc_file(&write_vnc_file("h", 5900, Some(password))).unwrap().password
+        };
+        assert_eq!(password_to_use(file(long), long.into()), long);
+        assert_eq!(password_to_use(file(long), String::new()), "correct ");
+        assert_eq!(password_to_use(file("changed"), "changed before".into()), "changed");
+        assert_eq!(password_to_use(None, long.into()), long);
     }
 
     #[test]

@@ -51,3 +51,11 @@ passwords; those stay in the system keyring, per address.
 A file that cannot be used is skipped as a whole and the problem is shown
 in the toolbar, with the host it concerns, for example
 `host 3 ("Tower north"): it has no address`.
+
+## When the saved list is damaged
+
+Your own servers are kept in `app.ron` in the same folder. OptiVNC keeps the
+last good copy of it as `app.ron.bak` and puts that back when `app.ron` is
+damaged, for example by a power cut. The damaged file stays there as
+`app.ron.damaged`. When only one server in the list cannot be read, the
+others stay. The toolbar tells you in both cases.

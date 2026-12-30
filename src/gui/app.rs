@@ -514,7 +514,7 @@ impl OptiVncApp {
         // A password supplied in memory by the launch source (.vnc file / CLI)
         // is the device's real credential — used to connect now, and persisted
         // to the keyring on a successful connect like any other working one.
-        let password = cli_password.unwrap_or(keyring_password);
+        let password = crate::vnc_file::password_to_use(cli_password, keyring_password);
 
         let auto_connect = stored_auto_connect || cli_auto_connect;
 
@@ -579,6 +579,21 @@ impl OptiVncApp {
     /// The rules changed (a file was imported).
     pub(crate) fn set_rules(&mut self, rules: &Rules) {
         self.rules = rules.clone();
+    }
+
+    /// Fill in the form from the `.vnc` file at `path`. The password is the
+    /// file's, or the one the keyring holds for that server: never what was
+    /// in the form, which belongs to another one.
+    fn fill_from_vnc_file(&mut self, path: std::path::PathBuf, file: crate::vnc_file::VncFileConfig) {
+        self.s.host = file.host;
+        self.s.port_str = file.port.to_string();
+        let (stored, _ready) = Self::keyring_lookup(&self.s.host, &self.s.port_str);
+        self.s.password = crate::vnc_file::password_to_use(file.password, stored);
+        self.s.selected_connection =
+            self.hosts.find_vnc(&self.s.host, file.port).map(|host| host.nickname.clone());
+        self.s.status = "Loaded .vnc file — click Connect to proceed".into();
+        self.note_vnc_file(&path);
+        self.s.current_vnc_path = Some(path);
     }
 
     /// The form was just filled from the `.vnc` file at `path`. When its
@@ -1124,17 +1139,7 @@ impl OptiVncApp {
                             {
                                 if let Ok(content) = std::fs::read_to_string(&path) {
                                     if let Some(cfg) = crate::vnc_file::parse_vnc_file(&content) {
-                                        self.s.host = cfg.host;
-                                        self.s.port_str = cfg.port.to_string();
-                                        // The file carries the device's real password —
-                                        // use it to connect; it persists on success.
-                                        if let Some(pw) = cfg.password {
-                                            self.s.password = pw;
-                                        }
-                                        self.s.status =
-                                            "Loaded .vnc file — click Connect to proceed".into();
-                                        self.note_vnc_file(&path);
-                                        self.s.current_vnc_path = Some(path);
+                                        self.fill_from_vnc_file(path, cfg);
                                     } else {
                                         self.s.status = "Could not parse .vnc file".into();
                                     }
@@ -2308,13 +2313,9 @@ impl OptiVncApp {
         vnc_file: Option<&std::path::Path>,
     ) -> bool {
         let before = self.sessions.ids();
-        let credential = match password {
-            Some(password) => (password, true),
-            None => {
-                let (saved, ready) = Self::keyring_lookup(host, &port.to_string());
-                (saved, ready || auto_connect)
-            }
-        };
+        let (saved, ready) = Self::keyring_lookup(host, &port.to_string());
+        let ready = ready || auto_connect || password.is_some();
+        let credential = (crate::vnc_file::password_to_use(password, saved), ready);
         self.show_endpoint_with(host, port, credential);
         if let Some(path) = vnc_file {
             self.with_focused(|a| a.note_vnc_file(path));
@@ -2994,6 +2995,24 @@ mod session_tests {
             assert_eq!(*a.s.keys_down.borrow(), vec![0xff54]);
             a.on_playback_event(BridgeEvent::PlaybackStopped);
             assert!(a.s.keys_down.borrow().is_empty());
+        });
+    }
+
+    #[test]
+    fn a_vnc_file_never_gets_the_password_of_the_server_before() {
+        let mut app = app();
+        app.hosts.save_vnc("A", "a.example", 5900);
+        app.with_focused(|a| {
+            a.s.password = "password of a".into();
+            a.s.selected_connection = Some("A".into());
+            for (password, expected) in [(None, ""), (Some("of b"), "of b"), (None, "")] {
+                let text = crate::vnc_file::write_vnc_file("b.optivnc.invalid", 5901, password);
+                let file = crate::vnc_file::parse_vnc_file(&text).unwrap();
+                a.fill_from_vnc_file("b.vnc".into(), file);
+                assert_eq!((a.s.host.as_str(), a.s.port_str.as_str()), ("b.optivnc.invalid", "5901"));
+                assert_eq!(a.s.password, expected);
+                assert_eq!(a.s.selected_connection, None);
+            }
         });
     }
 

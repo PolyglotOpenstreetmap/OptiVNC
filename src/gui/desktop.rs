@@ -30,6 +30,8 @@ pub(super) struct DesktopApp {
     /// What is wrong with the modules file or with what it asks for. Kept
     /// apart from `rules_status`, so that neither replaces the other.
     modules_status: Option<String>,
+    /// Settings or saved servers that could not be read at startup.
+    settings_status: Option<String>,
     /// A validated file waiting for confirmation to replace the current one.
     rules_replace: Option<PathBuf>,
     /// The `sftp://` link the program was started on, opened on the first
@@ -200,6 +202,14 @@ fn shown_status(
     }
 }
 
+/// Both notes, each on a line of its own.
+fn join_notes(one: Option<String>, other: Option<String>) -> Option<String> {
+    match (one, other) {
+        (Some(one), Some(other)) => Some(format!("{one}\n{other}")),
+        (one, other) => one.or(other),
+    }
+}
+
 /// Load the rules; any problem leaves no rules and a message to show.
 fn load_rules(path: Option<&Path>) -> (Rules, Option<(String, bool)>) {
     let Some(path) = path else {
@@ -277,6 +287,7 @@ impl DesktopApp {
         cc: &eframe::CreationContext<'_>,
         launch: Option<Launch>,
         inbox: Option<Inbox>,
+        settings_note: Option<String>,
     ) -> Self {
         if let Some(inbox) = &inbox {
             // A target arrives on another thread: wake the window for it.
@@ -305,6 +316,7 @@ impl DesktopApp {
             // Started for SFTP: leave the VNC host of the last run alone.
             vnc.skip_startup_connect();
         }
+        let vnc_note = vnc.hosts().problem().map(str::to_string);
         let mut app = Self {
             sftp: sftp_ui::Workspace::new(cc.storage),
             vnc,
@@ -317,6 +329,7 @@ impl DesktopApp {
             rules_path,
             rules_status,
             modules_status,
+            settings_status: join_notes(settings_note, vnc_note),
             rules_replace: None,
             pending_sftp,
             inbox,
@@ -567,7 +580,8 @@ impl DesktopApp {
         {
             self.pick_rules();
         }
-        match &shown_status(self.rules_status.as_ref(), self.modules_status.as_deref()) {
+        let problems = join_notes(self.settings_status.clone(), self.modules_status.clone());
+        match &shown_status(self.rules_status.as_ref(), problems.as_deref()) {
             Some((message, true)) => {
                 ui.add(
                     egui::Label::new(RichText::new(message).color(ui.visuals().error_fg_color))
@@ -868,6 +882,10 @@ impl eframe::App for DesktopApp {
     }
 
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
+        // Of the file as it is before this save.
+        if let Some(folder) = super::settings_folder() {
+            crate::settings_file::back_up(&folder);
+        }
         eframe::set_value(storage, BARS_PINNED_KEY, &self.bars_pinned);
         eframe::App::save(&mut self.vnc, storage);
         self.sftp.save(storage);

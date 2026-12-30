@@ -16,6 +16,8 @@ use crate::connections::SavedConnection;
 use crate::rules::{Port, Rules};
 
 pub const HOSTS_KEY: &str = "hosts";
+/// The last stored list that could not be read in full, as it was.
+pub const DAMAGED_KEY: &str = "hosts_damaged";
 /// VNC-only list written by earlier versions and still read by embedders.
 pub const SAVED_CONNECTIONS_KEY: &str = "saved_connections";
 /// SFTP workspace preferences; earlier versions kept profiles there.
@@ -263,6 +265,10 @@ pub struct HostList {
     dirty: bool,
     /// Next id to hand out; never reuses one of this run.
     next_id: u64,
+    /// The stored text, when not all of it could be read.
+    damaged: Option<String>,
+    /// What to tell the user about that.
+    problem: Option<String>,
 }
 
 impl HostList {
@@ -273,6 +279,8 @@ impl HostList {
             hosts: Vec::new(),
             connections: Vec::new(),
             dirty: false,
+            damaged: None,
+            problem: None,
         };
         for host in hosts {
             list.push_host(host);
@@ -296,14 +304,64 @@ impl HostList {
         let sftp = eframe::get_value::<LegacySftpWorkspace>(storage, SFTP_WORKSPACE_KEY)
             .unwrap_or_default()
             .profiles;
+        if let Some(text) = storage.get_string(HOSTS_KEY) {
+            return Self::salvage(text, &saved, &sftp, rules);
+        }
         let mut list = Self::default();
         list.migrate(&saved, &sftp, rules);
         list.dirty = false;
         list
     }
 
+    /// The readable hosts of a stored list, and of the others the VNC
+    /// connections, which are stored a second time as `saved`.
+    fn salvage(
+        text: String,
+        saved: &[SavedConnection],
+        sftp: &[LegacySftpProfile],
+        rules: &Rules,
+    ) -> Self {
+        let entries: Vec<Box<ron::value::RawValue>> = ron::from_str(&text).unwrap_or_default();
+        let hosts: Vec<HostProfile> = entries
+            .iter()
+            .filter_map(|entry| ron::from_str(entry.get_ron()).ok())
+            .collect();
+        let lost = entries.len() - hosts.len();
+        let mut list = Self::from_hosts(hosts);
+        for connection in saved {
+            if list.find_vnc(&connection.host, connection.port).is_none() {
+                let nickname = list.unique_nickname(&connection.nickname);
+                list.push_host(HostProfile::new(nickname, &connection.host, connection.port));
+            }
+        }
+        if entries.is_empty() {
+            list.migrate(&[], sftp, rules);
+        }
+        list.refresh();
+        list.dirty = false;
+        let what = if entries.is_empty() {
+            "The list of saved servers".to_string()
+        } else {
+            format!("{lost} of the {} saved servers", entries.len())
+        };
+        list.problem = Some(format!(
+            "{what} could not be read. Check the list: SFTP accounts and other addresses may be \
+             missing. The old list is kept in the settings file as \"{DAMAGED_KEY}\"."
+        ));
+        list.damaged = Some(text);
+        list
+    }
+
+    /// What the user should know about how the list was loaded.
+    pub fn problem(&self) -> Option<&str> {
+        self.problem.as_deref()
+    }
+
     /// Write the list and the derived `saved_connections`.
     pub fn store(&self, storage: &mut dyn eframe::Storage) {
+        if let Some(text) = &self.damaged {
+            storage.set_string(DAMAGED_KEY, text.clone());
+        }
         eframe::set_value(storage, HOSTS_KEY, &self.hosts);
         eframe::set_value(storage, SAVED_CONNECTIONS_KEY, &self.connections);
     }
@@ -503,6 +561,14 @@ impl HostList {
         let Some(profile) = self.hosts.iter_mut().find(|h| h.id == id) else {
             return Err("That host is no longer in the list.".into());
         };
+        // Its main address, whose port was only a guess: saved from now on.
+        // Earlier versions listed it a second time instead.
+        if profile.main_address().is_vnc(host, vnc_port) {
+            profile.vnc_saved = true;
+            profile.other_addresses.retain(|address| !address.is_vnc(host, vnc_port));
+            self.refresh();
+            return Ok(());
+        }
         // One of its other addresses whose port was only a guess (the
         // former main address of a host created from SFTP): added on
         // purpose now, so it counts as saved.
@@ -629,8 +695,8 @@ impl HostList {
     }
 
     /// Save a VNC endpoint under `nickname`, adding a host or changing an
-    /// existing one's VNC address. An existing host keeps its SFTP port and
-    /// accounts while its host name stays the same. When the host name
+    /// existing one's VNC address. An existing host keeps its SFTP port,
+    /// accounts and other addresses while its host name stays the same. When the host name
     /// changes, they stay with the old host name instead: they move to a new
     /// entry for the old endpoint, whose nickname is returned. That entry
     /// keeps the record's id, so SFTP tabs associated with it still find
@@ -649,8 +715,10 @@ impl HostList {
                     self.refresh();
                     return None;
                 }
-                let has_sftp = existing.sftp_port.is_some() || !existing.accounts.is_empty();
-                if has_sftp && !same_host(&existing.host, host) {
+                let has_more = existing.sftp_port.is_some()
+                    || !existing.accounts.is_empty()
+                    || !existing.other_addresses.is_empty();
+                if has_more && !same_host(&existing.host, host) {
                     let mut old = existing.clone();
                     old.nickname = self.unique_nickname(nickname);
                     old.legacy_nickname = None;
@@ -970,6 +1038,74 @@ remote_dir = "/"
         list.migrate(&saved_list, &[], &Rules::default());
         list.migrate(&saved_list, &[], &Rules::default());
         assert_eq!(list.hosts(), snapshot);
+    }
+
+    #[test]
+    fn one_unreadable_host_does_not_cost_the_others() {
+        let mut list = HostList::default();
+        list.save_vnc("Desk", "desk.example.com", 5900);
+        list.save_vnc("Tower", "tower.example.com", 5907);
+        let account = SftpAccount {
+            username: "u".into(),
+            remote_dir: "/x".into(),
+            local_dir: String::new(),
+        };
+        list.save_sftp(None, "files.example.com", 2222, account, &Rules::default());
+        let mut storage = Memory::default();
+        list.store(&mut storage);
+        assert!(HostList::load(Some(&storage), &Rules::default()).problem().is_none());
+
+        let good = storage.get_string(HOSTS_KEY).unwrap();
+        let bad = good.replace("5907", "59070000");
+        assert_ne!(good, bad);
+        for (text, count) in [(bad.as_str(), 3), (&good[..good.len() / 2], 2)] {
+            storage.set_string(HOSTS_KEY, text.into());
+            let mut loaded = HostList::load(Some(&storage), &Rules::default());
+            assert!(!loaded.take_dirty());
+            assert_eq!(loaded.hosts().len(), count);
+            assert!(loaded.find_vnc("tower.example.com", 5907).is_some());
+            assert!(loaded.problem().unwrap().contains("could not be read"));
+            let sftp = loaded.find_sftp("files.example.com", 2222, &Rules::default());
+            assert_eq!(sftp.is_some(), count == 3);
+            let mut after = Memory::default();
+            loaded.store(&mut after);
+            assert_eq!(after.get_string(DAMAGED_KEY).as_deref(), Some(text));
+        }
+    }
+
+    #[test]
+    fn overwriting_a_host_leaves_no_address_of_the_old_machine() {
+        let mut list = HostList::default();
+        list.save_vnc("Desk", "old.example.com", 5900);
+        let id = list.get("Desk").unwrap().id;
+        list.add_address(id, "10.0.0.1", 5900, None).unwrap();
+        assert_eq!(list.save_vnc("Desk", "new.example.com", 5900).as_deref(), Some("Desk (2)"));
+        assert!(list.get("Desk").unwrap().other_addresses.is_empty());
+        let old = list.get("Desk (2)").unwrap();
+        assert_eq!((old.id, old.host.as_str()), (id, "old.example.com"));
+        assert!(old.vnc_address("10.0.0.1", 5900).is_some());
+    }
+
+    #[test]
+    fn a_guessed_main_address_that_is_added_counts_as_saved() {
+        let mut list = HostList::default();
+        let account = SftpAccount {
+            username: "u".into(),
+            remote_dir: String::new(),
+            local_dir: String::new(),
+        };
+        let id = list.save_sftp(None, "10.1.2.3", 22, account, &Rules::default());
+        assert!(list.find_vnc("10.1.2.3", 5900).is_none());
+        // As an earlier version left it.
+        list.hosts[0].other_addresses.push(HostAddress {
+            host: "10.1.2.3".into(),
+            vnc_port: 5900,
+            sftp_port: None,
+            vnc_guessed: false,
+        });
+        list.add_address(id, "10.1.2.3", 5900, None).unwrap();
+        assert_eq!(list.hosts()[0].addresses().count(), 1);
+        assert_eq!(list.find_vnc("10.1.2.3", 5900).map(|host| host.id), Some(id));
     }
 
     #[test]
