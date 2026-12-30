@@ -3999,7 +3999,6 @@ version = "0.3.0"
 dependencies = [
  "anyhow",
  "base64",
- "bytes",
  "clap",
  "des 0.8.1",
  "eframe",
@@ -4020,7 +4019,6 @@ dependencies = [
  "serde",
  "serde_json",
  "tempfile",
- "thiserror 2.0.18",
  "tokio",
  "toml",
  "toml_edit",

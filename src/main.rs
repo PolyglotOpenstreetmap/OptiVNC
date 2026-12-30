@@ -223,7 +223,6 @@ fn main() -> anyhow::Result<()> {
                 .enable_all()
                 .build()?;
             if let Some(fingerprint) = &cli.trust_certificate {
-                optivnc::keyring_pins::install();
                 optivnc::vnc::vencrypt::pin_certificate(&cli.host, cli.port, fingerprint);
             }
             rt.block_on(run_cli(
