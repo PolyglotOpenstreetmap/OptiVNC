@@ -12,7 +12,7 @@ rand = "0.10"
 russh = "0.66.2"
 russh-sftp = "2"
 tempfile = "3"
-tokio = { version = "1", features = ["fs", "io-util", "macros", "net", "rt", "time"] }
+tokio = { version = "1", features = ["fs", "io-util", "macros", "net", "rt", "sync", "time"] }
 
 [dev-dependencies]
 tokio = { version = "1", features = ["rt-multi-thread", "test-util", "time"] }

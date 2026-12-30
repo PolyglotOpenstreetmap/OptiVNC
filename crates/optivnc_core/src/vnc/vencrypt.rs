@@ -78,7 +78,6 @@ fn set_session_pin(target: &str, pin: Option<(&str, bool)>) {
         };
     }
 }
-const PIN_MISMATCH_MARKER: &str = "certificate does not match the previously pinned certificate";
 
 // VeNCrypt subtype numbers as defined by the protocol (not small integers).
 pub const SUBTYPE_TLS_NONE: u32 = 257;
@@ -272,17 +271,13 @@ pub async fn negotiate(
     let server_name = server_name(host)?;
 
     let tls_stream = connector.connect(server_name, stream).await.map_err(|e| {
-        let msg = e.to_string();
-        let seen = tofu.mismatch.lock().ok().and_then(|mut m| m.take());
-        match seen {
-            Some((stored, presented)) if msg.contains(PIN_MISMATCH_MARKER) => {
-                VncError::CertificateChanged {
-                    target: format!("{host}:{port}"),
-                    stored,
-                    presented,
-                }
-            }
-            _ => VncError::TlsError(format!("TLS handshake failed: {msg}")),
+        match tofu.mismatch.lock().ok().and_then(|mut m| m.take()) {
+            Some((stored, presented)) => VncError::CertificateChanged {
+                target: format!("{host}:{port}"),
+                stored,
+                presented,
+            },
+            None => VncError::TlsError(format!("TLS handshake failed: {e}")),
         }
     })?;
     // Only now has the server proved that the certificate is its own.
@@ -476,10 +471,7 @@ impl ServerCertVerifier for TofuVerifier {
                 if let Ok(mut m) = self.mismatch.lock() {
                     *m = Some((expected, fingerprint));
                 }
-                Err(TlsError::General(format!(
-                    "{PIN_MISMATCH_MARKER} for {}",
-                    self.target
-                )))
+                Err(TlsError::General("not the pinned certificate".into()))
             }
             None => {
                 info!(
