@@ -45,7 +45,8 @@ fn write_whole(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 pub(crate) fn before_save(folder: &Path, storage: &mut dyn eframe::Storage) {
     if back_up(folder) {
         storage.set_string(TO_SET_ASIDE_KEY, "true".into());
-    } else {
+    } else if storage.get_string(TO_SET_ASIDE_KEY).is_some() {
+        // Removing makes eframe write the file, even when nothing was there.
         storage.remove_string(TO_SET_ASIDE_KEY);
     }
 }
@@ -183,7 +184,7 @@ fn set_aside(copy: &Path) -> std::io::Result<PathBuf> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     const OLD: &str = r#"{"hosts": "old"}"#;
@@ -292,8 +293,10 @@ mod tests {
         assert!(!folder.join("app.ron.good-2").exists());
     }
 
+    /// Settings in memory, and how often something was removed from them:
+    /// the window library then writes its file, even if nothing was there.
     #[derive(Default)]
-    struct Memory(HashMap<String, String>);
+    pub(crate) struct Memory(pub(crate) HashMap<String, String>, usize);
 
     impl eframe::Storage for Memory {
         fn get_string(&self, key: &str) -> Option<String> {
@@ -304,8 +307,20 @@ mod tests {
         }
         fn remove_string(&mut self, key: &str) {
             self.0.remove(key);
+            self.1 += 1;
         }
         fn flush(&mut self) {}
+    }
+
+    #[test]
+    fn a_save_without_changes_does_not_write_the_file_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut storage = Memory::default();
+        before_save(dir.path(), &mut storage);
+        assert_eq!(storage.1, 0, "nothing was there to remove");
+        storage.0.insert(TO_SET_ASIDE_KEY.into(), "true".into());
+        before_save(dir.path(), &mut storage);
+        assert!(!storage.0.contains_key(TO_SET_ASIDE_KEY));
     }
 
     /// Closed before the good copy could be renamed: the next start knows.
