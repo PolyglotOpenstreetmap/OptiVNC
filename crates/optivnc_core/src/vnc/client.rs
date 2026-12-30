@@ -1369,6 +1369,8 @@ async fn handle_fb_update(
 mod hostile_tests;
 
 #[cfg(test)]
+// The guard of the pin store, which keeps other tests out until the end.
+#[allow(clippy::await_holding_lock)]
 mod scripted_tests {
     use super::*;
     use std::time::Duration;

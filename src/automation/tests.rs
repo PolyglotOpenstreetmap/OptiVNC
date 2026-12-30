@@ -72,7 +72,7 @@ async fn next(sent: &mut mpsc::UnboundedReceiver<Sent>) -> Sent {
 
 #[tokio::test]
 async fn a_cancelled_combination_leaves_no_key_down() {
-    let (mut session, mut sent) = session().await;
+    let (session, mut sent) = session().await;
     tokio::select! {
         done = session.key_combo(&[keysym::CTRL_L], u32::from('c')) => done.unwrap(),
         first = next(&mut sent) => assert_eq!(first, Sent::Key(keysym::CTRL_L, true)),
@@ -82,7 +82,7 @@ async fn a_cancelled_combination_leaves_no_key_down() {
 
 #[tokio::test]
 async fn a_cancelled_drag_lets_go_where_it_was() {
-    let (mut session, mut sent) = session().await;
+    let (session, mut sent) = session().await;
     tokio::select! {
         done = session.drag(0, 0, 100, 0) => done.unwrap(),
         () = async { while next(&mut sent).await != Sent::Pointer(30, 0, button::LEFT) {} } => {}
