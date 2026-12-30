@@ -1,7 +1,7 @@
 use bytes::{BufMut, BytesMut};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
 use tokio::sync::{Mutex, Notify, OwnedMutexGuard, RwLock};
 use tokio::task::JoinHandle;
@@ -508,7 +508,8 @@ impl VncClient {
                 updates: Arc::clone(&updates_clone),
             };
             if let Err(e) = reader_loop(
-                reader,
+                // Most fields are a few bytes, and each read is a system call.
+                BufReader::with_capacity(64 * 1024, reader),
                 fb_clone,
                 notify_clone,
                 updates_clone,
@@ -1153,7 +1154,7 @@ async fn send_fb_update_request(
 // --- Background reader loop ---
 
 async fn reader_loop(
-    mut reader: VncReader,
+    mut reader: impl AsyncRead + Unpin,
     framebuffer: Arc<RwLock<Framebuffer>>,
     notify: Arc<Notify>,
     updates: Arc<UpdateCounter>,
@@ -1223,7 +1224,7 @@ async fn resize(framebuffer: &RwLock<Framebuffer>, w: u16, h: u16) {
 }
 
 async fn handle_fb_update(
-    reader: &mut VncReader,
+    reader: &mut (impl AsyncRead + Unpin),
     framebuffer: &Arc<RwLock<Framebuffer>>,
     notify: &Arc<Notify>,
     updates: &UpdateCounter,
@@ -1812,6 +1813,56 @@ mod scripted_tests {
         }
         assert!(send.await.unwrap().is_err());
         assert!(read < 40_000, "{read} more bytes");
+    }
+
+    /// Gives what it holds and then nothing more; counts how often it is read.
+    struct Counted {
+        data: std::io::Cursor<Vec<u8>>,
+        reads: Arc<AtomicU64>,
+    }
+
+    impl tokio::io::AsyncRead for Counted {
+        fn poll_read(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+            buf: &mut tokio::io::ReadBuf<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            if self.data.position() == self.data.get_ref().len() as u64 {
+                return std::task::Poll::Pending;
+            }
+            self.reads.fetch_add(1, Ordering::Relaxed);
+            std::pin::Pin::new(&mut self.data).poll_read(cx, buf)
+        }
+    }
+
+    /// Each read is a system call, and an update can have thousands of fields.
+    #[tokio::test]
+    async fn many_small_rectangles_take_few_reads() {
+        const RECTS: u16 = 1000;
+        let mut update = vec![0, 0];
+        update.extend(RECTS.to_be_bytes());
+        for i in 0..RECTS {
+            update.extend([0, (i % 2) as u8, 0, 0, 0, 1, 0, 1, 0, 0, 0, 0]);
+            update.extend([255; 4]);
+        }
+        let reads = Arc::new(AtomicU64::new(0));
+        let from = Counted {
+            data: std::io::Cursor::new(update),
+            reads: Arc::clone(&reads),
+        };
+        let stream = Box::new(tokio::io::join(from, tokio::io::sink())) as BoxedStream;
+        let (r, w) = tokio::io::split(stream);
+        let info = ServerInfo {
+            width: 2,
+            height: 1,
+            name: String::new(),
+            pixel_format: PixelFormat::rgba32(),
+        };
+        let client = VncClient::start(r, w, info, PixelFormat::rgba32(), false);
+        client.wait_for_update_after(0, 5_000).await.unwrap();
+        assert_eq!(client.framebuffer.read().await.get_pixel(1, 0), (255, 255, 255, 255));
+        let reads = reads.load(Ordering::Relaxed);
+        assert!(reads < 10, "{reads} reads");
     }
 
     fn piped() -> (VncClient, tokio::io::DuplexStream) {
