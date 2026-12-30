@@ -223,3 +223,147 @@ fn editing_a_step_keeps_the_steps_inside_it() {
         assert_eq!(steps(&mut r), [outer], "inside a group");
     }
 }
+
+// ── Windows open while the steps change ──────────────────────────────────────
+
+#[test]
+fn the_window_with_the_steps_of_a_step_closes_when_it_is_deleted() {
+    let mut r = rig(vec![MacroStep::Repeat { count: 2, steps: vec![] }, wait(1)]);
+    press_on_row(&mut r, true, "↺ ×2 (0 steps)", "↺");
+    assert!(shown(&r, "loop body"));
+    press_on_row(&mut r, true, "Wait 1 ms", "×");
+    press_on_row(&mut r, true, "↺ ×2 (0 steps)", "×");
+    assert!(!shown(&r, "loop body"));
+}
+
+#[test]
+fn the_edit_dialog_closes_when_a_step_is_deleted() {
+    let mut r = rig(vec![wait(1), wait(2), wait(3)]);
+    select(&mut r, "Wait 3 ms", Modifiers::NONE);
+    press_on_row(&mut r, true, "Wait 2 ms", "✎");
+    press_on_row(&mut r, true, "Wait 1 ms", "×");
+    assert!(!shown(&r, "Apply"), "it would change step 3 now");
+    assert_eq!(steps(&mut r), [wait(2), wait(3)]);
+    // The selection stays on the step it was on.
+    assert_eq!(r.state(|s| s.mac.selected_step), Some(1));
+}
+
+#[test]
+fn a_selection_that_reached_past_the_end_is_forgotten() {
+    let mut r = rig(vec![wait(1), wait(2), wait(3), wait(4)]);
+    select(&mut r, "Wait 4 ms", Modifiers::NONE);
+    select(&mut r, "Wait 2 ms", Modifiers::SHIFT);
+    press_on_row(&mut r, true, "Wait 1 ms", "×");
+    select(&mut r, "Wait 3 ms", Modifiers::SHIFT);
+    press(&mut r, "⊞ Extract to subroutine");
+    press(&mut r, "Create");
+    let call = MacroStep::CallSub { name: "Sub1".into() };
+    assert_eq!(steps(&mut r), [call, wait(4)]);
+}
+
+#[test]
+fn a_step_put_before_a_group_does_not_leave_its_window_on_another_step() {
+    let mut r = rig(vec![wait(1), group("a", vec![]), group("b", vec![])]);
+    select(&mut r, "Wait 1 ms", Modifiers::NONE);
+    press_on_row(&mut r, true, "◆ b", "▶");
+    press_in_panel(&mut r, "➕ Add step");
+    fill(&mut r, "X:", "5");
+    fill(&mut r, "Y:", "6");
+    press(&mut r, "Add");
+    assert!(!shown(&r, "child steps"));
+    assert_eq!(steps(&mut r)[1], MacroStep::Click { x: 5, y: 6 });
+    assert_eq!(r.state(|s| s.mac.selected_step), Some(1));
+}
+
+#[test]
+fn moving_a_step_closes_the_window_and_keeps_the_step_selected() {
+    let mut r = rig(vec![group("a", vec![]), group("b", vec![])]);
+    select(&mut r, "◆ b", Modifiers::NONE);
+    press_on_row(&mut r, true, "◆ b", "▶");
+    press_in_panel(&mut r, "↑");
+    assert!(!shown(&r, "child steps"));
+    assert_eq!(steps(&mut r), [group("b", vec![]), group("a", vec![])]);
+    assert_eq!(r.state(|s| s.mac.selected_step), Some(0));
+}
+
+#[test]
+fn deleting_a_subroutine_closes_the_window_of_another() {
+    let mut r = rig(vec![]);
+    let sub = |name: &str| Sub { name: name.into(), steps: vec![] };
+    r.state(|s| s.mac.subs = vec![sub("first"), sub("second")]);
+    settle(&mut r);
+    press_on_row(&mut r, true, "second", "▶");
+    assert!(shown(&r, "Sub «second»"));
+    press_on_row(&mut r, true, "first", "✕");
+    assert!(!shown(&r, "Sub «"), "{:?}", r.texts);
+}
+
+#[test]
+fn deleting_in_a_group_closes_the_dialog_for_a_step_in_it() {
+    let mut r = rig(vec![group("g", vec![wait(1), wait(2), wait(3)])]);
+    press_on_row(&mut r, true, "◆ g", "▶");
+    press_in_window(&mut r, " 3.   Wait 3 ms");
+    press_on_row(&mut r, false, "Wait 3 ms", "✎");
+    press_on_row(&mut r, false, "Wait 1 ms", "×");
+    assert!(!shown(&r, "Apply"));
+    assert_eq!(steps(&mut r), [group("g", vec![wait(2), wait(3)])]);
+    assert_eq!(r.state(|s| s.mac.branch_sel), Some(1), "still on the same step");
+}
+
+#[test]
+fn a_dialog_for_a_step_in_a_group_does_not_follow_to_another_group() {
+    let mut r = rig(vec![group("a", vec![]), group("b", vec![])]);
+    press_on_row(&mut r, true, "◆ a", "▶");
+    press_in_window(&mut r, "➕ Add step");
+    press_on_row(&mut r, true, "◆ b", "▶");
+    assert!(!shown(&r, "Add Step"));
+}
+
+#[test]
+fn changing_a_group_into_another_step_closes_its_window() {
+    let mut r = rig(vec![group("a", vec![])]);
+    press_on_row(&mut r, true, "◆ a", "▶");
+    press_on_row(&mut r, true, "◆ a", "✎");
+    press(&mut r, "Group");
+    press(&mut r, "Type text");
+    press(&mut r, "Apply");
+    assert!(matches!(steps(&mut r)[0], MacroStep::TypeText { .. }));
+    assert!(!shown(&r, "child steps"));
+}
+
+#[test]
+fn a_step_in_a_branch_that_the_flow_panel_takes_away_is_no_longer_edited() {
+    let label = MacroStep::Label { name: "top".into() };
+    let mut check = compound_steps().remove(2);
+    let jump = MacroStep::JumpTo { label: "top".into() };
+    BranchCtx::IfPass(0).set_steps(std::slice::from_mut(&mut check), &mut [], vec![wait(1), jump]);
+    let mut r = rig(vec![label, check]);
+    press(&mut r, "⬡ Flow");
+    press_in_panel(&mut r, "? Pixel (1,2)");
+    let pass = places(&r, "✎ Edit", |_| true)[0];
+    r.click(pass, 0.0);
+    settle(&mut r);
+    press_in_window(&mut r, " 2.   → :top");
+    press_on_row(&mut r, false, "→ :top", "✎");
+    // Pass goes to the next step now, not to the label.
+    press_in_panel(&mut r, "top");
+    press_in_panel(&mut r, "— next step —");
+    assert!(!shown(&r, "Apply"));
+    assert_eq!(r.state(|s| s.mac.branch_sel), None);
+    assert_eq!(BranchCtx::IfPass(1).get_steps(&steps(&mut r), &[]), [wait(1)]);
+}
+
+#[test]
+fn loading_a_macro_closes_the_windows_of_the_last_one() {
+    let folder = tempfile::tempdir().unwrap();
+    let file = folder.path().join("short.json");
+    std::fs::write(&file, r#"{"name": "short", "steps": []}"#).unwrap();
+    let mut r = rig(vec![wait(1), group("g", vec![])]);
+    choose(&mut r, "💾 Save", &folder.path().join("long.json"));
+    select(&mut r, "Wait 1 ms", Modifiers::NONE);
+    press_on_row(&mut r, true, "◆ g", "▶");
+    choose(&mut r, "📂 Load", &file);
+    assert_eq!(steps(&mut r), []);
+    assert!(!shown(&r, "child steps"));
+    assert_eq!(r.state(|s| s.mac.selected_step), None);
+}
