@@ -264,6 +264,13 @@ impl StepDraft {
                 d.timeout_ms = "3000".into();
             }
             10 => d.timeout_ms = "5000".into(),
+            14 => d.tolerance = "10".into(),
+            15 => d.tolerance = "20".into(),
+            20 => {
+                d.tolerance = "10".into();
+                d.match_pct = "0.95".into();
+                d.timeout_ms = "3000".into();
+            }
             21 => d.count = "3".into(),
             _ => {}
         }
@@ -304,8 +311,6 @@ pub(super) struct MacroState {
     // ── Interaction mode ──────────────────────────────────────────────────────
     mode: Mode,
     drag: Option<DragState>,
-    /// Step index the next verify region will be attached to
-    attach_to_step: usize,
     // ── Label dialog ──────────────────────────────────────────────────────────
     pending_region: Option<(u16, u16, u16, u16)>,
     pending_label: String,
@@ -377,7 +382,6 @@ impl Default for MacroState {
             playing_step: None,
             mode: Mode::Normal,
             drag: None,
-            attach_to_step: 0,
             pending_region: None,
             pending_label: String::new(),
             pending_verify_mode: VerifyMode::Color,
@@ -776,7 +780,6 @@ impl OptiVncApp {
                     self.s.mac.mode = if drawing {
                         Mode::Normal
                     } else {
-                        self.s.mac.attach_to_step = self.s.mac.steps.len().saturating_sub(1);
                         Mode::DrawVerify
                     };
                 }
@@ -1712,16 +1715,7 @@ impl OptiVncApp {
                         });
                     }
                     VerifyMode::Image => {
-                        if self.s.mac.pending_ocr_text.is_empty() {
-                            // Re-use pending_ocr_text as a temporary reference_png store
-                            // (it's cleared when the dialog opens)
-                        }
-                        let captured = !self.s.mac.pending_label.starts_with('\x01'); // sentinel trick
-                        // Capture the reference now and show dimensions
-                        let ref_png = capture_region_png(
-                            &self.s.last_frame, self.s.vnc_w, self.s.vnc_h, x, y, w, h,
-                        );
-                        if ref_png.is_empty() {
+                        if self.s.last_frame.is_empty() {
                             ui.colored_label(
                                 egui::Color32::from_rgb(220, 80, 80),
                                 "⚠ No VNC frame available — connect and wait for a frame first.",
@@ -1740,7 +1734,6 @@ impl OptiVncApp {
                             ui.small("Defaults: tolerance = 10, match = 95 % of pixels.");
                             ui.small("Edit the step afterward to fine-tune.");
                         }
-                        let _ = captured; // suppress warning
                     }
                     VerifyMode::Ocr => {
                         if let Some(err) = &self.ocr_load_error.clone() {
@@ -1770,19 +1763,18 @@ impl OptiVncApp {
                                 ui.small("Run  ocrs <path>  in a terminal to test the models directly.");
                             }
 
-                            if !self.s.mac.pending_ocr_text.is_empty() {
-                                ui.add_space(2.0);
-                                ui.label("Expected text (edit if needed):");
-                                ui.text_edit_multiline(&mut self.s.mac.pending_ocr_text);
-                            } else if self.s.mac.ocr_ran_empty {
-                                ui.add_space(2.0);
+                            ui.add_space(2.0);
+                            ui.label("Expected text (edit if needed):");
+                            ui.text_edit_multiline(&mut self.s.mac.pending_ocr_text);
+                            let no_text = self.s.mac.pending_ocr_text.trim().is_empty();
+                            if no_text && self.s.mac.ocr_ran_empty {
                                 ui.colored_label(
                                     egui::Color32::from_rgb(200, 140, 0),
                                     "⚠ No text found — open the saved PNG to check what the engine sees.",
                                 );
                                 ui.small("Tips: select a larger area, ensure the VNC image is sharp, or zoom in.");
-                            } else {
-                                ui.small("Click \"Scan region text\" to recognize text in this region.");
+                            } else if no_text {
+                                ui.small("Click \"Scan region text\" to recognize text in this region, or type it.");
                             }
                         }
                     }
@@ -1795,15 +1787,15 @@ impl OptiVncApp {
 
                 ui.add_space(6.0);
                 ui.horizontal(|ui| {
-                    let ref_png_for_add = capture_region_png(
-                        &self.s.last_frame, self.s.vnc_w, self.s.vnc_h, x, y, w, h,
-                    );
                     let add_ok = match self.s.mac.pending_verify_mode {
                         VerifyMode::Color => true,
-                        VerifyMode::Image => !ref_png_for_add.is_empty(),
-                        VerifyMode::Ocr   => self.ocr_load_error.is_none(),
+                        VerifyMode::Image => !self.s.last_frame.is_empty(),
+                        VerifyMode::Ocr => {
+                            self.ocr_load_error.is_none()
+                                && !self.s.mac.pending_ocr_text.trim().is_empty()
+                        }
                     };
-                    if add_ok && (ui.button("Add").clicked() || enter) {
+                    if ui.add_enabled(add_ok, egui::Button::new("Add")).clicked() || (add_ok && enter) {
                         match self.s.mac.pending_verify_mode {
                             VerifyMode::Color => {
                                 let (er, eg, eb) = sample_region_color(
@@ -1830,7 +1822,9 @@ impl OptiVncApp {
                                 let lbl = self.s.mac.pending_label.clone();
                                 self.s.mac.steps.push(MacroStep::VerifyRegionImage {
                                     x, y, w, h,
-                                    reference_png: ref_png_for_add,
+                                    reference_png: capture_region_png(
+                                        &self.s.last_frame, self.s.vnc_w, self.s.vnc_h, x, y, w, h,
+                                    ),
                                     tolerance: 10,
                                     match_pct: 0.95,
                                     timeout_ms: 3_000,
@@ -1958,13 +1952,26 @@ impl OptiVncApp {
                     .get(self.s.mac.step_draft.type_idx)
                     .copied()
                     .unwrap_or("?");
+                let draft = &mut self.s.mac.step_draft;
+                let old_type = draft.type_idx;
                 egui::ComboBox::from_label("Type")
                     .selected_text(type_name)
                     .show_ui(ui, |ui| {
                         for (i, &name) in STEP_TYPE_NAMES.iter().enumerate() {
-                            ui.selectable_value(&mut self.s.mac.step_draft.type_idx, i, name);
+                            ui.selectable_value(&mut draft.type_idx, i, name);
                         }
                     });
+                if draft.type_idx != old_type {
+                    // The usual values of the new type, at the same place.
+                    let old = std::mem::take(draft);
+                    *draft = StepDraft {
+                        x: old.x,
+                        y: old.y,
+                        w: old.w,
+                        h: old.h,
+                        ..StepDraft::for_type(old.type_idx)
+                    };
+                }
                 ui.add_space(6.0);
 
                 // ── Type-specific fields ──────────────────────────────────────
@@ -2346,10 +2353,15 @@ impl OptiVncApp {
                         }
                     });
 
+                let draft = &self.s.mac.step_draft;
+                let no_text = matches!(draft.type_idx, 10 | 16) && draft.expected_text.trim().is_empty();
+                if no_text {
+                    ui.weak("Type the text to look for.");
+                }
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
                     let btn_label = if self.s.mac.edit_target.is_some() { "Apply" } else { "Add" };
-                    if ui.button(btn_label).clicked()
+                    if ui.add_enabled(!no_text, egui::Button::new(btn_label)).clicked()
                         && let Some(step) = draft_to_step(&self.s.mac.step_draft)
                     {
                         self.s.mac.apply_step(step);

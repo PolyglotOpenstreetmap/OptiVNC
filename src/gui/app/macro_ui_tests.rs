@@ -564,3 +564,95 @@ fn a_label_that_is_jumped_to_stays_in_the_main_steps() {
     assert_eq!(steps(&mut r), all);
     assert!(shown(&r, "label again"), "{:?}", r.texts);
 }
+
+// ── The dialogs for a step ───────────────────────────────────────────────────
+
+#[test]
+fn a_text_check_needs_a_text() {
+    let mut r = rig(vec![]);
+    r.state(|s| {
+        s.mac.pending_region = Some((1, 2, 30, 40));
+        s.mac.pending_verify_mode = VerifyMode::Ocr;
+        s.mac.pending_ocr_text = " \n".into();
+    });
+    settle(&mut r);
+    press(&mut r, "Add");
+    assert_eq!(steps(&mut r), []);
+    r.state(|s| s.mac.pending_ocr_text = "Ready".into());
+    settle(&mut r);
+    press(&mut r, "Add");
+    assert!(matches!(&steps(&mut r)[..],
+        [MacroStep::VerifyRegionOcr { expected_text, .. }] if expected_text == "Ready"));
+}
+
+#[test]
+fn a_text_check_from_the_step_dialog_needs_a_text_too() {
+    for type_idx in [10, 16] {
+        let mut r = rig(vec![]);
+        press(&mut r, "➕ Add step");
+        r.state(|s| {
+            let d = &mut s.mac.step_draft;
+            *d = StepDraft::for_type(type_idx);
+            for field in [&mut d.x, &mut d.y, &mut d.w, &mut d.h] {
+                *field = "9".into();
+            }
+            d.expected_text = "  ".into();
+        });
+        settle(&mut r);
+        press(&mut r, "Add");
+        assert_eq!(steps(&mut r), []);
+        r.state(|s| s.mac.step_draft.expected_text = "Ready".into());
+        settle(&mut r);
+        press(&mut r, "Add");
+        assert_eq!(steps(&mut r).len(), 1);
+    }
+}
+
+#[test]
+fn choosing_a_type_of_step_fills_in_its_usual_values() {
+    let mut r = rig(vec![]);
+    press(&mut r, "➕ Add step");
+    fill(&mut r, "X:", "5");
+    fill(&mut r, "Y:", "6");
+    press(&mut r, "Click");
+    press(&mut r, "Wait for pixel");
+    press(&mut r, "Add");
+    let steps = steps(&mut r);
+    let expected = (5, 6, 10, 5000);
+    assert!(
+        matches!(steps[..], [MacroStep::WaitForPixel { x, y, tolerance, timeout_ms, .. }]
+            if (x, y, tolerance, timeout_ms) == expected),
+        "{steps:?}"
+    );
+}
+
+#[test]
+fn an_image_check_has_usual_values_as_well() {
+    let mut draft = StepDraft::for_type(20);
+    for field in [&mut draft.x, &mut draft.y, &mut draft.w, &mut draft.h] {
+        *field = "9".into();
+    }
+    let step = draft_to_step(&draft);
+    assert!(
+        matches!(step, Some(MacroStep::VerifyRegionImage { tolerance: 10, timeout_ms: 3000, .. })),
+        "{step:?}"
+    );
+}
+
+#[test]
+fn an_image_check_keeps_the_picture_of_its_area() {
+    let mut r = rig(vec![]);
+    r.state(|s| {
+        s.mac.pending_region = Some((1, 2, 30, 40));
+        s.mac.pending_verify_mode = VerifyMode::Image;
+    });
+    settle(&mut r);
+    press(&mut r, "Add");
+    let steps = steps(&mut r);
+    let [MacroStep::VerifyRegionImage { reference_png, .. }] = &steps[..] else {
+        panic!("{steps:?}");
+    };
+    let png = base64::engine::general_purpose::STANDARD.decode(reference_png).unwrap();
+    let picture = image::load_from_memory(&png).unwrap();
+    assert_eq!((picture.width(), picture.height()), (30, 40));
+}
