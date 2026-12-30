@@ -317,7 +317,9 @@ async fn bridge_loop(mut cmd_rx: mpsc::Receiver<VncCommand>, event_tx: EventTx) 
         if let Some(c) = &client {
             if !c.is_connected() {
                 // Reader task exited — the TCP connection is broken.
-                warn!("VNC reader task exited; treating connection as lost");
+                let reason = c.lost_reason();
+                warn!("Connection lost: {reason}");
+                let _ = event_tx.send(BridgeEvent::Error(format!("Connection lost: {reason}")));
                 let _ = event_tx.send(BridgeEvent::Disconnected);
                 client = None;
             } else if let Err(e) = maybe_request(c, &mut awaiting, &mut last_sent).await {

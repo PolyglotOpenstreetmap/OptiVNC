@@ -179,6 +179,12 @@ impl VncSession {
         self.attempt_seq
     }
 
+    /// The status line of a connection.
+    fn connected_status(&self) -> String {
+        let (lock, note) = if self.encrypted { ("🔒", "") } else { ("🔓", "  not encrypted") };
+        format!("{lock} Connected — {}  ({}×{}){note}", self.vnc_name, self.vnc_w, self.vnc_h)
+    }
+
     /// The port in the form; an empty field stands for the usual one.
     fn form_port(&self) -> Option<u16> {
         match self.port_str.trim() {
@@ -878,11 +884,7 @@ impl OptiVncApp {
                     }
                     self.s.vnc_name = name.clone();
                     self.s.conn = ConnState::Connected;
-                    self.s.status = format!(
-                        "{} Connected — {name}  ({width}×{height}){}",
-                        if encrypted { "🔒" } else { "🔓" },
-                        if encrypted { "" } else { "  not encrypted" }
-                    );
+                    self.s.status = self.s.connected_status();
 
                     // Offer to save this connection: either it's brand new, or it's
                     // an existing saved connection we just connected to using a
@@ -952,8 +954,12 @@ impl OptiVncApp {
         let img =
             egui::ColorImage::from_rgba_unmultiplied([width as usize, height as usize], &data);
         // The remote screen can change size at any time.
+        let shows_size = self.s.status == self.s.connected_status();
         self.s.vnc_w = width;
         self.s.vnc_h = height;
+        if shows_size {
+            self.s.status = self.s.connected_status();
+        }
         self.s.last_frame = data;
         self.s.texture = Some(ctx.load_texture("vnc-fb", img, TextureOptions::LINEAR));
     }
@@ -1512,7 +1518,10 @@ impl OptiVncApp {
                     .iter()
                     .filter(|event| match event {
                         egui::Event::Key { pressed, repeat, .. } => *pressed && !*repeat,
-                        egui::Event::Copy | egui::Event::Cut | egui::Event::Paste(_) => true,
+                        egui::Event::Copy
+                        | egui::Event::Cut
+                        | egui::Event::Paste(_)
+                        | egui::Event::PasteImage(_) => true,
                         _ => false,
                     })
                     .count();
@@ -2182,7 +2191,7 @@ impl OptiVncApp {
                 // own copy/paste — the same action as its right-click menu.
                 egui::Event::Copy => self.send_ctrl_combo(keysym::from_char('c')),
                 egui::Event::Cut => self.send_ctrl_combo(keysym::from_char('x')),
-                egui::Event::Paste(_) => self.send_ctrl_combo(keysym::from_char('v')),
+                egui::Event::Paste(_) | egui::Event::PasteImage(_) => self.send_ctrl_combo(keysym::from_char('v')),
 
                 _ => {}
             }

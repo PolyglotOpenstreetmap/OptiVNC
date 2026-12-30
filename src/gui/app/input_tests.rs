@@ -610,3 +610,29 @@ fn an_empty_picture_is_not_shown() {
     r.frame(vec![]);
     assert_eq!(r.state(|s| (s.vnc_w, s.vnc_h)), (800, 600));
 }
+#[test]
+fn the_status_shows_the_size_the_remote_screen_has_now() {
+    let mut r = Rig::new(true);
+    r.state(|s| s.status = s.connected_status());
+    r.a.1.send(picture(400, 300)).unwrap();
+    r.frame(vec![]);
+    assert!(r.state(|s| s.status.clone()).contains("(400×300)"));
+    // Another message is left alone.
+    r.state(|s| s.status = "Saved".into());
+    r.a.1.send(picture(800, 600)).unwrap();
+    r.frame(vec![]);
+    assert_eq!(r.state(|s| s.status.clone()), "Saved");
+}
+/// What `clipboard_keys` makes of it, and what eframe does with a picture on
+/// the clipboard.
+#[test]
+fn a_paste_without_text_reaches_the_remote() {
+    let picture = std::sync::Arc::new(egui::ColorImage::filled([1, 1], Color32::RED));
+    for paste in [Event::Paste(String::new()), Event::PasteImage(picture)] {
+        let mut r = Rig::new(true);
+        assert_eq!(
+            r.frame(vec![paste]),
+            ["+0xffe3", "+0x76", "-0x76", "-0xffe3"]
+        );
+    }
+}

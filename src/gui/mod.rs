@@ -1,4 +1,5 @@
 pub mod app;
+mod clipboard_keys;
 mod desktop;
 mod host_cards;
 #[cfg(feature = "macros")]
@@ -119,12 +120,16 @@ pub fn run(
             .with_icon(app_icon())
             .with_inner_size([1280.0, 820.0])
             .with_min_inner_size([640.0, 480.0]),
+        clipboard_shortcuts: false, // see `clipboard_keys`
         ..Default::default()
     };
     eframe::run_native(
         APP_ID,
         options,
-        Box::new(move |cc| Ok(Box::new(desktop::DesktopApp::new(cc, launch, inbox, settings_note)))),
+        Box::new(move |cc| {
+            cc.egui_ctx.add_plugin(clipboard_keys::ClipboardKeys::default());
+            Ok(Box::new(desktop::DesktopApp::new(cc, launch, inbox, settings_note)))
+        }),
     )
     .map_err(|e| anyhow::anyhow!("eframe error: {e}"))
 }

@@ -30,6 +30,8 @@ pub struct VncClient {
     reader_task: JoinHandle<()>,
     /// Set to false when the background reader task exits (connection lost).
     reader_alive: Arc<AtomicBool>,
+    /// Why the reader task ended, once it has.
+    reader_error: Arc<std::sync::Mutex<Option<VncError>>>,
     /// Count of completed framebuffer updates; lets a caller wait for an
     /// update newer than a point in time instead of any stored notification.
     updates: Arc<UpdateCounter>,
@@ -481,6 +483,8 @@ impl VncClient {
         let alive_clone = Arc::clone(&reader_alive);
         let server_clip: Arc<std::sync::Mutex<Option<String>>> = Arc::default();
         let clip_clone = Arc::clone(&server_clip);
+        let reader_error: Arc<std::sync::Mutex<Option<VncError>>> = Arc::default();
+        let error_clone = Arc::clone(&reader_error);
 
         let reader_task = tokio::spawn(async move {
             // Runs on every exit path — an error, a decoder panic, or the task
@@ -503,6 +507,8 @@ impl VncClient {
             .await
             {
                 error!("Reader task exited: {e}");
+                // Before `_exit` marks the connection lost.
+                *error_clone.lock().unwrap_or_else(|e| e.into_inner()) = Some(e);
             }
         });
 
@@ -515,6 +521,7 @@ impl VncClient {
             server_info,
             reader_task,
             reader_alive,
+            reader_error,
             updates,
             server_clip,
             encrypted,
@@ -673,6 +680,18 @@ impl VncClient {
     /// Returns `false` once the background reader task has exited (connection broken).
     pub fn is_connected(&self) -> bool {
         self.reader_alive.load(Ordering::Relaxed) && !self.input.broken.load(Ordering::Relaxed)
+    }
+
+    /// Why the connection was lost, for the user. Only means something once
+    /// [`Self::is_connected`] is false.
+    pub fn lost_reason(&self) -> String {
+        match &*self.reader_error.lock().unwrap_or_else(|e| e.into_inner()) {
+            Some(VncError::Io(e)) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
+                "the server closed it".into()
+            }
+            Some(e) => e.to_string(),
+            None => "the server stopped answering".into(),
+        }
     }
 
     #[cfg(test)]

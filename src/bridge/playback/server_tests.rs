@@ -590,3 +590,22 @@ fn a_screenshot_in_a_group_shows_the_screen_now() {
     std::fs::remove_file(&path).unwrap();
     assert_eq!(pixel, [255; 3]);
 }
+
+#[test]
+fn a_server_that_goes_away_is_given_as_the_reason() {
+    let server = Server::start(4, |_| {});
+    let bridge = play(&server, vec![wait(1)], 1.0);
+    assert_eq!(outcome(&bridge), "PlaybackDone");
+    server.hang_up.store(true, Ordering::SeqCst);
+    let end = std::time::Instant::now() + Duration::from_secs(5);
+    let mut events = vec![];
+    while !events.iter().any(|e| e == "Disconnected") {
+        assert!(std::time::Instant::now() < end, "{events:?}");
+        match bridge.try_event() {
+            Some(BridgeEvent::Frame { .. }) => {}
+            Some(event) => events.push(format!("{event:?}")),
+            None => std::thread::sleep(Duration::from_millis(5)),
+        }
+    }
+    assert_eq!(events, [r#"Error("Connection lost: the server closed it")"#, "Disconnected"]);
+}
