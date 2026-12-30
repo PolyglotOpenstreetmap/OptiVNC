@@ -290,13 +290,32 @@ impl Macro {
 
     pub fn save(&self, path: &str) -> anyhow::Result<()> {
         let json = serde_json::to_string_pretty(self)?;
-        crate::settings_file::write_whole(path.as_ref(), json.as_bytes())?;
+        // The file itself is replaced, not a link to it.
+        let path = std::fs::canonicalize(path).unwrap_or_else(|_| path.into());
+        crate::settings_file::write_whole(&path, json.as_bytes())?;
         Ok(())
     }
 
     pub fn load(path: &str) -> anyhow::Result<Self> {
         let json = std::fs::read_to_string(path)?;
         Ok(serde_json::from_str(&json)?)
+    }
+}
+
+#[cfg(all(test, unix))]
+mod save_tests {
+    use super::*;
+
+    #[test]
+    fn saving_through_a_link_changes_the_file_it_leads_to() {
+        let dir = tempfile::tempdir().unwrap();
+        let (file, link) = (dir.path().join("real.json"), dir.path().join("link.json"));
+        Macro::new("old").save(file.to_str().unwrap()).unwrap();
+        std::os::unix::fs::symlink(&file, &link).unwrap();
+        let new = Macro::new("new");
+        new.save(link.to_str().unwrap()).unwrap();
+        assert!(link.is_symlink());
+        assert_eq!(Macro::load(file.to_str().unwrap()).unwrap().name, "new");
     }
 }
 
