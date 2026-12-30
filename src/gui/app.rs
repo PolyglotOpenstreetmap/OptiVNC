@@ -698,6 +698,14 @@ impl OptiVncApp {
         self.s.current_vnc_path = Some(path);
     }
 
+    /// "Open .vnc file…": the user picked `path`.
+    fn open_vnc_file(&mut self, path: std::path::PathBuf) {
+        match crate::vnc_file::read_vnc_file(&path) {
+            Ok(file) => self.fill_from_vnc_file(path, file),
+            Err(error) => self.s.status = error,
+        }
+    }
+
     /// The form was just filled from the `.vnc` file at `path`. When its
     /// name points at a saved host that does not have the file's address
     /// yet, show that host as selected and remember to add the address
@@ -1254,13 +1262,7 @@ impl OptiVncApp {
                                 .add_filter("VNC config", &["vnc"])
                                 .pick_file()
                             {
-                                if let Ok(content) = std::fs::read_to_string(&path) {
-                                    if let Some(cfg) = crate::vnc_file::parse_vnc_file(&content) {
-                                        self.fill_from_vnc_file(path, cfg);
-                                    } else {
-                                        self.s.status = "Could not parse .vnc file".into();
-                                    }
-                                }
+                                self.open_vnc_file(path);
                             }
                         }
 
@@ -2057,13 +2059,16 @@ impl OptiVncApp {
                         };
                         if let Some(path) = path {
                             let port = self.s.port_str.parse().unwrap_or(5900);
-                            let content = vnc_file_content(
-                                &self.s.host,
-                                port,
-                                &self.s.password,
-                                self.vnc_file_password,
-                            );
-                            match std::fs::write(&path, content) {
+                            let password = &self.s.password;
+                            let include = self.vnc_file_password;
+                            let written = if self.s.current_vnc_path.is_some() {
+                                let password = include.then_some(password.as_str());
+                                crate::vnc_file::update_vnc_file(&path, &self.s.host, port, password)
+                            } else {
+                                let content = vnc_file_content(&self.s.host, port, password, include);
+                                std::fs::write(&path, content).map_err(|e| e.to_string())
+                            };
+                            match written {
                                 Ok(()) => {
                                     self.s.status = format!("Saved {}", path.display());
                                     self.s.current_vnc_path = Some(path);

@@ -80,10 +80,7 @@ pub fn launch_for(target: &str) -> Result<Launch, String> {
                 format!("Not a usable vnc:// link: {shown}")
             }),
         _ => {
-            let content = std::fs::read_to_string(target)
-                .map_err(|e| format!("Cannot read {target}: {e}"))?;
-            let cfg = crate::vnc_file::parse_vnc_file(&content)
-                .ok_or_else(|| format!("{target} is not a .vnc file"))?;
+            let cfg = crate::vnc_file::read_vnc_file(std::path::Path::new(target))?;
             Ok(Launch::Vnc(InitialSettings {
                 host: cfg.host,
                 port: cfg.port,
@@ -149,6 +146,17 @@ mod tests {
         for broken in ["sftp://user:secret@:22", "vnc://user:secret@"] {
             let error = launch_for(broken).err().unwrap();
             assert!(!error.contains("secret"), "{error}");
+        }
+    }
+
+    #[test]
+    fn a_vnc_file_with_a_windows_code_page_opens() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("x.vnc");
+        std::fs::write(&path, b"[connection]\r\nhost=a.example\r\ntitle=caf\xe9\r\n").unwrap();
+        match launch_for(path.to_str().unwrap()) {
+            Ok(Launch::Vnc(initial)) => assert_eq!(initial.host, "a.example"),
+            other => panic!("{other:?}"),
         }
     }
 }

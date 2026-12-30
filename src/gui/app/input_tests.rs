@@ -722,3 +722,41 @@ fn a_ticked_auto_connect_works_once_a_connection_has() {
     assert!(next.auto_connect && next.connect_on_first_frame);
     assert_eq!(next.focused_state().unwrap().password, "typed");
 }
+#[test]
+fn a_vnc_file_that_cannot_be_opened_says_why() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut r = Rig::new(false);
+    let mut open = |name: &str| {
+        r.app.with_focused(|a| a.open_vnc_file(dir.path().join(name)));
+        r.frame(vec![]);
+        r.frame(vec![]);
+        r.texts.iter().map(|(text, _)| text.clone()).collect::<Vec<_>>().join("\n")
+    };
+    let shown = open("missing.vnc");
+    assert!(shown.contains("Cannot read") && shown.contains("missing.vnc"), "{shown}");
+    std::fs::write(dir.path().join("list.vnc"), "a shopping list").unwrap();
+    assert!(open("list.vnc").contains("is not a .vnc file"));
+    std::fs::write(dir.path().join("old.vnc"), b"Host=old.example\ntitle=caf\xe9\n").unwrap();
+    assert!(open("old.vnc").contains("old.example"));
+}
+#[test]
+fn updating_the_opened_vnc_file_keeps_its_other_settings() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("x.vnc");
+    std::fs::write(&path, "[connection]\nHost=a.example\n[options]\nview_only=1\n").unwrap();
+    let mut r = Rig::new(false);
+    r.state(|s| {
+        s.password = "pw".into();
+        s.port_str = "5901".into();
+        s.current_vnc_path = Some(path.clone());
+        s.pending_save_connection = Some(SaveConnectionPrompt::New);
+    });
+    r.app.vnc_file_password = false;
+    r.frame(vec![]);
+    r.frame(vec![]);
+    click_text(&mut r, "📄 Update x.vnc");
+    assert_eq!(
+        std::fs::read_to_string(&path).unwrap(),
+        "[connection]\nHost=a.example\nPort=5901\n[options]\nview_only=1\n"
+    );
+}
