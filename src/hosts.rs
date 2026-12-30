@@ -567,7 +567,29 @@ impl HostList {
         // Earlier versions listed it a second time instead.
         if profile.main_address().is_vnc(host, vnc_port) {
             profile.vnc_saved = true;
-            profile.other_addresses.retain(|address| !address.is_vnc(host, vnc_port));
+            let (same, others) = std::mem::take(&mut profile.other_addresses)
+                .into_iter()
+                .partition::<Vec<_>, _>(|address| address.is_vnc(host, vnc_port));
+            profile.other_addresses = others;
+            // An SFTP port of its own is kept: as the main address's when
+            // nothing uses that yet, else beside it, as the saved accounts
+            // belong to the port they were saved with.
+            for port in same.iter().filter_map(|address| address.sftp_port).chain(sftp_port) {
+                if profile.sftp_port.is_none() && profile.accounts.is_empty() {
+                    profile.sftp_port = Some(port);
+                }
+                let known = profile
+                    .addresses()
+                    .any(|address| address.is_vnc(host, vnc_port) && address.sftp_port == Some(port));
+                if !known {
+                    profile.other_addresses.push(HostAddress {
+                        host: host.to_string(),
+                        vnc_port,
+                        sftp_port: Some(port),
+                        vnc_guessed: false,
+                    });
+                }
+            }
             self.refresh();
             return Ok(());
         }
@@ -1457,6 +1479,42 @@ remote_dir = "/"
         // Embedders still see one saved connection per host, its main one.
         assert_eq!(list.saved_connections().len(), 2);
         assert_eq!(list.saved_connections()[0].host, "relay.example.com");
+    }
+
+    #[test]
+    fn saving_the_guessed_main_address_keeps_another_sftp_port() {
+        let rules = Rules::default();
+        let duplicate = |sftp_port| HostAddress {
+            host: "box".into(),
+            vnc_port: 5900,
+            sftp_port,
+            vnc_guessed: false,
+        };
+        // (accounts saved, listed before, supplied) -> main port, others
+        for (account, before, supplied, main, others) in [
+            (true, None, Some(2222), 22, 1),
+            (true, Some(2222), None, 22, 1),
+            (true, Some(2222), Some(2222), 22, 1),
+            (true, None, None, 22, 0),
+            (false, None, Some(2222), 2222, 0),
+        ] {
+            let mut profile = HostProfile::new("Box", "box", 5900);
+            profile.vnc_saved = false;
+            profile.other_addresses.push(duplicate(before));
+            if account {
+                profile.accounts.push(SftpAccount { username: "u".into(), ..Default::default() });
+            }
+            let mut list = HostList::from_hosts(vec![profile]);
+            let id = list.get("Box").unwrap().id;
+            list.add_address(id, "box", 5900, supplied).unwrap();
+            let host = list.get_id(id).unwrap();
+            assert!(host.vnc_saved);
+            assert_eq!(host.effective_sftp_port(&rules), main);
+            assert_eq!(host.other_addresses.len(), others);
+            if before.or(supplied).is_some() {
+                assert!(list.find_sftp("box", 2222, &rules).is_some());
+            }
+        }
     }
 
     #[test]

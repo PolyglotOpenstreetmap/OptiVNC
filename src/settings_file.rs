@@ -61,8 +61,17 @@ pub(crate) fn repair(folder: &Path) -> Option<String> {
             Ok(_) if tries < 5 => std::thread::sleep(Duration::from_millis(100)),
             Ok(bytes) => break bytes,
             Err(error) if error.kind() == ErrorKind::NotFound => return None,
+            Err(_) if tries < 5 => std::thread::sleep(Duration::from_millis(100)),
             Err(error) => {
-                return Some(format!("The settings in {} cannot be read: {error}", path.display()));
+                // Once it can be read again, the empty settings are saved.
+                let note = format!("The settings in {} cannot be read: {error}.", path.display());
+                let copy = folder.join(GOOD_COPY);
+                return Some(match std::fs::read(&copy) {
+                    Ok(bytes) if usable(&bytes) => {
+                        format!("{note} The last good copy is {}.", set_aside(&copy).display())
+                    }
+                    _ => note,
+                });
             }
         }
         tries += 1;
@@ -130,6 +139,24 @@ mod tests {
             assert_eq!(read(folder, DAMAGED).as_deref(), Some(damaged));
         }
         assert_eq!(std::fs::read_dir(folder).unwrap().count(), 3, "no other files left");
+    }
+
+    #[test]
+    fn the_good_copy_is_not_lost_when_the_settings_cannot_be_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path();
+        std::fs::write(folder.join(FILE), OLD).unwrap();
+        back_up(folder);
+        // A folder in its place cannot be read as a file.
+        std::fs::remove_file(folder.join(FILE)).unwrap();
+        std::fs::create_dir(folder.join(FILE)).unwrap();
+        let note = repair(folder).unwrap();
+        assert!(note.contains("cannot be read") && note.contains("good-1"), "{note}");
+        // It can be again: the empty settings are saved, and backed up.
+        std::fs::remove_dir(folder.join(FILE)).unwrap();
+        std::fs::write(folder.join(FILE), "{}").unwrap();
+        back_up(folder);
+        assert_eq!(read(folder, "app.ron.good-1").as_deref(), Some(OLD));
     }
 
     #[test]
