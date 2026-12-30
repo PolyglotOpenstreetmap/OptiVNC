@@ -102,8 +102,11 @@ If a key exists, it is offered to every SFTP server you connect to while
 
 OptiVNC then shows an error and does not connect or start over by itself: a lost
 server identity would make it accept any server. Try again first. If it keeps
-failing, replace only what is unreadable: remove a VNC server from the list,
-use **Forget fingerprint** for an SFTP server, or import an SSH key again.
+failing, replace only what is unreadable: type a password again, tap **Forget
+identity** under the error of a VNC server, use **Forget fingerprint** for an
+SFTP server, or import an SSH key again. After **Forget identity** the next
+connection trusts whatever identity the server presents, so do it only on a
+network you trust; saved servers and passwords are kept.
 Clearing the app's data in the phone's settings deletes everything it saved.
 
 ## Building for Android

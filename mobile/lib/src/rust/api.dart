@@ -183,8 +183,8 @@ sealed class VncFfiError with _$VncFfiError implements FrbException {
   const factory VncFfiError.connectionClosed() = VncFfiError_ConnectionClosed;
 
   /// The pin store (Dart side) could not be read, so the stored pin is
-  /// unknown. The certificate was not judged; do NOT offer to trust or
-  /// replace a pin here. Fix the store and retry.
+  /// unknown. The certificate was not judged, so there is none to trust
+  /// here: retry, or forget the pin after the user confirmed that.
   const factory VncFfiError.pinStoreUnavailable({required String target}) =
       VncFfiError_PinStoreUnavailable;
 

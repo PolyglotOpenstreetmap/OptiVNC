@@ -18,6 +18,9 @@ void main() {
   late List<bool> awake;
   setUpAll(() => OptiVncRust.initMock(api: api));
   setUp(() {
+    api.vncTls.clear();
+    api.forgotten.clear();
+    api.canForget = true;
     savedVncHosts.value = const [];
     awake = mockApp();
     final view =
@@ -91,7 +94,128 @@ void main() {
     expect(find.textContaining('PlatformException'), findsNothing);
     await t.enterText(find.widgetWithText(TextField, 'Host'), 'box');
     await connect(t);
-    expect(find.textContaining('remove the server'), findsOneWidget);
+    // The server is not in the list, so removing it there is no way out.
+    expect(find.textContaining('remove the server'), findsNothing);
+    expect(find.text('Forget identity'), findsOneWidget);
+  });
+
+  testWidgets('an unreadable password does not take the encryption opt-out '
+      'to another server', (t) async {
+    final open = VncHost('open', 5900, requireTls: false);
+    Store({
+      'vnc.hosts': jsonEncode([open]),
+    }).unreadable.add(open.passwordKey);
+    api.vnc = (_, _) async => FakeVnc();
+    await t.pumpWidget(MaterialApp(home: VncConnectPage(onLink: () {})));
+    await t.pumpAndSettle();
+    expect(find.textContaining('the saved password'), findsOneWidget);
+    await t.enterText(find.widgetWithText(TextField, 'Password'), 'typed');
+    await t.enterText(find.widgetWithText(TextField, 'Host'), 'other');
+    final left = password(t);
+    await connect(t);
+    expect((left, api.vncTls.single), ('', TlsMode.require));
+  });
+
+  testWidgets('an unreadable password does not leave the form with the '
+      'server before it', (t) async {
+    final first = VncHost('first', 5900);
+    final open = VncHost('open', 5900, requireTls: false);
+    Store({
+      'vnc.hosts': jsonEncode([first, open]),
+      first.passwordKey: 'secret',
+    }).unreadable.add(open.passwordKey);
+    api.vnc = (_, _) async => FakeVnc();
+    await t.pumpWidget(MaterialApp(home: VncConnectPage(onLink: () {})));
+    await t.pumpAndSettle();
+    expect(password(t), 'secret');
+    final row = find.text('open:5900');
+    await t.ensureVisible(row);
+    await t.tap(row);
+    await t.pumpAndSettle();
+    final remember = t.widget<CheckboxListTile>(find.byType(CheckboxListTile));
+    expect(
+      (password(t), remember.value),
+      ('', false),
+      reason: 'password and Remember password of the first server',
+    );
+    await t.enterText(find.widgetWithText(TextField, 'Password'), 'typed');
+    await t.enterText(find.widgetWithText(TextField, 'Host'), 'first');
+    final left = password(t);
+    await connect(t);
+    expect((left, api.vncTls.single), ('', TlsMode.require));
+  });
+
+  for (final listed in [false, true]) {
+    testWidgets('an unreadable identity can be forgotten, '
+        '${listed ? 'saved' : 'unlisted'} server', (t) async {
+      final box = VncHost('box', 5900);
+      final before = {
+        'vnc.hosts': jsonEncode([if (listed) box]),
+        if (listed) box.passwordKey: 'secret',
+      };
+      final store = Store({...before});
+      api.vnc = (_, _) async =>
+          throw const VncFfiError.pinStoreUnavailable(target: 'box:5900');
+      await t.pumpWidget(MaterialApp(home: VncConnectPage(onLink: () {})));
+      await t.pumpAndSettle();
+      await t.enterText(find.widgetWithText(TextField, 'Host'), 'box');
+      await connect(t);
+      final forget = find.text('Forget identity');
+      expect(forget, findsOneWidget);
+
+      // Only after the user has agreed.
+      await t.tap(forget);
+      // Not pumpAndSettle: the progress bar behind the dialog keeps moving.
+      await t.pump();
+      await t.pump(const Duration(seconds: 1));
+      expect(find.textContaining('box:5900'), findsWidgets);
+      expect(find.textContaining('whatever identity'), findsOneWidget);
+      await t.tap(find.text('Cancel'));
+      await t.pumpAndSettle();
+      expect(api.forgotten, isEmpty);
+      expect(forget, findsOneWidget);
+
+      api.canForget = false;
+      await t.tap(forget);
+      await t.pump();
+      await t.pump(const Duration(seconds: 1));
+      await t.tap(find.widgetWithText(FilledButton, 'Forget identity'));
+      await t.pumpAndSettle();
+      expect(find.textContaining('Could not forget'), findsOneWidget);
+
+      api.canForget = true;
+      await t.tap(forget);
+      await t.pump();
+      await t.pump(const Duration(seconds: 1));
+      await t.tap(find.widgetWithText(FilledButton, 'Forget identity'));
+      await t.pumpAndSettle();
+      expect(api.forgotten, ['box:5900', 'box:5900']);
+      expect(find.textContaining('Could not forget'), findsNothing);
+      expect(forget, findsNothing);
+      expect(store.values, before);
+    });
+  }
+
+  testWidgets('removing a server takes its identity error away', (t) async {
+    Store({
+      'vnc.hosts': jsonEncode([VncHost('box', 5900), VncHost('two', 5900)]),
+    });
+    api.vnc = (_, _) async =>
+        throw const VncFfiError.pinStoreUnavailable(target: 'box:5900');
+    await t.pumpWidget(MaterialApp(home: VncConnectPage(onLink: () {})));
+    await t.pumpAndSettle();
+    await connect(t);
+    final forget = find.text('Forget identity');
+    for (final (server, buttons) in [('two', 1), ('box', 0)]) {
+      final remove = find.byTooltip('Remove $server:5900');
+      await t.ensureVisible(remove);
+      await t.tap(remove);
+      await t.pumpAndSettle();
+      await t.tap(find.text('Remove'));
+      await t.pumpAndSettle();
+      expect(forget, findsNWidgets(buttons), reason: 'after removing $server');
+    }
+    expect(find.textContaining('could not be read'), findsNothing);
   });
 
   testWidgets('the screen stays on after Reconnect', (t) async {

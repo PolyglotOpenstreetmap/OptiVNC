@@ -40,6 +40,9 @@ class _VncConnectPageState extends State<VncConnectPage> {
   bool _hostsRead = false;
   String? _pendingLink;
   String? _error;
+
+  /// The server that [_error] says has an unreadable identity.
+  VncHost? _unreadable;
   String? _message;
 
   @override
@@ -80,11 +83,13 @@ class _VncConnectPageState extends State<VncConnectPage> {
     _password.clear();
     _requireTls = host.requireTls;
     _viewOnly = host.viewOnly;
+    // Before the read, which can fail: _addressEdited relies on it.
+    _filled = host;
+    _rememberPassword = false;
     final password = await _storage.readPassword(host);
     if (!mounted) return;
     _password.text = password ?? '';
     _rememberPassword = password != null;
-    _filled = host;
     setState(() {});
   }
 
@@ -138,6 +143,7 @@ class _VncConnectPageState extends State<VncConnectPage> {
       _viewOnly = false;
       _rememberPassword = false;
       _error = null;
+      _unreadable = null;
       _message = 'Check the server from the link, then tap Connect.';
     });
     if (!(ModalRoute.of(context)?.isCurrent ?? true)) {
@@ -154,7 +160,10 @@ class _VncConnectPageState extends State<VncConnectPage> {
   Future<void> _connectSaved(VncHost host) async {
     if (_busy) return;
     // Nothing else may use the form until the connection has started.
-    setState(() => _busy = true);
+    setState(() {
+      _busy = true;
+      _unreadable = null;
+    });
     try {
       await _fill(host);
     } catch (error) {
@@ -187,6 +196,7 @@ class _VncConnectPageState extends State<VncConnectPage> {
 
   Future<void> _connect() async {
     if (_busy) return;
+    _unreadable = null;
     final form = _readForm();
     if (form == null) {
       setState(() => _error = 'Enter a host and a port from 1 to 65535.');
@@ -242,6 +252,7 @@ class _VncConnectPageState extends State<VncConnectPage> {
         if (_pendingLink != null) again = false;
       } catch (error) {
         _error = describeVncError(error, requireTls: host.requireTls);
+        if (error is VncFfiError_PinStoreUnavailable) _unreadable = host;
       }
     }
     await _finish();
@@ -350,13 +361,56 @@ class _VncConnectPageState extends State<VncConnectPage> {
         throw StateError('The identity is still stored.');
       }
       await _storage.writeHosts(hosts);
-      if (mounted) setState(() => savedVncHosts.value = hosts);
+      if (!mounted) return;
+      setState(() {
+        savedVncHosts.value = hosts;
+        if (_unreadable?.sameServer(host) ?? false) {
+          _unreadable = null;
+          _error = null;
+        }
+      });
     } catch (_) {
-      if (mounted)
-        setState(
-          () => _error = 'Could not remove this server completely. Try again.',
-        );
+      if (!mounted) return;
+      setState(() {
+        _unreadable = null;
+        _error = 'Could not remove this server completely. Try again.';
+      });
     }
+  }
+
+  /// The way out when the identity of [host], which need not be in the list,
+  /// stays unreadable.
+  Future<void> _forgetIdentity(VncHost host) async {
+    // A link has to wait until the user has decided.
+    setState(() => _busy = true);
+    final confirmed = await _confirm(
+      'Forget the identity of ${host.address}?',
+      'The next connection then trusts whatever identity the server presents, '
+          'so OptiVNC cannot tell you if it has changed or if someone is '
+          'intercepting the connection. Do this only on a network you trust. '
+          'Saved servers and passwords are kept.',
+      'Forget identity',
+    );
+    if (confirmed) {
+      var forgotten = false;
+      try {
+        forgotten = await forgetCertificate(host: host.host, port: host.port);
+      } catch (_) {
+        // Reported below.
+      }
+      if (forgotten) {
+        _unreadable = null;
+        _error = null;
+        _message =
+            'The identity of ${host.address} is forgotten. The next '
+            'connection trusts it anew.';
+      } else {
+        _error =
+            'Could not forget the identity of ${host.address}. It may still '
+            'be stored. Try again.';
+      }
+    }
+    await _finish();
   }
 
   Future<bool> _confirm(
@@ -400,6 +454,7 @@ class _VncConnectPageState extends State<VncConnectPage> {
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     final status = _error ?? _message;
+    final unreadable = _unreadable;
     return Scaffold(
       appBar: AppBar(
         title: const Text('OptiVNC'),
@@ -430,7 +485,21 @@ class _VncConnectPageState extends State<VncConnectPage> {
                               : theme.colorScheme.errorContainer,
                           child: Padding(
                             padding: const EdgeInsets.all(12),
-                            child: SelectableText(status),
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                SelectableText(status),
+                                if (unreadable != null)
+                                  TextButton(
+                                    onPressed: _busy
+                                        ? null
+                                        : () => unawaited(
+                                            _forgetIdentity(unreadable),
+                                          ),
+                                    child: const Text('Forget identity'),
+                                  ),
+                              ],
+                            ),
                           ),
                         ),
                       ),
@@ -624,9 +693,9 @@ String describeVncError(Object? error, {bool requireTls = false}) {
     VncFfiError_InvalidArgument(:final message) => message,
     VncFfiError_CertificateChanged() => 'The server identity changed.',
     VncFfiError_PinStoreUnavailable() =>
-      'The saved certificate could not be read, so the server was not '
-          'trusted. Try again. If it keeps failing, remove the server from the '
-          'list and connect again; its identity is then trusted anew.',
+      'The saved identity of this server could not be read, so the server was '
+          'not trusted. Try again. If it keeps failing, use Forget identity '
+          'and connect again; its identity is then trusted anew.',
     VncFfiError_ConnectionClosed() ||
     VncFfiError_SessionClosed() ||
     null => 'The connection was closed.',

@@ -93,6 +93,13 @@ class FakeApi implements OptiVncRustApi {
   Future<SftpSession> Function(String host, String password)? sftp;
   Future<VncSession> Function(String host, String? password)? vnc;
 
+  /// The encryption each VNC connection asked for.
+  final vncTls = <TlsMode>[];
+
+  /// Servers whose certificate was forgotten, and whether that works.
+  final forgotten = <String>[];
+  bool canForget = true;
+
   /// The fingerprint each SFTP connection had to match.
   final sftpPins = <String?>[];
 
@@ -116,7 +123,10 @@ class FakeApi implements OptiVncRustApi {
     String? username,
     String? password,
     required TlsMode tlsPolicy,
-  }) => vnc!(host, password);
+  }) {
+    vncTls.add(tlsPolicy);
+    return vnc!(host, password);
+  }
 
   @override
   Future<SshKeyPair> crateApiSftpReadSshKey({
@@ -145,7 +155,10 @@ class FakeApi implements OptiVncRustApi {
   Future<bool> crateApiForgetCertificate({
     required String host,
     required int port,
-  }) async => true;
+  }) async {
+    forgotten.add('$host:$port');
+    return canForget;
+  }
 
   @override
   dynamic noSuchMethod(Invocation i) =>
