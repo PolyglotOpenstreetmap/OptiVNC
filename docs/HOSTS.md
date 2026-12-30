@@ -57,5 +57,6 @@ in the toolbar, with the host it concerns, for example
 Your own servers are kept in `app.ron` in the same folder. OptiVNC keeps the
 last good copy of it as `app.ron.bak` and puts that back when `app.ron` is
 damaged, for example by a power cut. The damaged file stays there as
-`app.ron.damaged`. When only one server in the list cannot be read, the
+`app.ron.damaged`. A good copy that cannot be read or put back is kept as
+`app.ron.good-1` (or a higher number). When only one server in the list cannot be read, the
 others stay. The toolbar tells you in both cases.

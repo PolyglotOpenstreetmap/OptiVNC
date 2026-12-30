@@ -884,7 +884,7 @@ impl eframe::App for DesktopApp {
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
         // Of the file as it is before this save.
         if let Some(folder) = super::settings_folder() {
-            crate::settings_file::back_up(&folder);
+            crate::settings_file::before_save(&folder, storage);
         }
         eframe::set_value(storage, BARS_PINNED_KEY, &self.bars_pinned);
         eframe::App::save(&mut self.vnc, storage);

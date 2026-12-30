@@ -330,7 +330,13 @@ impl HostList {
         let none_readable = hosts.is_empty();
         let mut list = Self::from_hosts(hosts);
         for connection in saved {
-            if list.find_vnc(&connection.host, connection.port).is_none() {
+            // By nickname too: one server can be saved under two.
+            let present = list.hosts.iter().any(|host| {
+                host.nickname == connection.nickname
+                    && same_host(&host.host, &connection.host)
+                    && host.vnc_port == connection.port
+            });
+            if !present {
                 let nickname = list.unique_nickname(&connection.nickname);
                 list.push_host(HostProfile::new(nickname, &connection.host, connection.port));
             }
@@ -1094,6 +1100,25 @@ remote_dir = "/"
             let mut after = Memory::default();
             loaded.store(&mut after);
             assert_eq!(after.get_string(DAMAGED_KEY).as_deref(), Some(text));
+        }
+    }
+
+    #[test]
+    fn a_server_saved_under_two_names_comes_back_under_both() {
+        let mut list = HostList::default();
+        list.save_vnc("Office", "box.example.com", 5900);
+        list.save_vnc("Work", "box.example.com", 5900);
+        let mut storage = Memory::default();
+        list.store(&mut storage);
+        let good = storage.get_string(HOSTS_KEY).unwrap();
+        // Neither can be read, or only the second cannot.
+        let second = good.rfind("5900").unwrap();
+        let one = format!("{}59000000{}", &good[..second], &good[second + 4..]);
+        for text in [&good[..good.len() / 3], &one] {
+            storage.set_string(HOSTS_KEY, text.into());
+            let loaded = HostList::load(Some(&storage), &Rules::default());
+            let names: Vec<_> = loaded.hosts().iter().map(|h| h.nickname.as_str()).collect();
+            assert_eq!(names, ["Office", "Work"]);
         }
     }
 
