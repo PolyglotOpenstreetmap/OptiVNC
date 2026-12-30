@@ -289,10 +289,14 @@ class _SftpWorkspaceState extends State<SftpWorkspace> {
       _remoteDirectory = '.';
     });
     _password.clear();
+    // The choice to remember stays in the form for this account only.
+    _filled = endpoint;
     try {
       await _storage.saveLastEndpoint(endpoint);
-      if (_rememberPassword && password.isNotEmpty) {
-        await _storage.savePassword(endpoint, password);
+      if (_rememberPassword) {
+        if (password.isNotEmpty) {
+          await _storage.savePassword(endpoint, password);
+        }
       } else {
         await _storage.forgetPassword(endpoint);
       }
@@ -305,19 +309,19 @@ class _SftpWorkspaceState extends State<SftpWorkspace> {
   Future<void> _disconnect() async {
     final session = _session;
     if (session == null) return;
-    setState(() => _session = null);
+    // All at once: a new connection may be open before this one has closed.
+    setState(() {
+      _session = null;
+      _endpoint = null;
+      _remoteFiles = [];
+      _remoteSelected = null;
+    });
     try {
       await session.disconnect();
     } on SftpFfiError_SessionClosed {
       // Already closed: nothing left to do.
     } finally {
       session.dispose();
-      _update(() {
-        _endpoint = null;
-        _remoteFiles = [];
-        _remoteSelected = null;
-        _rememberPassword = false;
-      });
     }
   }
 
@@ -334,6 +338,17 @@ class _SftpWorkspaceState extends State<SftpWorkspace> {
   }
 
   Future<void> _importKey() async {
+    // The form also offers this when a stored key could not be read.
+    if (await _storage.readKey() != null &&
+        !await _confirm(
+          'Replace the SSH key?',
+          'This phone already has a key that could not be read. Importing '
+              'another one deletes it.',
+          'Replace key',
+        )) {
+      return;
+    }
+    if (!mounted) return;
     final text = await askForPrivateKey(context);
     if (text == null) return;
     SshKeyPair? pair;
@@ -498,12 +513,15 @@ class _SftpWorkspaceState extends State<SftpWorkspace> {
   Future<void> _import() async {
     final directory = _localDirectory!;
     final picks = await openFiles();
-    for (var index = 0; index < picks.length; index++) {
-      _update(() => _activity = 'Importing ${index + 1} of ${picks.length}');
-      await importFile(picks[index], directory);
-    }
     if (picks.isEmpty) return;
-    await _readLocal(directory);
+    try {
+      for (var index = 0; index < picks.length; index++) {
+        _update(() => _activity = 'Importing ${index + 1} of ${picks.length}');
+        await importFile(picks[index], directory);
+      }
+    } finally {
+      await _readLocal(directory);
+    }
     _update(() => _message = 'Imported ${picks.length} file(s).');
   }
 
@@ -1008,7 +1026,11 @@ class _SftpWorkspaceState extends State<SftpWorkspace> {
           ? null
           : () => _run(
               'Opening remote folder',
-              () => _readRemote(p.posix.dirname(_remoteDirectory)),
+              () => _readRemote(
+                p.posix.basename(_remoteDirectory) == '..'
+                    ? p.posix.join(_remoteDirectory, '..')
+                    : p.posix.dirname(_remoteDirectory),
+              ),
             ),
       refresh: () =>
           _run('Reading remote folder', () => _readRemote(_remoteDirectory)),

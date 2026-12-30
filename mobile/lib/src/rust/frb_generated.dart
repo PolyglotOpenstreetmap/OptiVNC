@@ -175,7 +175,7 @@ abstract class OptiVncRustApi extends BaseApi {
     required int steps,
   });
 
-  Future<void> crateApiVncSessionRequestFullRefresh({required VncSession that});
+  Future<int> crateApiVncSessionRequestFullRefresh({required VncSession that});
 
   String crateApiVncSessionServerName({required VncSession that});
 
@@ -943,9 +943,7 @@ class OptiVncRustApiImpl extends OptiVncRustApiImplPlatform
       );
 
   @override
-  Future<void> crateApiVncSessionRequestFullRefresh({
-    required VncSession that,
-  }) {
+  Future<int> crateApiVncSessionRequestFullRefresh({required VncSession that}) {
     return handler.executeNormal(
       NormalTask(
         callFfi: (port_) {
@@ -962,7 +960,7 @@ class OptiVncRustApiImpl extends OptiVncRustApiImplPlatform
           );
         },
         codec: SseCodec(
-          decodeSuccessData: sse_decode_unit,
+          decodeSuccessData: sse_decode_u_32,
           decodeErrorData: sse_decode_vnc_ffi_error,
         ),
         constMeta: kCrateApiVncSessionRequestFullRefreshConstMeta,
@@ -1650,6 +1648,7 @@ class OptiVncRustApiImpl extends OptiVncRustApiImplPlatform
           width: dco_decode_u_32(raw[1]),
           height: dco_decode_u_32(raw[2]),
           rgba: dco_decode_list_prim_u_8_strict(raw[3]),
+          refreshed: dco_decode_u_32(raw[4]),
         );
       case 1:
         return SessionEvent_Clipboard(text: dco_decode_String(raw[1]));
@@ -2021,10 +2020,12 @@ class OptiVncRustApiImpl extends OptiVncRustApiImplPlatform
         var var_width = sse_decode_u_32(deserializer);
         var var_height = sse_decode_u_32(deserializer);
         var var_rgba = sse_decode_list_prim_u_8_strict(deserializer);
+        var var_refreshed = sse_decode_u_32(deserializer);
         return SessionEvent_Frame(
           width: var_width,
           height: var_height,
           rgba: var_rgba,
+          refreshed: var_refreshed,
         );
       case 1:
         var var_text = sse_decode_String(deserializer);
@@ -2473,11 +2474,13 @@ class OptiVncRustApiImpl extends OptiVncRustApiImplPlatform
         width: final width,
         height: final height,
         rgba: final rgba,
+        refreshed: final refreshed,
       ):
         sse_encode_i_32(0, serializer);
         sse_encode_u_32(width, serializer);
         sse_encode_u_32(height, serializer);
         sse_encode_list_prim_u_8_strict(rgba, serializer);
+        sse_encode_u_32(refreshed, serializer);
       case SessionEvent_Clipboard(text: final text):
         sse_encode_i_32(1, serializer);
         sse_encode_String(text, serializer);
@@ -2794,7 +2797,9 @@ class VncSessionImpl extends RustOpaque implements VncSession {
   );
 
   /// Ask the server for a full (non-incremental) refresh.
-  Future<void> requestFullRefresh() =>
+  /// Returns the number of this request: a frame whose `refreshed` is at
+  /// least that shows the screen as it was after the request.
+  Future<int> requestFullRefresh() =>
       OptiVncRust.instance.api.crateApiVncSessionRequestFullRefresh(that: this);
 
   String serverName() =>

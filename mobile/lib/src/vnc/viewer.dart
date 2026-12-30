@@ -77,6 +77,25 @@ class _VncViewerState extends State<VncViewer> with WidgetsBindingObserver {
   Offset _origin = Offset.zero;
   bool _paused = false;
 
+  /// The picture is from before the app went to the background. Nothing is
+  /// sent until a newer one is shown: a tap would hit what is there now.
+  bool _stale = false;
+
+  /// How often the app went to the background.
+  int _pauses = 0;
+
+  /// The full refresh asked for on return, once it has its number, and the
+  /// last one the picture on screen has the whole answer to.
+  int? _awaited;
+  int _refreshed = 0;
+
+  /// Ends the wait before a frame that arrived in the background is shown.
+  Completer<void>? _wake;
+
+  /// The viewer that keeps the screen on. After Reconnect the old one is
+  /// disposed when the new one is already open.
+  static _VncViewerState? _awake;
+
   /// Last pointer position on the remote desktop.
   Offset? _cursor;
   String? _remoteClipboard;
@@ -103,6 +122,7 @@ class _VncViewerState extends State<VncViewer> with WidgetsBindingObserver {
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
+    _awake = this;
     unawaited(AppPlatform.keepScreenOn(true));
     _events = _session.listen().listen(
       _onEvent,
@@ -114,7 +134,8 @@ class _VncViewerState extends State<VncViewer> with WidgetsBindingObserver {
   @override
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
-    unawaited(AppPlatform.keepScreenOn(false));
+    _allowSleep();
+    _wakeUp();
     _longPress?.cancel();
     _input.close();
     unawaited(_events.cancel());
@@ -131,12 +152,44 @@ class _VncViewerState extends State<VncViewer> with WidgetsBindingObserver {
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
+    final wasPaused = _paused;
     _paused =
         state == AppLifecycleState.paused || state == AppLifecycleState.hidden;
-    if (_paused) _cancelGesture();
-    if (state == AppLifecycleState.resumed && _closed == null) {
-      _input.add(_session.requestFullRefresh);
+    if (_paused && !wasPaused) {
+      // Let go of a held button while that can still be sent.
+      _cancelGesture();
+      _pauses++;
+      _awaited = null;
+      setState(() => _stale = true);
     }
+    if (state == AppLifecycleState.resumed) _wakeUp();
+    if (state == AppLifecycleState.resumed && _closed == null) {
+      final pauses = _pauses;
+      _input.add(() async {
+        final number = await _session.requestFullRefresh();
+        if (!mounted || pauses != _pauses) return;
+        _awaited = number;
+        _checkFresh();
+      });
+    }
+  }
+
+  void _checkFresh() {
+    final awaited = _awaited;
+    if (_stale && awaited != null && _refreshed >= awaited) {
+      setState(() => _stale = false);
+    }
+  }
+
+  void _allowSleep() {
+    if (_awake != this) return;
+    _awake = null;
+    unawaited(AppPlatform.keepScreenOn(false));
+  }
+
+  void _wakeUp() {
+    _wake?.complete();
+    _wake = null;
   }
 
   // Session events
@@ -159,7 +212,7 @@ class _VncViewerState extends State<VncViewer> with WidgetsBindingObserver {
     _cancelGesture();
     _input.close();
     _textFocus.unfocus();
-    unawaited(AppPlatform.keepScreenOn(false));
+    _allowSleep();
     setState(() => _closed = reason);
   }
 
@@ -168,7 +221,10 @@ class _VncViewerState extends State<VncViewer> with WidgetsBindingObserver {
       if (_paused) {
         // Nobody is looking: slow the server down, but answer often enough
         // that the session is not taken for dead.
-        await Future<void>.delayed(const Duration(seconds: 5));
+        final wake = _wake = Completer<void>();
+        final timer = Timer(const Duration(seconds: 5), _wakeUp);
+        await wake.future;
+        timer.cancel();
       }
       final buffer = await ui.ImmutableBuffer.fromUint8List(frame.rgba);
       final descriptor = ui.ImageDescriptor.raw(
@@ -188,6 +244,8 @@ class _VncViewerState extends State<VncViewer> with WidgetsBindingObserver {
       }
       _image?.dispose();
       _image = image;
+      _refreshed = frame.refreshed;
+      _checkFresh();
       final size = Size(frame.width.toDouble(), frame.height.toDouble());
       if (size == _desktop) {
         _repaint.value++;
@@ -256,15 +314,17 @@ class _VncViewerState extends State<VncViewer> with WidgetsBindingObserver {
 
   // Input
 
-  /// The only way input reaches the server, so that view only stops it all.
+  /// The only way input reaches the server, so that view only and an old
+  /// picture stop it all.
   /// Completes with whether the event was sent.
   Future<bool> _send(Future<void> Function() event, {bool move = false}) =>
-      _viewOnly ? Future.value(false) : _input.add(event, move: move);
+      _viewOnly || _stale ? Future.value(false) : _input.add(event, move: move);
 
   void _setViewOnly(bool on) {
+    // Let go of a held button while that can still be sent, and do not turn a
+    // finger that came down before the switch into a click after it.
+    _cancelGesture();
     if (on) {
-      // Let go of a held button while that can still be sent.
-      _cancelGesture();
       _screenFocus.requestFocus();
       _resetText();
     }
@@ -328,7 +388,7 @@ class _VncViewerState extends State<VncViewer> with WidgetsBindingObserver {
   }
 
   void _onDown(PointerDownEvent event) {
-    if (_desktop.isEmpty || _closed != null) return;
+    if (_desktop.isEmpty || _stale || _closed != null) return;
     _fingers[event.pointer] = event.localPosition;
     if (_fingers.length == 1) {
       _gesture = _Gesture.one;
@@ -502,13 +562,21 @@ class _VncViewerState extends State<VncViewer> with WidgetsBindingObserver {
           : KeyEventResult.ignored;
     }
     final keyboard = HardwareKeyboard.instance;
+    final typed = event.character ?? '';
+    // AltGr types a character of its own, such as @ on a German keyboard.
+    final special = specialKeysym(event.logicalKey);
+    final altGr =
+        special == null &&
+        keyboard.logicalKeysPressed.contains(LogicalKeyboardKey.altRight) &&
+        !keyboard.isControlPressed &&
+        typed.isNotEmpty &&
+        typed.toLowerCase() != event.logicalKey.keyLabel.toLowerCase();
     final held = {
       ..._modifiers,
       if (keyboard.isControlPressed) Keysym.control,
-      if (keyboard.isAltPressed) Keysym.alt,
+      if (keyboard.isAltPressed && !altGr) Keysym.alt,
       if (keyboard.isMetaPressed) Keysym.meta,
     };
-    final special = specialKeysym(event.logicalKey);
     if (special != null) {
       if (_modifiers.isNotEmpty) setState(_modifiers.clear);
       _key(
@@ -643,6 +711,7 @@ class _VncViewerState extends State<VncViewer> with WidgetsBindingObserver {
                           );
                         },
                       ),
+                      if (_stale && _closed == null) _updatingCard(),
                       if (_closed case final reason?) _closedCard(reason),
                     ],
                   ),
@@ -683,6 +752,17 @@ class _VncViewerState extends State<VncViewer> with WidgetsBindingObserver {
             ),
           ),
         ),
+      ),
+    ),
+  );
+
+  Widget _updatingCard() => const Align(
+    alignment: Alignment.topCenter,
+    child: Card(
+      margin: EdgeInsets.all(12),
+      child: Padding(
+        padding: EdgeInsets.symmetric(horizontal: 16, vertical: 10),
+        child: Text('Updating the picture…'),
       ),
     ),
   );

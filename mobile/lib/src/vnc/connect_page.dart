@@ -37,6 +37,7 @@ class _VncConnectPageState extends State<VncConnectPage> {
   bool _showPassword = false;
   bool _busy = true;
   bool _viewing = false;
+  bool _hostsRead = false;
   String? _pendingLink;
   String? _error;
   String? _message;
@@ -59,6 +60,7 @@ class _VncConnectPageState extends State<VncConnectPage> {
   Future<void> _load() async {
     try {
       final hosts = await _storage.readHosts();
+      _hostsRead = true;
       if (!mounted) return;
       savedVncHosts.value = hosts;
       if (hosts.isNotEmpty) await _fill(hosts.first);
@@ -101,6 +103,11 @@ class _VncConnectPageState extends State<VncConnectPage> {
 
   void _onLink(String link) {
     if (!mounted) return;
+    if (parseVncLink(link) == null) {
+      // Not worth closing a session or leaving a page for.
+      _notify('This VNC link has no usable address.');
+      return;
+    }
     widget.onLink();
     if (_busy) {
       // Taken up when the connection attempt or the open session ends.
@@ -113,10 +120,7 @@ class _VncConnectPageState extends State<VncConnectPage> {
 
   Future<void> _openLink(String link) async {
     final address = parseVncLink(link);
-    if (address == null) {
-      setState(() => _error = 'This VNC link has no usable address.');
-      return;
-    }
+    if (address == null) return; // _onLink reported it.
     final target = VncHost(address.host, address.port ?? 5900);
     final saved = _hosts.where(target.sameServer).firstOrNull;
     if (saved != null) {
@@ -136,7 +140,16 @@ class _VncConnectPageState extends State<VncConnectPage> {
       _error = null;
       _message = 'Check the server from the link, then tap Connect.';
     });
+    if (!(ModalRoute.of(context)?.isCurrent ?? true)) {
+      // The page on top is not closed: it may be at work.
+      _notify('Go back to check the server from the link.');
+    }
   }
+
+  /// Show [message] on whatever page is on top.
+  void _notify(String message) =>
+      ScaffoldMessenger.of(context)
+          .showSnackBar(SnackBar(content: Text(message)));
 
   Future<void> _connectSaved(VncHost host) async {
     if (_busy) return;
@@ -286,10 +299,13 @@ class _VncConnectPageState extends State<VncConnectPage> {
   }
 
   Future<void> _remember(VncHost host, String password, bool remember) async {
-    final hosts = [host, ..._hosts.where((other) => !host.sameServer(other))];
-    if (mounted) setState(() => savedVncHosts.value = hosts);
     _filled = host;
     try {
+      // Never replace a list that could not be read.
+      final known = _hostsRead ? _hosts : await _storage.readHosts();
+      _hostsRead = true;
+      final hosts = [host, ...known.where((other) => !host.sameServer(other))];
+      if (mounted) setState(() => savedVncHosts.value = hosts);
       await _storage.writeHosts(hosts);
       if (remember) {
         await _storage.savePassword(host, password);
@@ -307,6 +323,7 @@ class _VncConnectPageState extends State<VncConnectPage> {
         host.sameServer(other) ? other.withViewOnly(host.viewOnly) : other,
     ];
     savedVncHosts.value = hosts;
+    if (!_hostsRead) return;
     try {
       await _storage.writeHosts(hosts);
     } catch (_) {
@@ -321,6 +338,11 @@ class _VncConnectPageState extends State<VncConnectPage> {
       'Remove',
     );
     if (!confirmed || !mounted) return;
+    if (_filled?.sameServer(host) ?? false) {
+      _filled = null;
+      _password.clear();
+      setState(() => _rememberPassword = false);
+    }
     final hosts = _hosts.where((other) => !host.sameServer(other)).toList();
     try {
       await _storage.forgetPassword(host);

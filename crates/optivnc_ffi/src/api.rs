@@ -131,6 +131,9 @@ pub enum SessionEvent {
         width: u32,
         height: u32,
         rgba: Vec<u8>,
+        /// The last `request_full_refresh` this frame has the whole answer
+        /// to, 0 before the first.
+        refreshed: u32,
     },
     /// The server pushed clipboard text.
     Clipboard { text: String },
@@ -312,8 +315,10 @@ impl VncSession {
     }
 
     /// Ask the server for a full (non-incremental) refresh.
-    pub async fn request_full_refresh(&self) -> Result<(), VncFfiError> {
-        Ok(self.session()?.client.request_update(false).await?)
+    /// Returns the number of this request: a frame whose `refreshed` is at
+    /// least that shows the screen as it was after the request.
+    pub async fn request_full_refresh(&self) -> Result<u32, VncFfiError> {
+        Ok(self.session()?.client.request_refresh().await?)
     }
 
     /// Move the pointer, keeping any buttons currently held.

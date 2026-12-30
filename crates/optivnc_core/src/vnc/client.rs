@@ -56,13 +56,35 @@ struct UpdateCounter {
     count: AtomicU64,
     /// Those that brought pixels, not only a cursor or a size.
     pictures: AtomicU64,
+    refresh: std::sync::Mutex<Refresh>,
     wake: Notify,
 }
 
+/// Requests for the whole screen, numbered from 1.
+#[derive(Default)]
+struct Refresh {
+    requested: u32,
+    /// The last one that was answered in full.
+    done: u32,
+    /// Pixels received since the last request. An update from before it, or
+    /// one with only a size, does not add up to a whole screen.
+    pixels: u64,
+}
+
 impl UpdateCounter {
-    fn bump(&self, picture: bool) {
-        if picture {
+    fn refresh(&self) -> std::sync::MutexGuard<'_, Refresh> {
+        self.refresh.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Count an update that brought `pixels`, on a screen of `screen` pixels.
+    fn bump(&self, pixels: u64, screen: u64) {
+        if pixels > 0 {
             self.pictures.fetch_add(1, Ordering::Release);
+            let mut refresh = self.refresh();
+            refresh.pixels = refresh.pixels.saturating_add(pixels);
+            if refresh.pixels >= screen {
+                refresh.done = refresh.requested;
+            }
         }
         self.count.fetch_add(1, Ordering::Release);
         self.wake.notify_waiters();
@@ -513,6 +535,25 @@ impl VncClient {
             send_fb_update_request(&mut *w, incremental, 0, 0, width, height),
         )
         .await
+    }
+
+    /// Request the whole screen. Returns the number of this request, which
+    /// [`Self::refreshed`] reaches once all of it has arrived.
+    pub async fn request_refresh(&self) -> Result<u32> {
+        let number = {
+            let mut refresh = self.updates.refresh();
+            refresh.requested = refresh.requested.wrapping_add(1);
+            refresh.pixels = 0;
+            refresh.requested
+        };
+        self.request_update(false).await?;
+        Ok(number)
+    }
+
+    /// The last [`Self::request_refresh`] that was answered in full, 0 before
+    /// the first.
+    pub fn refreshed(&self) -> u32 {
+        self.updates.refresh().done
     }
 
     /// Fetch the whole screen and wait until its pixels are here. A server may
@@ -1165,7 +1206,7 @@ async fn handle_fb_update(
     // LastRect pseudo-encoding instead of a rectangle count.
     let unbounded = num_rects == 0xFFFF;
 
-    let mut picture = false;
+    let mut pixels = 0u64;
     let mut i: u32 = 0;
     loop {
         if !unbounded && i >= num_rects as u32 {
@@ -1193,15 +1234,15 @@ async fn handle_fb_update(
             _ => check_dims(w, h, "rectangle")?,
         }
 
-        picture |= w > 0
-            && h > 0
-            && !matches!(
-                encoding,
-                ENCODING_LAST_RECT
-                    | ENCODING_CURSOR
-                    | ENCODING_DESKTOP_SIZE
-                    | ENCODING_EXT_DESKTOP_SIZE
-            );
+        if !matches!(
+            encoding,
+            ENCODING_LAST_RECT
+                | ENCODING_CURSOR
+                | ENCODING_DESKTOP_SIZE
+                | ENCODING_EXT_DESKTOP_SIZE
+        ) {
+            pixels += u64::from(w) * u64::from(h);
+        }
         match encoding {
             ENCODING_LAST_RECT => break,
             ENCODING_RAW => {
@@ -1282,7 +1323,11 @@ async fn handle_fb_update(
         i += 1;
     }
 
-    updates.bump(picture);
+    let screen = {
+        let fb = framebuffer.read().await;
+        u64::from(fb.width) * u64::from(fb.height)
+    };
+    updates.bump(pixels, screen);
     notify.notify_one();
     Ok(())
 }
@@ -1405,6 +1450,41 @@ mod scripted_tests {
             assert_eq!(client.framebuffer.read().await.get_pixel(1, 0), white);
         });
         fetched.unwrap();
+        server.await.unwrap();
+    }
+
+    /// Only a whole screen answers a refresh: not the size, and not an area
+    /// that was still under way when it was asked for.
+    #[tokio::test]
+    async fn a_refresh_is_done_when_the_whole_screen_has_arrived() {
+        let (listener, port) = listen().await;
+        let (go, mut next) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
+        let server = tokio::spawn(async move {
+            let (mut s, _) = offer(&listener, b"RFB 003.008\n", &[1]).await;
+            s.write_u32(0).await.unwrap();
+            server_init(&mut s).await;
+            while let Some(update) = next.recv().await {
+                s.write_all(&update).await.unwrap();
+            }
+        });
+        let client = connect(port, TlsPolicy::Off).await.unwrap();
+        let answer = async |update: Vec<u8>| {
+            let seen = client.update_count();
+            go.send(update).unwrap();
+            client.wait_for_update_after(seen, 5_000).await.unwrap();
+            client.refreshed()
+        };
+        let mut one_pixel = vec![0, 0, 0, 1, 0, 0, 0, 0, 0, 1, 0, 1, 0, 0, 0, 0];
+        one_pixel.extend([9; 4]);
+        assert_eq!(answer(white().to_vec()).await, 0, "nothing was asked for");
+        assert_eq!(client.request_refresh().await.unwrap(), 1);
+        assert_eq!(answer(same_size().to_vec()).await, 0);
+        assert_eq!(answer(one_pixel).await, 0);
+        assert_eq!(answer(white().to_vec()).await, 1);
+        assert_eq!(client.request_refresh().await.unwrap(), 2);
+        assert_eq!(client.refreshed(), 1);
+        assert_eq!(answer(white().to_vec()).await, 2);
+        drop(go);
         server.await.unwrap();
     }
 

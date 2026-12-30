@@ -1,8 +1,9 @@
+use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 
-use tokio::sync::mpsc as async_mpsc;
+use tokio::sync::{Mutex as AsyncMutex, mpsc as async_mpsc, watch};
 
 use crate::ssh::{HashAlg, HostKeyPolicy, PublicKey, SftpConnection, SftpEntry, SshConnectOptions};
 
@@ -70,8 +71,41 @@ impl HostKeyPolicy for VerifyHost {
 pub(super) struct Worker {
     commands: async_mpsc::UnboundedSender<Job>,
     pub(super) events: mpsc::Receiver<Event>,
-    // Dropping the sender resolves the worker's cancellation receiver.
-    _cancel: tokio::sync::oneshot::Sender<()>,
+    // Dropping the sender tells the worker to stop.
+    _cancel: watch::Sender<()>,
+}
+
+/// Remote files that are being written, by server and path. An upload goes on
+/// after Disconnect; a second one into the same file would mix the two.
+static WRITING: Mutex<BTreeSet<(String, String)>> = Mutex::new(BTreeSet::new());
+
+struct Writing((String, String));
+
+impl Writing {
+    /// None while another upload writes that file.
+    fn begin(server: &str, remote: &str) -> Option<Self> {
+        let file = (server.to_string(), remote.to_string());
+        let mut writing = WRITING.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        // Not `then_some`: dropping an unused `Writing` would end the other one.
+        if writing.insert(file.clone()) { Some(Self(file)) } else { None }
+    }
+}
+
+impl Drop for Writing {
+    fn drop(&mut self) {
+        let mut writing = WRITING.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        writing.remove(&self.0);
+    }
+}
+
+/// What an upload needs to know besides its files.
+pub(super) struct Uploads {
+    /// "host:port"
+    pub(super) server: String,
+    /// Held while a file is sent. A cancellation waits for it, so that the
+    /// server is not left with part of a file.
+    pub(super) sending: AsyncMutex<()>,
+    pub(super) canceled: watch::Receiver<()>,
 }
 
 impl Worker {
@@ -86,7 +120,12 @@ impl Worker {
     ) -> Result<Self, String> {
         let (commands, mut jobs) = async_mpsc::unbounded_channel();
         let (out, events) = mpsc::channel();
-        let (cancel, canceled) = tokio::sync::oneshot::channel();
+        let (cancel, mut canceled) = watch::channel(());
+        let uploads = Uploads {
+            server: format!("{}:{port}", host.to_lowercase()),
+            sending: AsyncMutex::new(()),
+            canceled: canceled.clone(),
+        };
         let host_key = Arc::new(VerifyHost {
             expected: expected_key,
             presented: Mutex::new(None),
@@ -116,7 +155,10 @@ impl Worker {
                 runtime.block_on(async {
                     tokio::select! {
                         biased;
-                        _ = canceled => {}
+                        _ = async {
+                            let _ = canceled.changed().await;
+                            let _file_done = uploads.sending.lock().await;
+                        } => {}
                         _ = async {
                             let client = match tokio::time::timeout(
                                 Duration::from_secs(30),
@@ -144,7 +186,7 @@ impl Worker {
                             };
                             emit(Event::Connected);
                             while let Some(job) = jobs.recv().await {
-                                let result = run(&client, job, |done, total| {
+                                let result = run(&client, job, &uploads, |done, total| {
                                     emit(Event::Progress { done, total });
                                 }).await;
                                 emit(Event::Complete(result));
@@ -161,6 +203,12 @@ impl Worker {
         })
     }
 
+    /// Stop, but let the file being uploaded finish. The events end when that
+    /// is done; an error among them is the upload's.
+    pub(super) fn finish(self) -> mpsc::Receiver<Event> {
+        self.events
+    }
+
     pub(super) fn send(&self, job: Job) -> bool {
         self.commands.send(job).is_ok()
     }
@@ -171,7 +219,7 @@ impl Worker {
     pub(super) fn fake() -> (Self, mpsc::Sender<Event>, async_mpsc::UnboundedReceiver<Job>) {
         let (commands, jobs) = async_mpsc::unbounded_channel();
         let (events_tx, events) = mpsc::channel();
-        let (cancel, _) = tokio::sync::oneshot::channel();
+        let (cancel, _) = watch::channel(());
         let worker = Self {
             commands,
             events,
@@ -181,9 +229,10 @@ impl Worker {
     }
 }
 
-async fn run(
+pub(super) async fn run(
     client: &SftpConnection,
     job: Job,
+    uploads: &Uploads,
     progress: impl Fn(usize, usize),
 ) -> Result<Output, String> {
     let output = match job {
@@ -198,6 +247,13 @@ async fn run(
             let total = files.len();
             progress(0, total);
             for (index, (local, remote, replace)) in files.into_iter().enumerate() {
+                let _sending = uploads.sending.lock().await;
+                if uploads.canceled.has_changed().is_err() {
+                    return Ok(Output::Change("Disconnected.".into()));
+                }
+                let _writing = Writing::begin(&uploads.server, &remote).ok_or_else(|| {
+                    format!("{remote} is still being uploaded by another connection. Try again when that is done.")
+                })?;
                 if replace {
                     client.files().upload_file(&local, &remote).await?;
                 } else {

@@ -89,6 +89,7 @@ void main() {
         width: 400,
         height: 274,
         rgba: Uint8List(400 * 274 * 4),
+        refreshed: 0,
       ),
     );
     // Decoding needs real time; what follows it runs on the test's clock.

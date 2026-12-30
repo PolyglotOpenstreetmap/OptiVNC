@@ -216,7 +216,7 @@ async fn pump_sends_first_frame_then_one_per_ack_and_closes_on_eof() {
     let session = Arc::new(s);
     let ack = Arc::new(Notify::new());
     let (tx, mut rx) = mpsc::unbounded_channel();
-    let task = tokio::spawn(pump::run(session, ack.clone(), move |ev| {
+    let task = tokio::spawn(pump::run(session.clone(), ack.clone(), move |ev| {
         tx.send(ev).is_ok()
     }));
 
@@ -225,8 +225,10 @@ async fn pump_sends_first_frame_then_one_per_ack_and_closes_on_eof() {
             width,
             height,
             rgba,
+            refreshed,
         } => {
             assert_eq!((width, height), (4, 3));
+            assert_eq!(refreshed, 0);
             assert_eq!(rgba.len(), 4 * 3 * 4);
         }
         _ => panic!("expected the initial frame"),
@@ -239,11 +241,21 @@ async fn pump_sends_first_frame_then_one_per_ack_and_closes_on_eof() {
     assert_eq!((req[0], req[1]), (3, 1));
     assert!(rx.try_recv().is_err());
 
-    // An update arrives (zero rectangles still counts as a completed update).
+    // An update arrives (zero rectangles still counts as a completed update),
+    // but it does not answer the request for the whole screen.
+    assert_eq!(session.client.request_refresh().await.unwrap(), 1);
     peer.write_all(&[0, 0, 0, 0]).await.unwrap();
     assert!(matches!(
         rx.recv().await.unwrap(),
-        SessionEvent::Frame { .. }
+        SessionEvent::Frame { refreshed: 0, .. }
+    ));
+    ack.notify_one();
+    let mut whole = vec![0, 0, 0, 1, 0, 0, 0, 0, 0, 4, 0, 3, 0, 0, 0, 0];
+    whole.extend([7; 4 * 3 * 4]);
+    peer.write_all(&whole).await.unwrap();
+    assert!(matches!(
+        rx.recv().await.unwrap(),
+        SessionEvent::Frame { refreshed: 1, .. }
     ));
 
     // Server goes away: the stream ends with a typed error.
