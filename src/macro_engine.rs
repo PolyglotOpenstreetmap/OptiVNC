@@ -1,6 +1,4 @@
 use serde::{Deserialize, Serialize};
-use std::time::Instant;
-use tracing::debug;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -299,49 +297,6 @@ impl Macro {
     pub fn load(path: &str) -> anyhow::Result<Self> {
         let json = std::fs::read_to_string(path)?;
         Ok(serde_json::from_str(&json)?)
-    }
-}
-
-/// Records user actions as a sequence of `MacroStep`s, inserting timing delays.
-pub struct MacroRecorder {
-    steps: Vec<MacroStep>,
-    last_event: Option<Instant>,
-}
-
-impl MacroRecorder {
-    pub fn new() -> Self {
-        Self {
-            steps: Vec::new(),
-            last_event: None,
-        }
-    }
-
-    pub fn record(&mut self, step: MacroStep) {
-        if let Some(last) = self.last_event {
-            let ms = last.elapsed().as_millis() as u64;
-            if ms > 50 {
-                self.steps.push(MacroStep::WaitMs { ms });
-            }
-        }
-        self.last_event = Some(Instant::now());
-        debug!("Recorded: {step:?}");
-        self.steps.push(step);
-    }
-
-    pub fn finish(self, name: impl Into<String>) -> Macro {
-        Macro {
-            name: name.into(),
-            steps: self.steps,
-            record_w: 0,
-            record_h: 0,
-            subs: Vec::new(),
-        }
-    }
-}
-
-impl Default for MacroRecorder {
-    fn default() -> Self {
-        Self::new()
     }
 }
 
