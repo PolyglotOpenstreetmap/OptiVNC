@@ -498,11 +498,16 @@ impl Sftp {
         work: impl Future<Output = Result<T, E>>,
     ) -> Result<T, String> {
         let mut open = self.open.clone();
-        tokio::select! {
+        let done = tokio::select! {
             biased;
             done = work => done.map_err(|e| e.to_string()),
-            _ = open.changed() => Err("Connection lost".into()),
-        }
+            _ = open.changed() => Err(String::new()),
+        };
+        // Also when `work` noticed it first and says so in other words.
+        done.map_err(|e| match self.open.has_changed() {
+            Ok(_) => e,
+            Err(_) => "Connection lost".into(),
+        })
     }
 
     /// Allow `key` to log in to this account by adding it to
