@@ -2,9 +2,10 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:file_selector/file_selector.dart';
-import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
+
+import '../secure_store.dart';
 
 class Endpoint {
   const Endpoint(this.host, this.port, this.username);
@@ -29,12 +30,11 @@ class Endpoint {
 class SftpStorage {
   const SftpStorage();
 
-  static const _store = FlutterSecureStorage();
   static const _lastProfile = 'sftp.lastEndpoint';
   static const _key = 'ssh.key';
 
   Future<Endpoint?> readLastEndpoint() async {
-    final json = await _store.read(key: _lastProfile);
+    final json = await secureStore.read(key: _lastProfile);
     if (json == null) return null;
     final fields = jsonDecode(json);
     if (fields case {
@@ -48,33 +48,33 @@ class SftpStorage {
   }
 
   Future<void> saveLastEndpoint(Endpoint endpoint) =>
-      _store.write(key: _lastProfile, value: jsonEncode(endpoint));
+      secureStore.write(key: _lastProfile, value: jsonEncode(endpoint));
 
   /// The private key this phone logs in with, without a passphrase.
-  Future<String?> readKey() => _store.read(key: _key);
+  Future<String?> readKey() => secureStore.read(key: _key);
 
   Future<void> saveKey(String privateText) =>
-      _store.write(key: _key, value: privateText);
+      secureStore.write(key: _key, value: privateText);
 
-  Future<void> forgetKey() => _store.delete(key: _key);
+  Future<void> forgetKey() => secureStore.delete(key: _key);
 
   Future<String?> readFingerprint(Endpoint endpoint) =>
-      _store.read(key: endpoint.pinKey);
+      secureStore.read(key: endpoint.pinKey);
 
   Future<void> saveFingerprint(Endpoint endpoint, String fingerprint) =>
-      _store.write(key: endpoint.pinKey, value: fingerprint);
+      secureStore.write(key: endpoint.pinKey, value: fingerprint);
 
   Future<void> forgetFingerprint(Endpoint endpoint) =>
-      _store.delete(key: endpoint.pinKey);
+      secureStore.delete(key: endpoint.pinKey);
 
   Future<String?> readPassword(Endpoint endpoint) =>
-      _store.read(key: endpoint.passwordKey);
+      secureStore.read(key: endpoint.passwordKey);
 
   Future<void> savePassword(Endpoint endpoint, String password) =>
-      _store.write(key: endpoint.passwordKey, value: password);
+      secureStore.write(key: endpoint.passwordKey, value: password);
 
   Future<void> forgetPassword(Endpoint endpoint) =>
-      _store.delete(key: endpoint.passwordKey);
+      secureStore.delete(key: endpoint.passwordKey);
 }
 
 Future<Directory> localWorkspace() async {
