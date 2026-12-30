@@ -2182,7 +2182,7 @@ impl OptiVncApp {
                         }
 
                         #[cfg(feature = "macros")]
-                        self.record_key(egui::Modifiers { ctrl, ..modifiers }, has_mod, sym);
+                        self.record_key(egui::Modifiers { ctrl, ..modifiers }, sym);
                     } else {
                         // Release key first, then modifiers: what is down, as
                         // the modifier may have been let go before the key.
@@ -2235,11 +2235,13 @@ impl OptiVncApp {
 
     /// Forward a Ctrl+<key> chord to the remote: Ctrl_L down, key down/up, Ctrl_L up.
     #[inline]
-    fn send_ctrl_combo(&self, sym: u32) {
+    fn send_ctrl_combo(&mut self, sym: u32) {
         self.send_key(keysym::CTRL_L, true);
         self.send_key(sym, true);
         self.send_key(sym, false);
         self.send_key(keysym::CTRL_L, false);
+        #[cfg(feature = "macros")]
+        self.record_key(egui::Modifiers::CTRL, sym);
     }
 
     #[inline]

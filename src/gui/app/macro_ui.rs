@@ -422,6 +422,17 @@ impl MacroState {
         true
     }
 
+    /// The macro in the editor.
+    fn to_macro(&self) -> Macro {
+        Macro {
+            name: self.macro_name.clone(),
+            steps: self.steps.clone(),
+            record_w: self.record_w,
+            record_h: self.record_h,
+            subs: self.subs.clone(),
+        }
+    }
+
     /// Open the step dialog, to change step `target` or to add one. With
     /// `in_branch` the step is one of the list `branch_ctx`.
     fn open_step_editor(&mut self, draft: StepDraft, target: Option<usize>, in_branch: bool) {
@@ -650,8 +661,7 @@ impl OptiVncApp {
                 {
                     self.s.mac.recording = true;
                     self.s.mac.last_recorded_at = None;
-                    self.s.mac.record_w = self.s.vnc_w;
-                    self.s.mac.record_h = self.s.vnc_h;
+                    self.fit_to_screen();
                     // Do NOT clear steps — new steps are appended after the existing ones
                     self.s.mac.select(self.s.mac.steps.len().checked_sub(1));
                     self.s.status = "Recording… (appending)".into();
@@ -747,14 +757,7 @@ impl OptiVncApp {
                 let default_name = format!("{}.json", self.s.mac.macro_name);
                 if let Some(path) = ask_for_file(Some(&default_name)) {
                     let path_str = path.to_string_lossy().to_string();
-                    let m = Macro {
-                        name: self.s.mac.macro_name.clone(),
-                        steps: self.s.mac.steps.clone(),
-                        record_w: self.s.mac.record_w,
-                        record_h: self.s.mac.record_h,
-                        subs: self.s.mac.subs.clone(),
-                    };
-                    match m.save(&path_str) {
+                    match self.s.mac.to_macro().save(&path_str) {
                         Ok(_) => self.s.status = format!("Saved → {path_str}"),
                         Err(e) => self.s.status = format!("Save error: {e}"),
                     }
@@ -1179,57 +1182,90 @@ impl OptiVncApp {
 
     pub(super) fn record_double_click(&mut self, vx: u16, vy: u16) {
         if self.s.mac.recording && !self.s.read_only {
-            // Replace the single-click (and its preceding WaitMs) with a double-click
-            if matches!(self.s.mac.steps.last(), Some(MacroStep::Click { .. })) {
-                self.s.mac.steps.pop();
-                if matches!(self.s.mac.steps.last(), Some(MacroStep::WaitMs { .. })) {
-                    self.s.mac.steps.pop();
-                }
+            // Both clicks came as single ones too: they become this step.
+            let clicks = match &self.s.mac.steps[..] {
+                [.., MacroStep::Click { .. }, MacroStep::WaitMs { .. }, MacroStep::Click { .. }] => 3,
+                [.., MacroStep::Click { .. }, MacroStep::Click { .. }] => 2,
+                _ => return,
+            };
+            let first = self.s.mac.steps.len() - clicks;
+            let extracting = self.s.mac.pending_sub_group.map(|(_, hi)| hi);
+            if self.s.mac.edit_target.max(extracting) >= Some(first) {
+                self.s.mac.forget_positions(None);
             }
+            self.s.mac.steps.truncate(first);
             self.push_recorded_step(MacroStep::DoubleClick { x: vx, y: vy });
         }
     }
 
     pub(super) fn record_text(&mut self, text: &str) {
-                    // Record: merge consecutive characters into one TypeText step
-                    if self.s.mac.recording && !self.s.read_only {
-                        match self.s.mac.steps.last_mut() {
-                            Some(MacroStep::TypeText { text: existing }) => {
-                                // Extend the existing TypeText — no timing gap for continued typing
-                                existing.push_str(text);
-                            }
-                            _ => {
-                                self.push_recorded_step(MacroStep::TypeText { text: text.to_string() });
-                            }
-                        }
-                    }
+        // Record: merge consecutive characters into one TypeText step
+        if self.s.mac.recording && !self.s.read_only {
+            // Not into one that is being edited: Apply would drop them.
+            let last = self.s.mac.steps.len().checked_sub(1);
+            let edited = !self.s.mac.branch_edit_mode && self.s.mac.edit_target == last;
+            match self.s.mac.steps.last_mut() {
+                Some(MacroStep::TypeText { text: existing }) if !edited => {
+                    // Extend the existing TypeText — no timing gap for continued typing
+                    existing.push_str(text);
+                }
+                _ => {
+                    self.push_recorded_step(MacroStep::TypeText { text: text.to_string() });
+                }
+            }
+        }
     }
 
-    pub(super) fn record_key(&mut self, modifiers: egui::Modifiers, has_mod: bool, sym: u32) {
-                        if self.s.mac.recording && !self.s.read_only {
-                            if has_mod {
-                                let mut mods = Vec::new();
-                                if modifiers.shift {
-                                    mods.push(keysym::SHIFT_L);
-                                }
-                                if modifiers.ctrl {
-                                    mods.push(keysym::CTRL_L);
-                                }
-                                if modifiers.alt {
-                                    mods.push(keysym::ALT_L);
-                                }
-                                self.push_recorded_step(MacroStep::KeyCombo {
-                                    modifiers: mods,
-                                    key: sym,
-                                });
-                            } else {
-                                self.push_recorded_step(MacroStep::KeyPress { keysym: sym });
-                            }
-                        }
+    /// Record a key with the modifiers that were sent with it.
+    pub(super) fn record_key(&mut self, modifiers: egui::Modifiers, sym: u32) {
+        if self.s.mac.recording && !self.s.read_only {
+            let mut mods = Vec::new();
+            if modifiers.shift {
+                mods.push(keysym::SHIFT_L);
+            }
+            if modifiers.ctrl {
+                mods.push(keysym::CTRL_L);
+            }
+            if modifiers.alt {
+                mods.push(keysym::ALT_L);
+            }
+            self.push_recorded_step(if mods.is_empty() {
+                MacroStep::KeyPress { keysym: sym }
+            } else {
+                MacroStep::KeyCombo { modifiers: mods, key: sym }
+            });
+        }
+    }
+
+    /// Move the steps to the size the remote screen has now: what is
+    /// recorded from here on is for that size.
+    fn fit_to_screen(&mut self) {
+        let (width, height) = (self.s.vnc_w, self.s.vnc_h);
+        let mac = &mut self.s.mac;
+        if (mac.record_w, mac.record_h) == (width, height) || width == 0 || height == 0 {
+            return;
+        }
+        // An open dialog has a position of the old size filled in.
+        mac.close_step_editor();
+        let fitted = mac.to_macro().fitted(width, height);
+        mac.steps = fitted.steps;
+        mac.subs = fitted.subs;
+        (mac.record_w, mac.record_h) = (width, height);
+        for o in &mut mac.overlays {
+            if let Some(
+                MacroStep::VerifyRegion { x, y, w, h, .. }
+                | MacroStep::VerifyRegionOcr { x, y, w, h, .. }
+                | MacroStep::VerifyRegionImage { x, y, w, h, .. },
+            ) = mac.steps.get(o.step_idx)
+            {
+                (o.vnc_x, o.vnc_y, o.vnc_w, o.vnc_h) = (*x, *y, *w, *h);
+            }
+        }
     }
 
     /// Push a step while recording, inserting a WaitMs gap from the previous step if needed.
     fn push_recorded_step(&mut self, step: MacroStep) {
+        self.fit_to_screen();
         if let Some(last) = self.s.mac.last_recorded_at {
             let ms = last.elapsed().as_millis() as u64;
             if ms > 50 {

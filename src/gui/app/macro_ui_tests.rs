@@ -367,3 +367,142 @@ fn loading_a_macro_closes_the_windows_of_the_last_one() {
     assert!(!shown(&r, "child steps"));
     assert_eq!(r.state(|s| s.mac.selected_step), None);
 }
+
+// ── Recording ────────────────────────────────────────────────────────────────
+
+fn click_twice(r: &mut Rig, x: f32, y: f32) {
+    let at = r.at(x, y);
+    r.click(at, 0.0);
+    // Longer than the shortest pause that is recorded.
+    std::thread::sleep(std::time::Duration::from_millis(60));
+    r.click(at, 0.0);
+    settle(r);
+}
+
+#[test]
+fn a_double_click_is_recorded_as_one_step() {
+    let mut r = rig(vec![]);
+    press(&mut r, "● Record");
+    click_twice(&mut r, 0.25, 0.25);
+    std::thread::sleep(std::time::Duration::from_millis(60));
+    click_twice(&mut r, 0.5, 0.5);
+    let steps = steps(&mut r);
+    assert!(
+        matches!(
+            steps[..],
+            [
+                MacroStep::DoubleClick { x: 200, y: 150 },
+                MacroStep::WaitMs { .. },
+                MacroStep::DoubleClick { x: 400, y: 300 }
+            ]
+        ),
+        "{steps:?}"
+    );
+}
+
+#[test]
+fn a_dialog_for_a_recorded_click_closes_when_it_becomes_a_double_click() {
+    let mut r = rig(vec![]);
+    press(&mut r, "● Record");
+    let at = r.at(0.1, 0.1);
+    r.click(at, 0.0);
+    let click = steps(&mut r)[0].clone();
+    let state = r.state(|s| s.mac.steps.len());
+    assert_eq!(state, 1);
+    r.state(|s| {
+        s.mac.step_draft = step_to_draft(&click);
+        s.mac.edit_target = Some(0);
+        s.mac.step_editor_open = true;
+    });
+    r.click(at, 0.0);
+    settle(&mut r);
+    assert!(!shown(&r, "Apply"));
+}
+
+#[test]
+fn text_typed_while_the_last_text_is_edited_is_a_step_of_its_own() {
+    let mut r = rig(vec![]);
+    press(&mut r, "● Record");
+    r.frame(vec![Event::Text("one".into())]);
+    settle(&mut r);
+    press_on_row(&mut r, true, "Type \"one\"", "✎");
+    r.frame(vec![Event::Text("two".into())]);
+    press(&mut r, "Apply");
+    let typed = |text: &str| MacroStep::TypeText { text: text.into() };
+    let mut steps = steps(&mut r);
+    steps.retain(|step| !matches!(step, MacroStep::WaitMs { .. }));
+    assert_eq!(steps, [typed("one"), typed("two")]);
+}
+
+#[test]
+fn two_quick_clicks_on_different_places_stay_two_clicks() {
+    let mut r = rig(vec![]);
+    press(&mut r, "● Record");
+    let (first, second) = (r.at(0.25, 0.25), r.at(0.5, 0.5));
+    r.click(first, 0.0);
+    r.click(second, 0.0);
+    let clicks = [MacroStep::Click { x: 200, y: 150 }, MacroStep::Click { x: 400, y: 300 }];
+    assert_eq!(steps(&mut r), clicks);
+}
+
+#[test]
+fn keys_are_recorded_with_the_shift_that_was_sent() {
+    let mut r = rig(vec![]);
+    press(&mut r, "● Record");
+    let shift = Modifiers::SHIFT;
+    r.mods = shift;
+    r.frame(vec![key(Key::Tab, true, shift), key(Key::Tab, false, shift)]);
+    r.frame(vec![key(Key::ArrowLeft, true, shift), key(Key::ArrowLeft, false, shift)]);
+    r.frame(vec![Event::Text("A+".into())]);
+    r.mods = Modifiers::NONE;
+    r.frame(vec![Event::ModifiersChanged(Modifiers::NONE)]);
+    r.frame(vec![key(Key::Enter, true, Modifiers::NONE)]);
+    let combo = |key| MacroStep::KeyCombo { modifiers: vec![keysym::SHIFT_L], key };
+    let expected = [
+        combo(0xff09),
+        combo(0xff51),
+        MacroStep::TypeText { text: "A+".into() },
+        MacroStep::KeyPress { keysym: 0xff0d },
+    ];
+    assert_eq!(steps(&mut r), expected);
+}
+
+#[test]
+fn copy_cut_and_paste_are_recorded_as_the_keys_that_were_sent() {
+    let mut r = rig(vec![]);
+    press(&mut r, "● Record");
+    r.frame(vec![Event::Copy]);
+    r.frame(vec![Event::Cut]);
+    let sent = r.frame(vec![Event::Paste("text on this computer".into())]);
+    assert_eq!(sent, ["+0xffe3", "+0x76", "-0x76", "-0xffe3"]);
+    let ctrl = |key: char| MacroStep::KeyCombo {
+        modifiers: vec![keysym::CTRL_L],
+        key: key as u32,
+    };
+    assert_eq!(steps(&mut r), [ctrl('c'), ctrl('x'), ctrl('v')]);
+}
+
+#[test]
+fn recording_at_another_screen_size_moves_the_steps_there_are() {
+    let mut r = rig(vec![MacroStep::Click { x: 1000, y: 600 }]);
+    r.state(|s| {
+        (s.mac.record_w, s.mac.record_h) = (1600, 1200);
+        let steps = vec![MacroStep::Click { x: 1600 / 4, y: 1200 / 4 }];
+        s.mac.subs = vec![Sub { name: "s".into(), steps }];
+    });
+    press(&mut r, "● Record");
+    assert_eq!(steps(&mut r), [MacroStep::Click { x: 500, y: 300 }]);
+    r.state(|s| {
+        assert_eq!((s.mac.record_w, s.mac.record_h), (800, 600));
+        assert_eq!(s.mac.subs[0].steps, [MacroStep::Click { x: 200, y: 150 }]);
+    });
+
+    // The remote screen changes size while recording.
+    r.a.1.send(picture(400, 300)).unwrap();
+    settle(&mut r);
+    let at = r.at(0.5, 0.5);
+    r.click(at, 0.0);
+    let steps = steps(&mut r);
+    assert_eq!(steps[0], MacroStep::Click { x: 250, y: 150 });
+    assert_eq!(steps.last(), Some(&MacroStep::Click { x: 200, y: 150 }));
+}
