@@ -74,6 +74,11 @@ impl VncCommand {
             VncCommand::Pointer { .. } | VncCommand::Key { .. } | VncCommand::TypeText { .. }
         )
     }
+
+    /// Whether this moves the pointer with no button down.
+    fn only_moves_pointer(&self) -> bool {
+        matches!(self, VncCommand::Pointer { buttons: 0, .. })
+    }
 }
 
 // ── Events: VNC thread → UI ──────────────────────────────────────────────────
@@ -286,8 +291,11 @@ async fn bridge_loop(mut cmd_rx: mpsc::Receiver<VncCommand>, event_tx: EventTx) 
                     return;
                 }
             };
+            let only_moves = cmd.only_moves_pointer();
             handle_command(cmd, &mut client, &event_tx, &mut cmd_rx).await;
-            handled_any = true;
+            // Moves come many per second: the outstanding request answers what
+            // they change, and one more for each would flood a slow server.
+            handled_any |= !only_moves;
         }
         // A command may have (re)connected, forced a full refresh, or sent input
         // that changes the screen. Clear the in-flight flag so the next loop issues
@@ -309,7 +317,9 @@ async fn bridge_loop(mut cmd_rx: mpsc::Receiver<VncCommand>, event_tx: EventTx) 
         if let Some(c) = &client {
             if !c.is_connected() {
                 // Reader task exited — the TCP connection is broken.
-                warn!("VNC reader task exited; treating connection as lost");
+                let reason = c.lost_reason();
+                warn!("Connection lost: {reason}");
+                let _ = event_tx.send(BridgeEvent::Error(format!("Connection lost: {reason}")));
                 let _ = event_tx.send(BridgeEvent::Disconnected);
                 client = None;
             } else if let Err(e) = maybe_request(c, &mut awaiting, &mut last_sent).await {
@@ -607,6 +617,82 @@ mod event_tx_tests {
         assert_eq!(steps, (0..50).collect::<Vec<_>>());
         assert_eq!(frames.last(), Some(&99));
         assert!(frames.windows(2).all(|w| w[0] < w[1]), "{frames:?}");
+    }
+
+    /// A server with a 1x1 screen that answers only the first request for a
+    /// picture. Returns its port, and counts the requests and the mouse moves.
+    fn quiet_server() -> (u16, Arc<Mutex<(usize, usize)>>) {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let counts = Arc::new(Mutex::new((0, 0)));
+        let seen = Arc::clone(&counts);
+        std::thread::spawn(move || -> std::io::Result<()> {
+            let (mut s, _) = listener.accept()?;
+            let mut buf = [0u8; 64];
+            s.write_all(b"RFB 003.008\n")?;
+            s.read_exact(&mut buf[..12])?;
+            s.write_all(&[1, 1])?; // one security type: none
+            s.read_exact(&mut buf[..1])?;
+            s.write_all(&[0; 4])?;
+            s.read_exact(&mut buf[..1])?;
+            // 1x1, 32 bits, depth 24, true colour, a name of no letters
+            s.write_all(&[
+                0, 1, 0, 1, 32, 24, 0, 1, 0, 255, 0, 255, 0, 255, 16, 8, 0, 0, 0, 0, 0, 0, 0, 0,
+            ])?;
+            loop {
+                s.read_exact(&mut buf[..1])?;
+                match buf[0] {
+                    0 => s.read_exact(&mut buf[..19])?,
+                    2 => {
+                        s.read_exact(&mut buf[..3])?;
+                        let count = u16::from_be_bytes([buf[1], buf[2]]) as usize;
+                        s.read_exact(&mut vec![0; count * 4])?;
+                    }
+                    3 => {
+                        s.read_exact(&mut buf[..9])?;
+                        let mut seen = seen.lock().unwrap();
+                        seen.0 += 1;
+                        if seen.0 == 1 {
+                            // one raw rectangle of one pixel
+                            s.write_all(&[0, 0, 0, 1, 0, 0, 0, 0, 0, 1, 0, 1, 0, 0, 0, 0, 9, 9, 9, 0])?;
+                        }
+                    }
+                    5 => {
+                        s.read_exact(&mut buf[..5])?;
+                        seen.lock().unwrap().1 += 1;
+                    }
+                    other => panic!("message {other}"),
+                }
+            }
+        });
+        (port, counts)
+    }
+
+    #[test]
+    fn moving_the_mouse_does_not_ask_for_a_picture_each_time() {
+        let (port, counts) = quiet_server();
+        let bridge = Bridge::spawn();
+        let connect = VncCommand::Connect {
+            attempt: 1,
+            host: "127.0.0.1".into(),
+            port,
+            password: None,
+            tls: crate::vnc::TlsPolicy::Off,
+        };
+        bridge.cmd_tx.send(connect).unwrap();
+        for x in 0..20 {
+            bridge.cmd_tx.send(VncCommand::Pointer { x, y: 0, buttons: 0 }).unwrap();
+            std::thread::sleep(Duration::from_millis(40));
+        }
+        let end = Instant::now() + Duration::from_secs(5);
+        while counts.lock().unwrap().1 < 20 && Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let (requests, moves) = *counts.lock().unwrap();
+        assert_eq!(moves, 20);
+        // The whole picture, the changes to it, and one after connecting.
+        assert!(requests <= 3, "{requests} requests");
     }
 
     #[test]

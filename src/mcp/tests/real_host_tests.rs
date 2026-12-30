@@ -5,40 +5,6 @@ use super::*;
 use std::io::Read;
 use std::sync::{Arc, Mutex};
 
-#[derive(Debug)]
-struct NoPassword;
-
-impl keyring::credential::CredentialApi for NoPassword {
-    fn set_secret(&self, _: &[u8]) -> keyring::Result<()> {
-        Ok(())
-    }
-    fn get_secret(&self) -> keyring::Result<Vec<u8>> {
-        Ok(b"__no_auth__".to_vec())
-    }
-    fn delete_credential(&self) -> keyring::Result<()> {
-        Ok(())
-    }
-    fn as_any(&self) -> &dyn std::any::Any {
-        self
-    }
-}
-
-struct Store;
-
-impl keyring::credential::CredentialBuilderApi for Store {
-    fn build(
-        &self,
-        _: Option<&str>,
-        _: &str,
-        _: &str,
-    ) -> keyring::Result<Box<keyring::Credential>> {
-        Ok(Box::new(NoPassword))
-    }
-    fn as_any(&self) -> &dyn std::any::Any {
-        self
-    }
-}
-
 type Keys = Arc<Mutex<Vec<u32>>>;
 
 /// A grey 64×48 screen. Notes the keys pressed, and hangs up on Escape.
@@ -148,9 +114,13 @@ impl Drop for Folder {
 }
 
 fn real(folder: &Folder, view_screens: bool) -> (Server<Real>, Keys) {
-    keyring::set_default_credential_builder(Box::new(Store));
+    crate::test_passwords::install();
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
+    keyring::Entry::new("optivnc", &format!("127.0.0.1:{port}"))
+        .unwrap()
+        .set_password("__no_auth__")
+        .unwrap();
     let keys = Keys::default();
     let noted = keys.clone();
     std::thread::spawn(move || {

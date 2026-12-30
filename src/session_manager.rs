@@ -191,6 +191,14 @@ impl<T> SessionManager<T> {
         true
     }
 
+    /// The user is working in `id`'s window: it is the focused session. Unlike
+    /// [`Self::focus`] this moves no tab and raises no window.
+    pub fn note_focused(&mut self, id: SessionId) {
+        if self.contains(id) {
+            self.focused = Some(id);
+        }
+    }
+
     /// One-shot: whether the window for `id` should be raised.
     pub fn take_raise_request(&mut self, id: SessionId) -> bool {
         self.get_mut(id)

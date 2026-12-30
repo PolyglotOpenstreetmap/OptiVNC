@@ -1,0 +1,276 @@
+//! Keeps a good copy of the settings file.
+//!
+//! The window library writes `app.ron` in place and starts with empty
+//! settings when it cannot read it, so a crash or power cut during a save
+//! would cost every saved server.
+
+use std::collections::HashMap;
+use std::io::{ErrorKind, Write as _};
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::time::Duration;
+
+const FILE: &str = "app.ron";
+const GOOD_COPY: &str = "app.ron.bak";
+const DAMAGED: &str = "app.ron.damaged";
+
+/// Good copies that could not be set aside yet: not to be replaced.
+static TO_SET_ASIDE: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+
+/// Whether the window library will be able to read this.
+fn usable(bytes: &[u8]) -> bool {
+    std::str::from_utf8(bytes)
+        .is_ok_and(|text| ron::from_str::<HashMap<String, String>>(text).is_ok())
+}
+
+/// Replace `path` in one step, so that it is never half written.
+fn write_whole(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let partial = path.with_extension(format!("{}.part", std::process::id()));
+    let mut file = std::fs::File::create(&partial)?;
+    let written = file.write_all(bytes).and_then(|()| file.sync_all());
+    drop(file);
+    let done = written.and_then(|()| std::fs::rename(&partial, path));
+    if done.is_err() {
+        let _ = std::fs::remove_file(&partial);
+    }
+    done
+}
+
+/// Copy the settings file, if it is whole. Best effort.
+pub(crate) fn back_up(folder: &Path) {
+    let Ok(bytes) = std::fs::read(folder.join(FILE)) else {
+        return;
+    };
+    let copy = folder.join(GOOD_COPY);
+    if !usable(&bytes) || std::fs::read(&copy).is_ok_and(|old| old == bytes) {
+        return;
+    }
+    let waiting = TO_SET_ASIDE.lock().unwrap().contains(&copy);
+    if waiting && let Err(error) = set_aside(&copy) {
+        tracing::warn!("no backup of the settings, to keep the older one: {error}");
+        return;
+    }
+    if let Err(error) = write_whole(&copy, &bytes) {
+        tracing::warn!("could not back up the settings: {error}");
+    }
+}
+
+/// Before the settings are loaded: put the good copy back when the file is
+/// damaged. Returns what to tell the user, if anything.
+pub(crate) fn repair(folder: &Path) -> Option<String> {
+    let path = folder.join(FILE);
+    let mut tries = 0;
+    let damaged = loop {
+        match std::fs::read(&path) {
+            Ok(bytes) if usable(&bytes) => {
+                back_up(folder);
+                return None;
+            }
+            // Another copy of the program may be writing it just now.
+            Ok(_) if tries < 5 => std::thread::sleep(Duration::from_millis(100)),
+            Ok(bytes) => break bytes,
+            Err(error) if error.kind() == ErrorKind::NotFound => return None,
+            Err(_) if tries < 5 => std::thread::sleep(Duration::from_millis(100)),
+            Err(error) => {
+                // Once it can be read again, the empty settings are saved.
+                let note = format!("The settings in {} cannot be read: {error}.", path.display());
+                let copy = folder.join(GOOD_COPY);
+                return Some(match std::fs::read(&copy) {
+                    Ok(bytes) if usable(&bytes) => {
+                        format!("{note} The last good copy is {}.", keep(&copy))
+                    }
+                    _ => note,
+                });
+            }
+        }
+        tries += 1;
+    };
+    let kept = folder.join(DAMAGED);
+    let kept = match write_whole(&kept, &damaged) {
+        Ok(()) => format!("The damaged file is kept as {}.", kept.display()),
+        Err(error) => format!("The damaged file could not be kept: {error}."),
+    };
+    let copy = folder.join(GOOD_COPY);
+    let good = std::fs::read(&copy).ok().filter(|bytes| usable(bytes));
+    Some(match good.map(|bytes| write_whole(&path, &bytes)) {
+        Some(Ok(())) => format!(
+            "The settings file was damaged. An earlier copy was put back; the last changes may be missing. {kept}"
+        ),
+        Some(Err(error)) => format!(
+            "The settings file was damaged and the good copy could not be put back ({error}), so \
+             OptiVNC starts with empty settings. The good copy is {}. {kept}",
+            keep(&copy)
+        ),
+        None => format!(
+            "The settings file was damaged and there is no good copy, so OptiVNC starts with empty settings. {kept}"
+        ),
+    })
+}
+
+/// Keep the good copy when the settings start empty. Returns where it is.
+fn keep(copy: &Path) -> String {
+    match set_aside(copy) {
+        Ok(path) => path.display().to_string(),
+        Err(error) => format!(
+            "{}, to be renamed to {FILE}.good-… once that is possible ({error})",
+            copy.display()
+        ),
+    }
+}
+
+/// Rename the good copy, so that a backup of the empty settings does not
+/// replace it. When that fails, [`back_up`] tries again first.
+fn set_aside(copy: &Path) -> std::io::Result<PathBuf> {
+    let mut n = 1;
+    let path = loop {
+        let path = copy.with_file_name(format!("{FILE}.good-{n}"));
+        if !path.exists() {
+            break path;
+        }
+        n += 1;
+    };
+    let done = std::fs::rename(copy, &path);
+    let mut waiting = TO_SET_ASIDE.lock().unwrap();
+    waiting.retain(|other| other != copy);
+    if done.is_err() {
+        waiting.push(copy.to_path_buf());
+    }
+    done.map(|()| path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const OLD: &str = r#"{"hosts": "old"}"#;
+    const NEW: &str = r#"{"hosts": "new"}"#;
+
+    fn read(folder: &Path, name: &str) -> Option<String> {
+        std::fs::read_to_string(folder.join(name)).ok()
+    }
+
+    #[test]
+    fn a_damaged_settings_file_is_replaced_by_the_last_good_copy() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path();
+        assert_eq!(repair(folder), None, "nothing saved yet");
+        std::fs::write(folder.join(FILE), OLD).unwrap();
+        assert_eq!(repair(folder), None);
+        std::fs::write(folder.join(FILE), NEW).unwrap();
+        back_up(folder);
+        for damaged in [&NEW[..9], ""] {
+            std::fs::write(folder.join(FILE), damaged).unwrap();
+            back_up(folder);
+            let note = repair(folder).unwrap();
+            assert!(note.contains("put back"), "{note}");
+            assert_eq!(read(folder, FILE).as_deref(), Some(NEW));
+            assert_eq!(read(folder, DAMAGED).as_deref(), Some(damaged));
+        }
+        assert_eq!(std::fs::read_dir(folder).unwrap().count(), 3, "no other files left");
+    }
+
+    #[test]
+    fn the_good_copy_is_not_lost_when_the_settings_cannot_be_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path();
+        std::fs::write(folder.join(FILE), OLD).unwrap();
+        back_up(folder);
+        // A folder in its place cannot be read as a file.
+        std::fs::remove_file(folder.join(FILE)).unwrap();
+        std::fs::create_dir(folder.join(FILE)).unwrap();
+        let note = repair(folder).unwrap();
+        assert!(note.contains("cannot be read") && note.contains("good-1"), "{note}");
+        // It can be again: the empty settings are saved, and backed up.
+        std::fs::remove_dir(folder.join(FILE)).unwrap();
+        std::fs::write(folder.join(FILE), "{}").unwrap();
+        back_up(folder);
+        assert_eq!(read(folder, "app.ron.good-1").as_deref(), Some(OLD));
+    }
+
+    #[test]
+    fn a_good_copy_that_cannot_be_put_back_is_not_lost() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path();
+        std::fs::write(folder.join(FILE), OLD).unwrap();
+        back_up(folder);
+        std::fs::write(folder.join(FILE), "").unwrap();
+        // In the way of writing the settings file.
+        std::fs::create_dir(folder.join(format!("app.{}.part", std::process::id()))).unwrap();
+        let note = repair(folder).unwrap();
+        assert!(note.contains("could not be put back") && note.contains("good-1"), "{note}");
+        // The empty settings are saved, and backed up.
+        std::fs::write(folder.join(FILE), "{}").unwrap();
+        back_up(folder);
+        assert_eq!(read(folder, GOOD_COPY).as_deref(), Some("{}"));
+        assert_eq!(read(folder, "app.ron.good-1").as_deref(), Some(OLD));
+    }
+
+    #[test]
+    fn many_older_good_copies_do_not_cost_the_last_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path();
+        std::fs::write(folder.join(GOOD_COPY), OLD).unwrap();
+        for n in 1..100 {
+            std::fs::write(folder.join(format!("{FILE}.good-{n}")), "{}").unwrap();
+        }
+        std::fs::create_dir(folder.join(FILE)).unwrap();
+        let note = repair(folder).unwrap();
+        assert!(note.contains("good-100"), "{note}");
+        assert_eq!(read(folder, "app.ron.good-100").as_deref(), Some(OLD));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_good_copy_that_cannot_be_renamed_yet_is_not_lost() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path();
+        let allow = |mode| {
+            std::fs::set_permissions(folder, std::fs::Permissions::from_mode(mode)).unwrap()
+        };
+        std::fs::write(folder.join(GOOD_COPY), OLD).unwrap();
+        std::fs::create_dir(folder.join(FILE)).unwrap();
+        // Nothing in the folder can be renamed (unless root runs this).
+        allow(0o555);
+        let note = repair(folder);
+        allow(0o755);
+        assert!(note.unwrap().contains("good-"));
+        // The empty settings are saved, and backed up.
+        std::fs::remove_dir(folder.join(FILE)).unwrap();
+        std::fs::write(folder.join(FILE), "{}").unwrap();
+        back_up(folder);
+        assert_eq!(read(folder, "app.ron.good-1").as_deref(), Some(OLD));
+        assert_eq!(read(folder, GOOD_COPY).as_deref(), Some("{}"));
+        // From then on backups go as usual.
+        std::fs::write(folder.join(FILE), NEW).unwrap();
+        back_up(folder);
+        assert_eq!(read(folder, GOOD_COPY).as_deref(), Some(NEW));
+        assert!(!folder.join("app.ron.good-2").exists());
+    }
+
+    #[test]
+    fn a_damaged_settings_file_without_a_copy_is_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join(FILE), b"{\"hosts\": \"\xff").unwrap();
+        let note = repair(dir.path()).unwrap();
+        assert!(note.contains("empty settings"), "{note}");
+        assert_eq!(std::fs::read(dir.path().join(DAMAGED)).unwrap(), b"{\"hosts\": \"\xff");
+    }
+
+    /// What is written while another copy of the program starts is waited for.
+    #[test]
+    fn a_settings_file_that_is_being_written_is_not_replaced() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(FILE);
+        std::fs::write(&path, OLD).unwrap();
+        back_up(dir.path());
+        std::fs::write(&path, "").unwrap();
+        let writer = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(150));
+            std::fs::write(&path, NEW).unwrap();
+        });
+        assert_eq!(repair(dir.path()), None);
+        writer.join().unwrap();
+        assert_eq!(read(dir.path(), FILE).as_deref(), Some(NEW));
+    }
+}

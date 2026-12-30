@@ -31,15 +31,21 @@ fn strip_scheme<'a>(url: &'a str, scheme: &str) -> Option<&'a str> {
     (name.eq_ignore_ascii_case(scheme) && slashes == "://").then(|| &url[prefix_len..])
 }
 
-/// Split `host[:port]`, with IPv6 literals in brackets. `None` for an empty
+/// Split `host[:port]` or `host::port`. An IPv6 literal with a port needs
+/// brackets; without them, its last group is never taken for one. `None` for an empty
 /// host or a port that is not a number.
 fn split_host_port(text: &str) -> Option<(String, Option<u16>)> {
     let (host, port) = if let Some(rest) = text.strip_prefix('[') {
         let (address, tail) = rest.split_once(']')?;
         (address, tail.strip_prefix(':'))
     } else {
+        let address = text.split('%').next().unwrap_or(text);
         match text.rsplit_once(':') {
-            Some((host, port)) => (host, Some(port)),
+            _ if address.parse::<std::net::Ipv6Addr>().is_ok() => (text, None),
+            Some((host, port)) => match host.strip_suffix(':') {
+                Some(name) if !name.contains(':') => (name, Some(port)),
+                _ => (host, Some(port)),
+            },
             None => (text, None),
         }
     };
@@ -263,6 +269,19 @@ mod tests {
             let launch = sftp(url);
             assert_eq!(launch.host, "box.example.com", "{url}");
             assert_eq!((launch.username, launch.port, launch.path), (None, None, None), "{url}");
+        }
+    }
+
+    #[test]
+    fn an_ipv6_link_without_brackets_is_an_address_alone() {
+        for address in ["2001:db8::1:5900", "fe80::1%2512", "::1"] {
+            let link = parse_vnc_url(&format!("vnc://{address}")).unwrap();
+            let shown = address.replace("%25", "%");
+            assert_eq!((link.host, link.port), (shown, None));
+        }
+        for (link, host) in [("[2001:db8::1]:5901", "2001:db8::1"), ("box.lan::5901", "box.lan")] {
+            let link = parse_vnc_url(&format!("vnc://{link}")).unwrap();
+            assert_eq!((link.host.as_str(), link.port), (host, Some(5901)));
         }
     }
 

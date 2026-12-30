@@ -2,7 +2,7 @@
 //! session of a [`SessionManager`]. All bookkeeping stays in the manager;
 //! this only draws and reports what the user asked for.
 
-use egui::{Context, Ui, ViewportBuilder, ViewportCommand, ViewportId};
+use egui::{Context, Ui, ViewportBuilder, ViewportClass, ViewportCommand, ViewportId};
 
 use crate::session_manager::{Placement, SessionId, SessionManager};
 
@@ -12,6 +12,8 @@ pub struct DetachedOutcome {
     /// Windows whose close button was pressed: the caller re-docks them
     /// (nothing is lost) or closes the session, as it sees fit.
     pub close_requested: Vec<SessionId>,
+    /// The session in whose window the user clicked or typed, if any.
+    pub focused: Option<SessionId>,
 }
 
 /// Stable viewport id for a session. `namespace` identifies the caller's
@@ -21,6 +23,22 @@ pub struct DetachedOutcome {
 /// constant namespace per manager.
 pub fn viewport_id(namespace: &str, id: SessionId) -> ViewportId {
     ViewportId::from_hash_of(("optivnc_session", namespace, id.0))
+}
+
+/// Whether the user clicked, typed or switched to the current window on this
+/// frame. Having the focus is not enough: a session can be made the focused
+/// one just before its window comes to the front.
+pub fn in_use(ctx: &Context) -> bool {
+    ctx.input(|i| {
+        i.events.iter().any(|event| {
+            matches!(
+                event,
+                egui::Event::PointerButton { pressed: true, .. }
+                    | egui::Event::Key { pressed: true, .. }
+                    | egui::Event::WindowFocused(true)
+            )
+        })
+    })
 }
 
 /// Show every detached session in its own window, calling `ui_fn` to fill
@@ -50,13 +68,17 @@ pub fn show_detached<T>(
             .with_min_inner_size([480.0, 320.0]);
         let vp = viewport_id(namespace, id);
         let mut closed = false;
-        ctx.show_viewport_immediate(vp, builder, |ui, _class| {
+        ctx.show_viewport_immediate(vp, builder, |ui, class| {
             if raise {
                 ui.ctx().send_viewport_cmd_to(vp, ViewportCommand::Focus);
             }
             ui_fn(ui, id, &mut s.state);
             if ui.ctx().input(|i| i.viewport().close_requested()) {
                 closed = true;
+            }
+            // Embedded windows all have the same input: it says nothing there.
+            if class != ViewportClass::EmbeddedWindow && in_use(ui.ctx()) {
+                out.focused = Some(id);
             }
         });
         if closed {
