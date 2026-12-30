@@ -7,6 +7,8 @@
 use serde::Deserialize;
 use std::path::Path;
 
+use crate::hosts::same_host;
+
 /// The file name, in the folder that holds OptiVNC's other settings.
 pub const MODULES_FILE: &str = "modules.toml";
 
@@ -111,23 +113,6 @@ fn listed_address(entry: &str) -> (&str, Option<u16>) {
             Err(_) => (entry, None),
         },
         _ => (entry, None),
-    }
-}
-
-/// Whether two host names are the same: the same IP address however it
-/// is written, or the same name apart from case.
-fn same_host(one: &str, other: &str) -> bool {
-    let bare = |host: &str| -> String {
-        let host = host.trim();
-        host.strip_prefix('[')
-            .and_then(|host| host.strip_suffix(']'))
-            .unwrap_or(host)
-            .to_string()
-    };
-    let (one, other) = (bare(one), bare(other));
-    match (one.parse::<std::net::IpAddr>(), other.parse::<std::net::IpAddr>()) {
-        (Ok(one), Ok(other)) => one == other,
-        _ => one.eq_ignore_ascii_case(&other),
     }
 }
 
