@@ -10,6 +10,8 @@
 //! `saved_connections` key is still written after every change, derived
 //! from the hosts, because embedding applications read it.
 
+use std::net::IpAddr;
+
 use serde::{Deserialize, Serialize};
 
 use crate::connections::SavedConnection;
@@ -118,7 +120,8 @@ fn vnc_saved_default() -> bool {
     true
 }
 
-/// Host names compare case-insensitively, ignoring IPv6 brackets.
+/// Whether two hosts are the same: the same IP address however it is
+/// written, with or without brackets, or the same name apart from case.
 pub fn same_host(a: &str, b: &str) -> bool {
     fn bare(host: &str) -> &str {
         let host = host.trim();
@@ -126,7 +129,11 @@ pub fn same_host(a: &str, b: &str) -> bool {
             .and_then(|host| host.strip_suffix(']'))
             .unwrap_or(host)
     }
-    bare(a).eq_ignore_ascii_case(bare(b))
+    let (a, b) = (bare(a), bare(b));
+    match (a.parse::<IpAddr>(), b.parse::<IpAddr>()) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => a.eq_ignore_ascii_case(b),
+    }
 }
 
 impl HostProfile {
@@ -1244,6 +1251,17 @@ remote_dir = "/"
         assert_eq!(list.saved_connections().len(), 2);
         assert!(list.take_dirty());
         assert!(!list.take_dirty());
+    }
+
+    #[test]
+    fn an_ipv6_host_is_found_however_its_address_is_written() {
+        let hosts = HostList::from_hosts(vec![HostProfile::new("Lab", "2001:DB8:0::1", 5900)]);
+        for address in ["2001:db8::1", "[2001:db8:0:0::1]", " 2001:DB8:0::1 "] {
+            assert!(hosts.find_vnc(address, 5900).is_some(), "{address}");
+        }
+        assert!(hosts.find_vnc("2001:db8::2", 5900).is_none());
+        assert!(same_host("Box.example.com", "box.EXAMPLE.com"));
+        assert!(!same_host("fe80::1%1", "fe80::1%2"));
     }
 
     #[test]

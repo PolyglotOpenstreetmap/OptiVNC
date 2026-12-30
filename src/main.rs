@@ -165,14 +165,15 @@ fn main() -> anyhow::Result<()> {
                 return Ok(());
             }
             // A .vnc file or a link (e.g. from a double-click or another
-            // program): start on it. One that cannot be used is reported and
-            // the GUI opens as usual.
+            // program): start on it. One that cannot be used is reported,
+            // here and in the window.
             let target = cli
                 .target
                 .map(|target| optivnc::single_instance::portable_target(&target));
-            let launch = target.as_deref().and_then(|target| {
-                gui::launch_for(target).map_err(|error| eprintln!("{error}")).ok()
-            });
+            let launch = target.as_deref().map(gui::launch_for);
+            if let Some(Err(error)) = &launch {
+                eprintln!("{error}");
+            }
             // One process for all windows: a copy already running takes the
             // target and this one ends (see `single_instance`).
             let inbox = match gui::settings_folder().filter(|_| !cli.new_instance) {
@@ -180,7 +181,7 @@ fn main() -> anyhow::Result<()> {
                     // A link is written back from what was parsed: a
                     // password in it is never passed on.
                     let handed = match (&launch, target.as_deref()) {
-                        (Some(launch), Some(target)) => launch.handover_target(target),
+                        (Some(launch), Some(target)) => gui::handover_for(target, launch),
                         _ => String::new(),
                     };
                     match optivnc::single_instance::claim(&folder, &handed) {
@@ -223,7 +224,6 @@ fn main() -> anyhow::Result<()> {
                 .enable_all()
                 .build()?;
             if let Some(fingerprint) = &cli.trust_certificate {
-                optivnc::keyring_pins::install();
                 optivnc::vnc::vencrypt::pin_certificate(&cli.host, cli.port, fingerprint);
             }
             rt.block_on(run_cli(

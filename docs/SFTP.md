@@ -200,6 +200,9 @@ link:
   password for that host and port when there is one.
 - A `.vnc` file opens the VNC workspace on the host it names.
 
+A link or file that cannot be used is reported in the top bar, and OptiVNC
+then does not connect to the last host by itself.
+
 Links never carry a password; one written as `user:password@` is ignored.
 
 On Windows, **Register links** in the top bar (or `optivnc --register`)
