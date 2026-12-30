@@ -213,7 +213,7 @@ fn editing_a_step_keeps_the_steps_inside_it() {
         };
         press_on_row(&mut r, true, &row, "✎");
         press(&mut r, "Apply");
-        assert_eq!(steps(&mut r), [step.clone()]);
+        assert_eq!(steps(&mut r), std::slice::from_ref(&step));
 
         let outer = group("outer", vec![step.clone()]);
         let mut r = rig(vec![outer.clone()]);

@@ -1866,7 +1866,7 @@ impl OptiVncApp {
                                 });
                                 let step_idx = self.s.mac.steps.len() - 1;
                                 self.s.mac.overlays.push(VerifyOverlay::new(
-                                    step_idx, x, y, w, h, &self.s.mac.pending_label, er, eg, eb,
+                                    step_idx, x, y, w, h, &self.s.mac.pending_label,
                                 ));
                                 let lbl = &self.s.mac.pending_label;
                                 self.s.status = format!(
@@ -1886,12 +1886,9 @@ impl OptiVncApp {
                                     label: lbl.clone(),
                                     on_timeout: vec![],
                                 });
-                                let (er, eg, eb) = sample_region_color(
-                                    &self.s.last_frame, self.s.vnc_w, self.s.vnc_h, x, y, w, h,
-                                );
                                 let step_idx = self.s.mac.steps.len() - 1;
                                 self.s.mac.overlays.push(VerifyOverlay::new(
-                                    step_idx, x, y, w, h, &lbl, er, eg, eb,
+                                    step_idx, x, y, w, h, &lbl,
                                 ));
                                 self.s.status = format!("Image verify \"{lbl}\" added ({w}×{h} px reference)");
                             }
@@ -2621,10 +2618,10 @@ impl OptiVncApp {
                         self.s.mac.branch_sel = Some(sel + 1);
                     }
                 }
-                if updated != working {
-                    if let Some(ctx_ref) = self.s.mac.branch_ctx.clone() {
-                        self.s.mac.set_branch(&ctx_ref, updated);
-                    }
+                if updated != working
+                    && let Some(ctx_ref) = self.s.mac.branch_ctx.clone()
+                {
+                    self.s.mac.set_branch(&ctx_ref, updated);
                 }
             });
 
