@@ -201,7 +201,8 @@ impl VncClient {
             {
                 return Err(VncError::TlsError(format!(
                     "{e}. The server also offers RSA-AES, but with a key other than the \
-                     certificate or key saved for {target}, so it was not used"
+                     certificate or key saved for {target}, so it was not used. If you know why \
+                     the server's key changed, forget its saved certificate and connect again"
                 )));
             }
             result = retried;
@@ -1651,6 +1652,8 @@ mod scripted_tests {
                 matches!(&error, VncError::TlsError(e) if e.contains("VeNCrypt version 9.9")),
                 "{error}"
             );
+            // The way on when the saved one was the server's old key.
+            assert!(error.to_string().contains("forget its saved certificate"), "{error}");
             let again = tokio::time::timeout(Duration::from_millis(100), listener.accept()).await;
             assert!(again.is_err(), "connected a third time");
             // Still the certificate's.

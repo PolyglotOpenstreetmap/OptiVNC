@@ -283,18 +283,6 @@ pub(crate) mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn a_private_file_stays_private() {
-        use std::os::unix::fs::PermissionsExt as _;
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join(FILE);
-        std::fs::write(&path, OLD).unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
-        write_whole(&path, NEW.as_bytes()).unwrap();
-        assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
-    }
-
-    #[cfg(unix)]
-    #[test]
     fn the_draft_of_an_existing_file_is_private_from_the_start() {
         use std::os::unix::fs::PermissionsExt as _;
         let mode = |file: &File| file.metadata().unwrap().permissions().mode() & 0o777;

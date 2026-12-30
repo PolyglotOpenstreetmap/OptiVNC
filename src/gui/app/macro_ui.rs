@@ -2801,38 +2801,41 @@ impl OptiVncApp {
                     self.s.mac.open_step_editor(StepDraft::for_type(0), None, in_branch);
                 }
 
-                ui.separator();
+                if !in_sub {
+                    ui.separator();
 
-                // ⚓ Quick-insert a Label step at the selected position
-                if ui
-                    .button("⚓ Label")
-                    .on_hover_text(format!(
-                        "Insert a Label anchor ({hint}) — use it as a jump target for loops"
-                    ))
-                    .clicked()
-                {
-                    // Generate a unique label name
-                    let existing: Vec<String> = self
-                        .s.mac.steps
-                        .iter()
-                        .filter_map(|s| {
-                            if let MacroStep::Label { name } = s {
-                                Some(name.clone())
-                            } else {
-                                None
+                    // ⚓ Quick-insert a Label step at the selected position.
+                    // Playback only looks for labels in the main steps.
+                    if ui
+                        .button("⚓ Label")
+                        .on_hover_text(format!(
+                            "Insert a Label anchor ({hint}) — use it as a jump target for loops"
+                        ))
+                        .clicked()
+                    {
+                        // Generate a unique label name
+                        let existing: Vec<String> = self
+                            .s.mac.steps
+                            .iter()
+                            .filter_map(|s| {
+                                if let MacroStep::Label { name } = s {
+                                    Some(name.clone())
+                                } else {
+                                    None
+                                }
+                            })
+                            .collect();
+                        let mut n = existing.len() + 1;
+                        let label_name = loop {
+                            let candidate = format!("label_{n}");
+                            if !existing.contains(&candidate) {
+                                break candidate;
                             }
-                        })
-                        .collect();
-                    let mut n = existing.len() + 1;
-                    let label_name = loop {
-                        let candidate = format!("label_{n}");
-                        if !existing.contains(&candidate) {
-                            break candidate;
-                        }
-                        n += 1;
-                    };
-                    let new_step = MacroStep::Label { name: label_name };
-                    self.s.mac.insert_in_flow(insert_pos, new_step);
+                            n += 1;
+                        };
+                        let new_step = MacroStep::Label { name: label_name };
+                        self.s.mac.insert_in_flow(insert_pos, new_step);
+                    }
                 }
 
                 ui.separator();
