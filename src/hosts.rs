@@ -327,6 +327,7 @@ impl HostList {
             .filter_map(|entry| ron::from_str(entry.get_ron()).ok())
             .collect();
         let lost = entries.len() - hosts.len();
+        let none_readable = hosts.is_empty();
         let mut list = Self::from_hosts(hosts);
         for connection in saved {
             if list.find_vnc(&connection.host, connection.port).is_none() {
@@ -334,7 +335,8 @@ impl HostList {
                 list.push_host(HostProfile::new(nickname, &connection.host, connection.port));
             }
         }
-        if entries.is_empty() {
+        // Not beside readable hosts: it could bring deleted accounts back.
+        if none_readable {
             list.migrate(&[], sftp, rules);
         }
         list.refresh();
@@ -1070,6 +1072,29 @@ remote_dir = "/"
             let mut after = Memory::default();
             loaded.store(&mut after);
             assert_eq!(after.get_string(DAMAGED_KEY).as_deref(), Some(text));
+        }
+    }
+
+    #[test]
+    fn older_sftp_accounts_come_back_only_when_no_host_is_readable() {
+        let mut list = HostList::default();
+        list.save_vnc("Tower", "tower.example.com", 5907);
+        let mut storage = Memory::default();
+        for (others, expected) in [(false, true), (true, false)] {
+            if others {
+                list.save_vnc("Desk", "desk.example.com", 5900);
+            }
+            list.store(&mut storage);
+            let bad = storage.get_string(HOSTS_KEY).unwrap().replace("5907", "59070000");
+            storage.set_string(HOSTS_KEY, bad);
+            storage.set_string(
+                SFTP_WORKSPACE_KEY,
+                r#"(profiles: [(host: "a.example.com", username: "u", port: 22, remote: "/x")], host_keys: {})"#
+                    .into(),
+            );
+            let loaded = HostList::load(Some(&storage), &Rules::default());
+            let account = loaded.find_sftp("a.example.com", 22, &Rules::default());
+            assert_eq!(account.is_some(), expected);
         }
     }
 

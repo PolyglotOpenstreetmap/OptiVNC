@@ -514,7 +514,8 @@ impl OptiVncApp {
         // A password supplied in memory by the launch source (.vnc file / CLI)
         // is the device's real credential — used to connect now, and persisted
         // to the keyring on a successful connect like any other working one.
-        let password = crate::vnc_file::password_to_use(cli_password, keyring_password);
+        let from_file = initial.as_ref().is_some_and(|init| init.vnc_file.is_some());
+        let password = launch_password(cli_password, from_file, keyring_password);
 
         let auto_connect = stored_auto_connect || cli_auto_connect;
 
@@ -2315,7 +2316,7 @@ impl OptiVncApp {
         let before = self.sessions.ids();
         let (saved, ready) = Self::keyring_lookup(host, &port.to_string());
         let ready = ready || auto_connect || password.is_some();
-        let credential = (crate::vnc_file::password_to_use(password, saved), ready);
+        let credential = (launch_password(password, vnc_file.is_some(), saved), ready);
         self.show_endpoint_with(host, port, credential);
         if let Some(path) = vnc_file {
             self.with_focused(|a| a.note_vnc_file(path));
@@ -2719,6 +2720,16 @@ fn read_only_banner(painter: &egui::Painter, img: Rect) {
     painter.galley(rect.min + vec2(12.0, 8.0), galley, Color32::WHITE);
 }
 
+/// The password to start with: the `given` one, else the `stored` one. Only
+/// a `.vnc` file can hold a password that was cut short.
+fn launch_password(given: Option<String>, from_file: bool, stored: String) -> String {
+    if from_file {
+        crate::vnc_file::password_to_use(given, stored)
+    } else {
+        given.unwrap_or(stored)
+    }
+}
+
 /// The .vnc file saved for `host:port`: with the password only when there
 /// is one and the user chose to include it.
 fn vnc_file_content(host: &str, port: u16, password: &str, include_password: bool) -> String {
@@ -3014,6 +3025,15 @@ mod session_tests {
                 assert_eq!(a.s.selected_connection, None);
             }
         });
+    }
+
+    #[test]
+    fn a_password_from_another_program_is_used_as_given() {
+        let given = || Some("12345678".to_string());
+        let stored = || "12345678-old".to_string();
+        assert_eq!(launch_password(given(), false, stored()), "12345678");
+        assert_eq!(launch_password(given(), true, stored()), "12345678-old");
+        assert_eq!(launch_password(None, false, stored()), "12345678-old");
     }
 
     #[test]

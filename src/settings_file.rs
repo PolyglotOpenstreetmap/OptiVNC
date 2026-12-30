@@ -6,7 +6,7 @@
 
 use std::collections::HashMap;
 use std::io::{ErrorKind, Write as _};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 const FILE: &str = "app.ron";
@@ -72,15 +72,33 @@ pub(crate) fn repair(folder: &Path) -> Option<String> {
         Ok(()) => format!("The damaged file is kept as {}.", kept.display()),
         Err(error) => format!("The damaged file could not be kept: {error}."),
     };
-    let restored = std::fs::read(folder.join(GOOD_COPY))
-        .ok()
-        .filter(|bytes| usable(bytes))
-        .is_some_and(|bytes| write_whole(&path, &bytes).is_ok());
-    Some(if restored {
-        format!("The settings file was damaged. An earlier copy was put back; the last changes may be missing. {kept}")
-    } else {
-        format!("The settings file was damaged and there is no good copy, so OptiVNC starts with empty settings. {kept}")
+    let copy = folder.join(GOOD_COPY);
+    let good = std::fs::read(&copy).ok().filter(|bytes| usable(bytes));
+    Some(match good.map(|bytes| write_whole(&path, &bytes)) {
+        Some(Ok(())) => format!(
+            "The settings file was damaged. An earlier copy was put back; the last changes may be missing. {kept}"
+        ),
+        Some(Err(error)) => format!(
+            "The settings file was damaged and the good copy could not be put back ({error}), so \
+             OptiVNC starts with empty settings. The good copy is {}. {kept}",
+            set_aside(&copy).display()
+        ),
+        None => format!(
+            "The settings file was damaged and there is no good copy, so OptiVNC starts with empty settings. {kept}"
+        ),
     })
+}
+
+/// Rename the good copy, so that a backup of the empty settings does not
+/// replace it. Returns where it is.
+fn set_aside(copy: &Path) -> PathBuf {
+    let free = (1..100)
+        .map(|n| copy.with_file_name(format!("{FILE}.good-{n}")))
+        .find(|path| !path.exists());
+    match free {
+        Some(path) if std::fs::rename(copy, &path).is_ok() => path,
+        _ => copy.to_path_buf(),
+    }
 }
 
 #[cfg(test)]
@@ -112,6 +130,24 @@ mod tests {
             assert_eq!(read(folder, DAMAGED).as_deref(), Some(damaged));
         }
         assert_eq!(std::fs::read_dir(folder).unwrap().count(), 3, "no other files left");
+    }
+
+    #[test]
+    fn a_good_copy_that_cannot_be_put_back_is_not_lost() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path();
+        std::fs::write(folder.join(FILE), OLD).unwrap();
+        back_up(folder);
+        std::fs::write(folder.join(FILE), "").unwrap();
+        // In the way of writing the settings file.
+        std::fs::create_dir(folder.join(format!("app.{}.part", std::process::id()))).unwrap();
+        let note = repair(folder).unwrap();
+        assert!(note.contains("could not be put back") && note.contains("good-1"), "{note}");
+        // The empty settings are saved, and backed up.
+        std::fs::write(folder.join(FILE), "{}").unwrap();
+        back_up(folder);
+        assert_eq!(read(folder, GOOD_COPY).as_deref(), Some("{}"));
+        assert_eq!(read(folder, "app.ron.good-1").as_deref(), Some(OLD));
     }
 
     #[test]
