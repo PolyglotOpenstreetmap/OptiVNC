@@ -1,4 +1,5 @@
 use std::sync::Arc;
+use std::time::Duration;
 
 use russh::client;
 use russh::keys::{HashAlg, PrivateKeyWithHashAlg, PublicKeyOrCertificate};
@@ -6,6 +7,11 @@ use russh::keys::{HashAlg, PrivateKeyWithHashAlg, PublicKeyOrCertificate};
 pub use russh::keys::PublicKey;
 
 use crate::SshKey;
+
+/// A server that has not answered for four of these is given up, so that a
+/// transfer over a dead link ends.
+pub(crate) const KEEPALIVE_INTERVAL: Duration =
+    if cfg!(test) { Duration::from_millis(300) } else { Duration::from_secs(15) };
 
 /// Decides whether a server's host key is trusted.
 ///
@@ -128,6 +134,7 @@ impl SshSession {
         }
         let config = Arc::new(client::Config {
             client_id: russh::SshId::Standard(opts.client_id.into()),
+            keepalive_interval: Some(KEEPALIVE_INTERVAL),
             ..client::Config::default()
         });
         let handler = ClientHandler {
