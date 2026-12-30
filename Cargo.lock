@@ -4065,6 +4065,7 @@ dependencies = [
  "flutter_rust_bridge",
  "optivnc_core",
  "optivnc_ssh",
+ "russh",
  "tokio",
 ]
 
