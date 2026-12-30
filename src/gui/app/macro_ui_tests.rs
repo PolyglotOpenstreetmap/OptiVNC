@@ -190,17 +190,18 @@ fn a_step_added_in_the_flow_of_a_group_goes_into_that_group() {
     assert_eq!(steps(&mut r), expected);
 }
 
+/// Playback only finds labels in the main steps.
 #[test]
-fn a_label_added_in_the_flow_of_a_group_goes_into_that_group() {
+fn the_flow_of_a_group_offers_no_label_that_nothing_could_jump_to() {
     let mut r = rig(vec![group("b", vec![wait(2)])]);
     press(&mut r, "⬡ Flow");
+    let buttons = |r: &Rig| places(r, "⚓ Label", |_| true).len();
+    assert_eq!(buttons(&r), 1);
     let node = places(&r, "◆ b (1)", |_| true)[0];
     r.click(node, 0.0);
     r.click(node, 0.0);
     settle(&mut r);
-    press_in_panel(&mut r, "⚓ Label");
-    let label = MacroStep::Label { name: "label_1".into() };
-    assert_eq!(steps(&mut r), [group("b", vec![wait(2), label])]);
+    assert_eq!(buttons(&r), 0);
 }
 
 #[test]
