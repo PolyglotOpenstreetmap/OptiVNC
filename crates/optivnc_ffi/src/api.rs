@@ -297,8 +297,8 @@ impl VncSession {
         }
     }
 
-    #[frb(sync)]
-    pub fn is_connected(&self) -> bool {
+    #[cfg(test)]
+    pub(crate) fn is_connected(&self) -> bool {
         lock(&self.inner.state)
             .session
             .as_ref()
@@ -378,11 +378,10 @@ impl VncSession {
         Ok(self.session()?.set_clipboard(&text).await?)
     }
 
-    /// Clipboard text pushed by the server since the last call (the same text
-    /// also arrives as a `Clipboard` event when a stream is active; whichever
-    /// is read first consumes it).
-    #[frb(sync)]
-    pub fn take_clipboard(&self) -> Option<String> {
+    /// Clipboard text pushed by the server since the last call. The app gets it
+    /// as a `Clipboard` event.
+    #[cfg(test)]
+    pub(crate) fn take_clipboard(&self) -> Option<String> {
         lock(&self.inner.state)
             .session
             .as_ref()
@@ -410,12 +409,6 @@ pub async fn set_pin_store_callbacks(
         Arc::new(set),
         Arc::new(clear),
     )));
-}
-
-/// Go back to the in-memory pin store.
-#[frb(sync)]
-pub fn use_memory_pin_store() {
-    vnc::set_pin_store(Arc::new(vnc::MemoryPinStore::new()));
 }
 
 /// Accept a changed certificate: pin `fingerprint` for `host:port`.
