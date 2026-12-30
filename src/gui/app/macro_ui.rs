@@ -433,6 +433,38 @@ impl MacroState {
         }
     }
 
+    fn has_sub(&self, name: &str) -> bool {
+        self.subs.iter().any(|sub| sub.name == name)
+    }
+
+    fn free_sub_name(&self) -> String {
+        let mut n = self.subs.len() + 1;
+        while self.has_sub(&format!("Sub{n}")) {
+            n += 1;
+        }
+        format!("Sub{n}")
+    }
+
+    /// Why steps `lo..=hi` cannot become a subroutine called `name`.
+    fn extract_problem(&self, lo: usize, hi: usize, name: &str) -> Option<String> {
+        if name.is_empty() {
+            return Some("The subroutine needs a name.".into());
+        }
+        if self.has_sub(name) {
+            return Some(format!("There is already a subroutine called {name}."));
+        }
+        // A jump only finds labels in the main steps.
+        self.steps[lo..=hi].iter().find_map(|step| match step {
+            MacroStep::Label { name }
+                if jumps_to(&self.steps, name)
+                    || self.subs.iter().any(|sub| jumps_to(&sub.steps, name)) =>
+            {
+                Some(format!("The label {name} is jumped to, so it has to stay in the main steps."))
+            }
+            _ => None,
+        })
+    }
+
     /// Open the step dialog, to change step `target` or to add one. With
     /// `in_branch` the step is one of the list `branch_ctx`.
     fn open_step_editor(&mut self, draft: StepDraft, target: Option<usize>, in_branch: bool) {
@@ -1511,7 +1543,7 @@ impl OptiVncApp {
                                     let lo = a.min(s);
                                     let hi = a.max(s);
                                     self.s.mac.pending_sub_group = Some((lo, hi));
-                                    self.s.mac.pending_sub_name = format!("Sub{}", self.s.mac.subs.len() + 1);
+                                    self.s.mac.pending_sub_name = self.s.mac.free_sub_name();
                                 }
                             }
                         }
@@ -1585,7 +1617,7 @@ impl OptiVncApp {
             ui.text_edit_singleline(&mut self.s.mac.new_sub_name);
             if ui.button("+ Sub").clicked() {
                 let name = self.s.mac.new_sub_name.trim().to_string();
-                if !name.is_empty() && !self.s.mac.subs.iter().any(|s| s.name == name) {
+                if !name.is_empty() && !self.s.mac.has_sub(&name) {
                     self.s.mac.subs.push(Sub {
                         name,
                         steps: vec![],
@@ -2360,11 +2392,16 @@ impl OptiVncApp {
                         confirmed = true;
                     }
                 });
+                let name = self.s.mac.pending_sub_name.trim();
+                let problem = self.s.mac.extract_problem(lo, hi, name);
+                confirmed &= problem.is_none();
+                if let Some(problem) = &problem {
+                    ui.colored_label(Color32::from_rgb(220, 80, 80), problem);
+                }
                 ui.add_space(6.0);
                 ui.horizontal(|ui| {
-                    let name_ok = !self.s.mac.pending_sub_name.trim().is_empty();
                     if ui
-                        .add_enabled(name_ok, egui::Button::new("Create"))
+                        .add_enabled(problem.is_none(), egui::Button::new("Create"))
                         .clicked()
                     {
                         confirmed = true;
@@ -3751,6 +3788,16 @@ fn set_jumpto_in_branch(branch: &mut Vec<MacroStep>, target: Option<String>) {
             branch.push(MacroStep::JumpTo { label });
         }
     }
+}
+
+/// Whether any of `steps`, or of the steps inside them, jumps to `label`.
+fn jumps_to(steps: &[MacroStep], label: &str) -> bool {
+    steps.iter().any(|step| {
+        matches!(step, MacroStep::JumpTo { label: target } if target == label)
+            || OWN_LISTS
+                .iter()
+                .any(|list| jumps_to(list.get_steps(std::slice::from_ref(step), &[]), label))
+    })
 }
 
 /// Recursively walk all steps (and nested branches) and update any

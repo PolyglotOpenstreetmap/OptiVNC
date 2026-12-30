@@ -506,3 +506,61 @@ fn recording_at_another_screen_size_moves_the_steps_there_are() {
     assert_eq!(steps[0], MacroStep::Click { x: 250, y: 150 });
     assert_eq!(steps.last(), Some(&MacroStep::Click { x: 200, y: 150 }));
 }
+
+// ── Extract to subroutine ────────────────────────────────────────────────────
+
+fn extract(r: &mut Rig, first: &str, last: &str) {
+    select(r, first, Modifiers::NONE);
+    select(r, last, Modifiers::SHIFT);
+    press(r, "⊞ Extract to subroutine");
+}
+
+#[test]
+fn a_new_subroutine_gets_a_name_of_its_own() {
+    let mut r = rig(vec![wait(1), wait(2), wait(3)]);
+    r.state(|s| s.mac.subs = vec![Sub { name: "Sub2".into(), steps: vec![] }]);
+    extract(&mut r, "Wait 1 ms", "Wait 2 ms");
+    press(&mut r, "Create");
+    let names = r.state(|s| s.mac.subs.iter().map(|s| s.name.clone()).collect::<Vec<_>>());
+    assert_eq!(names, ["Sub2", "Sub3"]);
+    assert_eq!(steps(&mut r), [MacroStep::CallSub { name: "Sub3".into() }, wait(3)]);
+}
+
+#[test]
+fn a_new_subroutine_cannot_take_the_name_of_another() {
+    let mut r = rig(vec![wait(1), wait(2)]);
+    extract(&mut r, "Wait 1 ms", "Wait 2 ms");
+    r.state(|s| {
+        s.mac.subs = vec![Sub { name: "login".into(), steps: vec![] }];
+        s.mac.pending_sub_name = " login ".into();
+    });
+    settle(&mut r);
+    press(&mut r, "Create");
+    fill(&mut r, "Name:", "");
+    r.frame(vec![key(Key::Enter, true, Modifiers::NONE)]);
+    settle(&mut r);
+    assert_eq!(steps(&mut r), [wait(1), wait(2)]);
+    assert!(shown(&r, "already a subroutine called login"));
+}
+
+#[test]
+fn a_label_that_is_jumped_to_stays_in_the_main_steps() {
+    let label = MacroStep::Label { name: "again".into() };
+    let jump = MacroStep::JumpTo { label: "again".into() };
+    let retry = MacroStep::IfPixelMatch {
+        x: 1,
+        y: 1,
+        r: 1,
+        g: 1,
+        b: 1,
+        tolerance: 1,
+        on_pass: vec![],
+        on_fail: vec![jump],
+    };
+    let all = vec![label, wait(1), retry];
+    let mut r = rig(all.clone());
+    extract(&mut r, ":again", "Wait 1 ms");
+    press(&mut r, "Create");
+    assert_eq!(steps(&mut r), all);
+    assert!(shown(&r, "label again"), "{:?}", r.texts);
+}
