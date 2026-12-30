@@ -289,7 +289,9 @@ differently; such a check then needs a new picture at that size.
 
 - **See or supply a password.** Connections use the password stored in the
   system keyring for that address. A host without a stored password cannot
-  be looked at until you have connected to it once in OptiVNC.
+  be looked at until you have connected to it once in OptiVNC. A macro is
+  an exception to watch: text you typed while recording one is in its file
+  as it is, so `read_macro` shows it, also when it is a password.
 - **Reach a host you did not save.** The screen tools accept nicknames
   only, and only addresses saved for that host (including those from a
   [hosts file](HOSTS.md)). An address typed by the assistant is refused.
@@ -297,10 +299,11 @@ differently; such a check then needs a new picture at that size.
   writes only to its `exchange` folder (downloads) and, with
   `edit_macros`, its `macros` folder.
 
-Connections follow the encryption setting you chose in OptiVNC, and each
-tool call makes its own short connection. A host that accepts only one
-viewer at a time may therefore drop your own session while the assistant
-is using it. The host list is read afresh on
+Connections follow the encryption setting you chose in OptiVNC, and are
+kept for two minutes after a call (see
+[Working on one screen](#working-on-one-screen)). A host that accepts only
+one viewer at a time may therefore drop your own session while the
+assistant is using it, and until those two minutes are over. The host list is read afresh on
 every call, so changes made in OptiVNC show up without a restart.
 
 Keep in mind what `view_screens` shares: a screenshot goes to the assistant

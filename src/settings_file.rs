@@ -29,7 +29,7 @@ fn usable(bytes: &[u8]) -> bool {
 }
 
 /// Replace `path` in one step, so that it is never half written.
-fn write_whole(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+pub(crate) fn write_whole(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     let partial = path.with_extension(format!("{}.part", std::process::id()));
     let mut file = std::fs::File::create(&partial)?;
     let written = file.write_all(bytes).and_then(|()| file.sync_all());

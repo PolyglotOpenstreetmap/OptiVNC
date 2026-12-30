@@ -656,3 +656,59 @@ fn an_image_check_keeps_the_picture_of_its_area() {
     let picture = image::load_from_memory(&png).unwrap();
     assert_eq!((picture.width(), picture.height()), (30, 40));
 }
+
+// ── Save and load ────────────────────────────────────────────────────────────
+
+#[test]
+fn saving_typed_text_says_that_it_can_be_read_in_the_file() {
+    let folder = tempfile::tempdir().unwrap();
+    let file = folder.path().join("m.json");
+    let mut r = rig(vec![wait(1)]);
+    choose(&mut r, "💾 Save", &file);
+    let status = r.state(|s| s.status.clone());
+    assert!(status.starts_with("Saved") && !status.contains("password"), "{status}");
+
+    let typed = MacroStep::TypeText { text: "secret".into() };
+    r.state(|s| s.mac.steps = vec![group("sign in", vec![typed])]);
+    choose(&mut r, "💾 Save", &file);
+    let status = r.state(|s| s.status.clone());
+    assert!(status.starts_with("Saved") && status.contains("password"), "{status}");
+}
+
+#[test]
+fn loading_asks_before_it_replaces_steps_that_were_not_saved() {
+    let folder = tempfile::tempdir().unwrap();
+    let other = folder.path().join("other.json");
+    std::fs::write(&other, r#"{"name": "other", "steps": [{"type": "wait_ms", "ms": 9}]}"#).unwrap();
+    let mut r = rig(vec![wait(1)]);
+    choose(&mut r, "📂 Load", &other);
+    assert_eq!(steps(&mut r), [wait(1)]);
+    press(&mut r, "Cancel");
+    assert_eq!(steps(&mut r), [wait(1)]);
+    choose(&mut r, "📂 Load", &other);
+    press(&mut r, "Load another");
+    assert_eq!(steps(&mut r), [wait(9)]);
+
+    // What was just loaded or saved can be loaded again.
+    r.state(|s| s.mac.steps.push(wait(2)));
+    choose(&mut r, "💾 Save", &folder.path().join("mine.json"));
+    choose(&mut r, "📂 Load", &other);
+    assert_eq!(steps(&mut r), [wait(9)]);
+    choose(&mut r, "📂 Load", &folder.path().join("mine.json"));
+    assert_eq!(steps(&mut r), [wait(9), wait(2)]);
+}
+
+/// A second name of the old file still has the old macro: the file was
+/// replaced, not emptied and written again.
+#[test]
+fn saving_never_leaves_half_a_macro() {
+    let folder = tempfile::tempdir().unwrap();
+    let (file, second) = (folder.path().join("m.json"), folder.path().join("second"));
+    let path = file.to_str().unwrap();
+    Macro::new("old").save(path).unwrap();
+    std::fs::hard_link(&file, &second).unwrap();
+    Macro::new("new").save(path).unwrap();
+    assert_eq!(Macro::load(path).unwrap().name, "new");
+    assert_eq!(Macro::load(second.to_str().unwrap()).unwrap().name, "old");
+    assert_eq!(std::fs::read_dir(folder.path()).unwrap().count(), 2);
+}

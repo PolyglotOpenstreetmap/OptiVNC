@@ -174,14 +174,14 @@ pub enum MacroStep {
 }
 
 /// A named, reusable sequence of steps.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Sub {
     pub name: String,
     #[serde(default)]
     pub steps: Vec<MacroStep>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Macro {
     pub name: String,
     pub steps: Vec<MacroStep>,
@@ -292,7 +292,7 @@ impl Macro {
 
     pub fn save(&self, path: &str) -> anyhow::Result<()> {
         let json = serde_json::to_string_pretty(self)?;
-        std::fs::write(path, json)?;
+        crate::settings_file::write_whole(path.as_ref(), json.as_bytes())?;
         Ok(())
     }
 

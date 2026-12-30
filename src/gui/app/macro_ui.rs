@@ -287,6 +287,10 @@ pub(super) struct MacroState {
     overlays: Vec<VerifyOverlay>,
     /// Named reusable subroutines (CallSub steps refer to these by name).
     subs: Vec<Sub>,
+    /// The macro as it was last saved or loaded.
+    saved: Option<Macro>,
+    /// Show the question before a load replaces unsaved steps.
+    confirm_load: bool,
     /// Pending name for the "add subroutine" input field.
     new_sub_name: String,
 
@@ -372,6 +376,8 @@ impl Default for MacroState {
             steps: Vec::new(),
             overlays: Vec::new(),
             subs: Vec::new(),
+            saved: None,
+            confirm_load: false,
             new_sub_name: String::new(),
             recording: false,
             last_recorded_at: None,
@@ -435,6 +441,11 @@ impl MacroState {
             record_h: self.record_h,
             subs: self.subs.clone(),
         }
+    }
+
+    fn unsaved(&self) -> bool {
+        !(self.steps.is_empty() && self.subs.is_empty())
+            && self.saved.as_ref() != Some(&self.to_macro())
     }
 
     fn has_sub(&self, name: &str) -> bool {
@@ -792,30 +803,72 @@ impl OptiVncApp {
                 let default_name = format!("{}.json", self.s.mac.macro_name);
                 if let Some(path) = ask_for_file(Some(&default_name)) {
                     let path_str = path.to_string_lossy().to_string();
-                    match self.s.mac.to_macro().save(&path_str) {
-                        Ok(_) => self.s.status = format!("Saved → {path_str}"),
+                    let m = self.s.mac.to_macro();
+                    match m.save(&path_str) {
+                        Ok(_) => {
+                            self.s.status = format!("Saved → {path_str}");
+                            if types_text(&m.steps) || m.subs.iter().any(|s| types_text(&s.steps)) {
+                                self.s.status += "  ⚠ Typed text is in the file as it is, also a password";
+                            }
+                            self.s.mac.saved = Some(m);
+                        }
                         Err(e) => self.s.status = format!("Save error: {e}"),
                     }
                 }
             }
 
             if ui.button("📂 Load").clicked() {
-                if let Some(path) = ask_for_file(None) {
-                    match Macro::load(path.to_str().unwrap_or("")) {
-                        Ok(m) => {
-                            self.s.mac.macro_name = m.name.clone();
-                            self.s.mac.steps = m.steps;
-                            self.s.mac.record_w = m.record_w;
-                            self.s.mac.record_h = m.record_h;
-                            self.s.mac.subs = m.subs;
-                            self.s.mac.overlays.clear();
-                            self.s.mac.forget_positions(None);
-                            self.s.status = format!("Loaded \"{}\"", self.s.mac.macro_name);
-                        }
-                        Err(e) => self.s.status = format!("Load error: {e}"),
-                    }
+                if self.s.mac.unsaved() {
+                    self.s.mac.confirm_load = true;
+                } else {
+                    self.load_macro();
                 }
             }
+    }
+
+    /// Ask for a macro file and put that macro in the editor.
+    fn load_macro(&mut self) {
+        let Some(path) = ask_for_file(None) else {
+            return;
+        };
+        match Macro::load(path.to_str().unwrap_or("")) {
+            Ok(m) => {
+                self.s.mac.macro_name = m.name.clone();
+                self.s.mac.steps = m.steps.clone();
+                self.s.mac.record_w = m.record_w;
+                self.s.mac.record_h = m.record_h;
+                self.s.mac.subs = m.subs.clone();
+                self.s.mac.saved = Some(m);
+                self.s.mac.overlays.clear();
+                self.s.mac.forget_positions(None);
+                self.s.status = format!("Loaded \"{}\"", self.s.mac.macro_name);
+            }
+            Err(e) => self.s.status = format!("Load error: {e}"),
+        }
+    }
+
+    /// Asks before a load replaces steps that are in no file.
+    fn confirm_load_dialog(&mut self, ctx: &egui::Context) {
+        if !self.s.mac.confirm_load {
+            return;
+        }
+        egui::Window::new("Load another macro?")
+            .collapsible(false)
+            .resizable(false)
+            .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
+            .show(ctx, |ui| {
+                ui.label("The macro in the editor has changes that are not saved. Loading another one drops them.");
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    if ui.button("Load another").clicked() {
+                        self.s.mac.confirm_load = false;
+                        self.load_macro();
+                    }
+                    if ui.button("Cancel").clicked() {
+                        self.s.mac.confirm_load = false;
+                    }
+                });
+            });
     }
 
     /// Right-hand panel: the step list or the flow graph.
@@ -852,6 +905,8 @@ impl OptiVncApp {
 
         // "Name this subroutine" modal
         self.sub_name_dialog(ctx);
+
+        self.confirm_load_dialog(ctx);
     }
 
     /// Verify regions, click targets and playback progress over the VNC image.
@@ -3802,14 +3857,22 @@ fn set_jumpto_in_branch(branch: &mut Vec<MacroStep>, target: Option<String>) {
     }
 }
 
-/// Whether any of `steps`, or of the steps inside them, jumps to `label`.
-fn jumps_to(steps: &[MacroStep], label: &str) -> bool {
+/// Whether `wanted` holds for any of `steps` or of the steps inside them.
+fn any_step(steps: &[MacroStep], wanted: &dyn Fn(&MacroStep) -> bool) -> bool {
     steps.iter().any(|step| {
-        matches!(step, MacroStep::JumpTo { label: target } if target == label)
-            || OWN_LISTS
-                .iter()
-                .any(|list| jumps_to(list.get_steps(std::slice::from_ref(step), &[]), label))
+        let inside = |list: &BranchCtx| {
+            any_step(list.get_steps(std::slice::from_ref(step), &[]), wanted)
+        };
+        wanted(step) || OWN_LISTS.iter().any(inside)
     })
+}
+
+fn jumps_to(steps: &[MacroStep], label: &str) -> bool {
+    any_step(steps, &|step| matches!(step, MacroStep::JumpTo { label: to } if to == label))
+}
+
+fn types_text(steps: &[MacroStep]) -> bool {
+    any_step(steps, &|step| matches!(step, MacroStep::TypeText { .. }))
 }
 
 /// Recursively walk all steps (and nested branches) and update any
