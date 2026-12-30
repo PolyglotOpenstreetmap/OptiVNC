@@ -8,7 +8,6 @@ use egui::{Color32, CornerRadius, FontId, Painter, Rect, Stroke, vec2};
 pub enum RegionStatus {
     /// Not yet checked (authoring / idle)
     Pending,
-    Pass,
     Fail,
 }
 
@@ -23,12 +22,6 @@ pub struct VerifyOverlay {
     pub vnc_w: u16,
     pub vnc_h: u16,
     pub label: String,
-    /// Sampled colour used during playback comparison (color mode only)
-    pub expected_r: u8,
-    pub expected_g: u8,
-    pub expected_b: u8,
-    pub tolerance: u8,
-    pub timeout_ms: u64,
     pub status: RegionStatus,
     /// When Some, this overlay was created with OCR mode and holds the expected text.
     pub ocr_expected: Option<String>,
@@ -42,9 +35,6 @@ impl VerifyOverlay {
         vnc_w: u16,
         vnc_h: u16,
         label: impl Into<String>,
-        expected_r: u8,
-        expected_g: u8,
-        expected_b: u8,
     ) -> Self {
         Self {
             step_idx,
@@ -53,11 +43,6 @@ impl VerifyOverlay {
             vnc_w,
             vnc_h,
             label: label.into(),
-            expected_r,
-            expected_g,
-            expected_b,
-            tolerance: 20,
-            timeout_ms: 3_000,
             status: RegionStatus::Pending,
             ocr_expected: None,
         }
@@ -79,11 +64,6 @@ impl VerifyOverlay {
             vnc_w,
             vnc_h,
             label: label.into(),
-            expected_r: 0,
-            expected_g: 0,
-            expected_b: 0,
-            tolerance: 0,
-            timeout_ms: 5_000,
             status: RegionStatus::Pending,
             ocr_expected: Some(expected_text.into()),
         }
@@ -101,7 +81,6 @@ impl VerifyOverlay {
     pub fn fill(&self) -> Color32 {
         match self.status {
             RegionStatus::Pending => Color32::from_rgba_unmultiplied(30, 130, 255, 55),
-            RegionStatus::Pass => Color32::from_rgba_unmultiplied(30, 200, 30, 55),
             RegionStatus::Fail => Color32::from_rgba_unmultiplied(220, 30, 30, 55),
         }
     }
@@ -109,7 +88,6 @@ impl VerifyOverlay {
     pub fn stroke(&self) -> Color32 {
         match self.status {
             RegionStatus::Pending => Color32::from_rgb(80, 160, 255),
-            RegionStatus::Pass => Color32::from_rgb(40, 210, 40),
             RegionStatus::Fail => Color32::from_rgb(230, 40, 40),
         }
     }
@@ -117,7 +95,6 @@ impl VerifyOverlay {
     pub fn icon(&self) -> &'static str {
         match self.status {
             RegionStatus::Pending => "🔲",
-            RegionStatus::Pass => "✅",
             RegionStatus::Fail => "❌",
         }
     }

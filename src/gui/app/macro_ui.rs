@@ -43,7 +43,7 @@ enum FlowSubView {
 // ── Branch editor context ─────────────────────────────────────────────────────
 
 /// Identifies which nested `Vec<MacroStep>` the branch editor is currently operating on.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 enum BranchCtx {
     GroupSteps(usize),  // steps[i].steps
     RepeatSteps(usize), // steps[i].steps  (for Repeat)
@@ -55,33 +55,22 @@ enum BranchCtx {
 
 impl BranchCtx {
     fn title(&self, steps: &[MacroStep], subs: &[Sub]) -> String {
+        let step = |i: &usize| {
+            let step = steps.get(*i).map(fmt_step).unwrap_or_default();
+            step.chars().take(24).collect::<String>()
+        };
         match self {
-            BranchCtx::GroupSteps(i) => {
-                if let MacroStep::Group { name, .. } = &steps[*i] {
-                    format!("◆ {name} — child steps")
-                } else {
-                    "Group — child steps".into()
-                }
-            }
-            BranchCtx::RepeatSteps(i) => {
-                if let MacroStep::Repeat { count, .. } = &steps[*i] {
-                    format!("↺ Repeat ×{count} — loop body")
-                } else {
-                    "Repeat — loop body".into()
-                }
-            }
-            BranchCtx::IfPass(i) => format!(
-                "✓ On Pass  ({})",
-                fmt_step(&steps[*i]).chars().take(24).collect::<String>()
-            ),
-            BranchCtx::IfFail(i) => format!(
-                "✗ On Fail  ({})",
-                fmt_step(&steps[*i]).chars().take(24).collect::<String>()
-            ),
-            BranchCtx::OnTimeout(i) => format!(
-                "⏱ On Timeout  ({})",
-                fmt_step(&steps[*i]).chars().take(24).collect::<String>()
-            ),
+            BranchCtx::GroupSteps(i) => match steps.get(*i) {
+                Some(MacroStep::Group { name, .. }) => format!("◆ {name} — child steps"),
+                _ => "Group — child steps".into(),
+            },
+            BranchCtx::RepeatSteps(i) => match steps.get(*i) {
+                Some(MacroStep::Repeat { count, .. }) => format!("↺ Repeat ×{count} — loop body"),
+                _ => "Repeat — loop body".into(),
+            },
+            BranchCtx::IfPass(i) => format!("✓ On Pass  ({})", step(i)),
+            BranchCtx::IfFail(i) => format!("✗ On Fail  ({})", step(i)),
+            BranchCtx::OnTimeout(i) => format!("⏱ On Timeout  ({})", step(i)),
             BranchCtx::SubSteps(i) => format!(
                 "Sub «{}»",
                 subs.get(*i).map(|s| s.name.as_str()).unwrap_or("?")
@@ -130,8 +119,8 @@ impl BranchCtx {
 
     fn set_steps(
         &self,
-        steps: &mut Vec<MacroStep>,
-        subs: &mut Vec<Sub>,
+        steps: &mut [MacroStep],
+        subs: &mut [Sub],
         new_steps: Vec<MacroStep>,
     ) {
         match self {
@@ -170,6 +159,24 @@ impl BranchCtx {
                 }
             }
         }
+    }
+}
+
+/// Every list of steps a step can have, seen from the step alone.
+const OWN_LISTS: [BranchCtx; 5] = [
+    BranchCtx::GroupSteps(0),
+    BranchCtx::RepeatSteps(0),
+    BranchCtx::IfPass(0),
+    BranchCtx::IfFail(0),
+    BranchCtx::OnTimeout(0),
+];
+
+/// Give `new`, made in the step dialog, the steps inside the step it
+/// replaces: the dialog does not show those.
+fn keep_children(new: &mut MacroStep, old: &MacroStep) {
+    for list in OWN_LISTS {
+        let steps = list.get_steps(std::slice::from_ref(old), &[]).to_vec();
+        list.set_steps(std::slice::from_mut(new), &mut [], steps);
     }
 }
 
@@ -257,6 +264,13 @@ impl StepDraft {
                 d.timeout_ms = "3000".into();
             }
             10 => d.timeout_ms = "5000".into(),
+            14 => d.tolerance = "10".into(),
+            15 => d.tolerance = "20".into(),
+            20 => {
+                d.tolerance = "10".into();
+                d.match_pct = "0.95".into();
+                d.timeout_ms = "3000".into();
+            }
             21 => d.count = "3".into(),
             _ => {}
         }
@@ -273,6 +287,10 @@ pub(super) struct MacroState {
     overlays: Vec<VerifyOverlay>,
     /// Named reusable subroutines (CallSub steps refer to these by name).
     subs: Vec<Sub>,
+    /// The macro as it was last saved or loaded.
+    saved: Option<Macro>,
+    /// Show the question before a load replaces unsaved steps.
+    confirm_load: bool,
     /// Pending name for the "add subroutine" input field.
     new_sub_name: String,
 
@@ -297,8 +315,6 @@ pub(super) struct MacroState {
     // ── Interaction mode ──────────────────────────────────────────────────────
     mode: Mode,
     drag: Option<DragState>,
-    /// Step index the next verify region will be attached to
-    attach_to_step: usize,
     // ── Label dialog ──────────────────────────────────────────────────────────
     pending_region: Option<(u16, u16, u16, u16)>,
     pending_label: String,
@@ -325,8 +341,6 @@ pub(super) struct MacroState {
     branch_sel: Option<usize>,
     /// When true the step-editor dialog writes into the branch instead of main steps.
     branch_edit_mode: bool,
-    branch_draft: StepDraft,
-    branch_edit_target: Option<usize>,
 
     // ── Playback control ──────────────────────────────────────────────────────
     play_paused: bool,
@@ -338,7 +352,8 @@ pub(super) struct MacroState {
 
     // ── Step editor ───────────────────────────────────────────────────────────
     step_editor_open: bool,
-    /// `Some(i)` = editing existing step i; `None` = adding a new step
+    /// `Some(i)` = editing existing step i (of the branch in
+    /// `branch_edit_mode`); `None` = adding a new step
     edit_target: Option<usize>,
     step_draft: StepDraft,
 
@@ -361,6 +376,8 @@ impl Default for MacroState {
             steps: Vec::new(),
             overlays: Vec::new(),
             subs: Vec::new(),
+            saved: None,
+            confirm_load: false,
             new_sub_name: String::new(),
             recording: false,
             last_recorded_at: None,
@@ -371,7 +388,6 @@ impl Default for MacroState {
             playing_step: None,
             mode: Mode::Normal,
             drag: None,
-            attach_to_step: 0,
             pending_region: None,
             pending_label: String::new(),
             pending_verify_mode: VerifyMode::Color,
@@ -386,8 +402,6 @@ impl Default for MacroState {
             branch_ctx: None,
             branch_sel: None,
             branch_edit_mode: false,
-            branch_draft: StepDraft::default(),
-            branch_edit_target: None,
             play_paused: false,
             play_paused_reason: String::new(),
             record_w: 0,
@@ -416,6 +430,224 @@ impl MacroState {
         self.playing_step = None;
         self.playback_step_start = None;
         true
+    }
+
+    /// The macro in the editor.
+    fn to_macro(&self) -> Macro {
+        Macro {
+            name: self.macro_name.clone(),
+            steps: self.steps.clone(),
+            record_w: self.record_w,
+            record_h: self.record_h,
+            subs: self.subs.clone(),
+        }
+    }
+
+    fn unsaved(&self) -> bool {
+        !(self.steps.is_empty() && self.subs.is_empty())
+            && self.saved.as_ref() != Some(&self.to_macro())
+    }
+
+    fn has_sub(&self, name: &str) -> bool {
+        self.subs.iter().any(|sub| sub.name == name)
+    }
+
+    fn free_sub_name(&self) -> String {
+        let mut n = self.subs.len() + 1;
+        while self.has_sub(&format!("Sub{n}")) {
+            n += 1;
+        }
+        format!("Sub{n}")
+    }
+
+    /// Why steps `lo..=hi` cannot become a subroutine called `name`.
+    fn extract_problem(&self, lo: usize, hi: usize, name: &str) -> Option<String> {
+        if name.is_empty() {
+            return Some("The subroutine needs a name.".into());
+        }
+        if self.has_sub(name) {
+            return Some(format!("There is already a subroutine called {name}."));
+        }
+        // A jump only finds labels in the main steps.
+        self.steps[lo..=hi].iter().find_map(|step| match step {
+            MacroStep::Label { name }
+                if jumps_to(&self.steps, name)
+                    || self.subs.iter().any(|sub| jumps_to(&sub.steps, name)) =>
+            {
+                Some(format!("The label {name} is jumped to, so it has to stay in the main steps."))
+            }
+            _ => None,
+        })
+    }
+
+    /// Open the step dialog, to change step `target` or to add one. With
+    /// `in_branch` the step is one of the list `branch_ctx`.
+    fn open_step_editor(&mut self, draft: StepDraft, target: Option<usize>, in_branch: bool) {
+        self.step_draft = draft;
+        self.edit_target = target;
+        self.branch_edit_mode = in_branch;
+        self.step_editor_open = true;
+    }
+
+    fn close_step_editor(&mut self) {
+        self.step_editor_open = false;
+        self.edit_target = None;
+        self.branch_edit_mode = false;
+    }
+
+    /// Open the window with the steps inside a step or subroutine.
+    fn open_branch_editor(&mut self, ctx: BranchCtx) {
+        if self.branch_edit_mode {
+            // It was for the list shown until now.
+            self.close_step_editor();
+        }
+        self.branch_ctx = Some(ctx);
+        self.branch_editor_open = true;
+        self.branch_sel = None;
+    }
+
+    fn close_branch_editor(&mut self) {
+        if self.branch_edit_mode {
+            self.close_step_editor();
+        }
+        self.branch_ctx = None;
+        self.branch_editor_open = false;
+        self.branch_sel = None;
+    }
+
+    /// Replace the steps inside a step or subroutine. A dialog open on one
+    /// of them closes, as they may be renumbered.
+    fn set_branch(&mut self, ctx: &BranchCtx, steps: Vec<MacroStep>) {
+        if self.branch_edit_mode {
+            self.close_step_editor();
+        }
+        self.branch_sel = self.branch_sel.filter(|sel| *sel < steps.len());
+        self.flow_sub_selected = None;
+        ctx.set_steps(&mut self.steps, &mut self.subs, steps);
+    }
+
+    fn select(&mut self, step: Option<usize>) {
+        self.selected_step = step;
+        self.range_anchor = step;
+    }
+
+    /// The main steps (or subroutines) were renumbered or replaced: close
+    /// all that is open on one of them. `selected` is the step to select.
+    fn forget_positions(&mut self, selected: Option<usize>) {
+        self.close_step_editor();
+        self.close_branch_editor();
+        self.pending_sub_group = None;
+        self.flow_sub_view = None;
+        self.flow_sub_selected = None;
+        self.select(selected);
+    }
+
+    /// Give the areas drawn on the screen the new number of their step, or
+    /// drop them when it is gone.
+    fn renumber_overlays(&mut self, new: impl Fn(usize) -> Option<usize>) {
+        self.overlays.retain_mut(|o| new(o.step_idx).map(|i| o.step_idx = i).is_some());
+    }
+
+    fn insert_step(&mut self, at: usize, step: MacroStep) {
+        self.steps.insert(at, step);
+        self.renumber_overlays(|i| Some(if i >= at { i + 1 } else { i }));
+        self.forget_positions(Some(at));
+    }
+
+    fn delete_step(&mut self, at: usize) {
+        self.steps.remove(at);
+        self.renumber_overlays(|i| match i {
+            i if i == at => None,
+            i if i > at => Some(i - 1),
+            i => Some(i),
+        });
+        let selected = match self.selected_step {
+            Some(s) if s == at => at.checked_sub(1),
+            Some(s) if s > at => Some(s - 1),
+            other => other,
+        };
+        self.forget_positions(selected);
+    }
+
+    /// Swap two steps; `to` is where the selected one goes.
+    fn move_step(&mut self, from: usize, to: usize) {
+        self.steps.swap(from, to);
+        self.renumber_overlays(|i| match i {
+            i if i == from => Some(to),
+            i if i == to => Some(from),
+            i => Some(i),
+        });
+        self.forget_positions(Some(to));
+    }
+
+    /// Put what was filled in in the step dialog where it belongs.
+    fn apply_step(&mut self, mut step: MacroStep) {
+        if self.branch_edit_mode {
+            let Some(ctx) = self.branch_ctx.clone() else {
+                return;
+            };
+            let mut working = ctx.get_steps(&self.steps, &self.subs).to_vec();
+            if let Some(idx) = self.edit_target {
+                keep_children(&mut step, &working[idx]);
+                working[idx] = step;
+                ctx.set_steps(&mut self.steps, &mut self.subs, working);
+            } else {
+                let at = self.branch_sel.map_or(working.len(), |s| (s + 1).min(working.len()));
+                working.insert(at, step);
+                self.set_branch(&ctx, working);
+                self.branch_sel = Some(at);
+                if self.flow_branch().as_ref() == Some(&ctx) {
+                    self.flow_sub_selected = Some(at);
+                }
+            }
+        } else if let Some(idx) = self.edit_target {
+            // Cascade-rename: if a Label's name changed, update all
+            // JumpTo steps (everywhere) that pointed to the old name.
+            if let (MacroStep::Label { name: new }, MacroStep::Label { name: old }) =
+                (&step, &self.steps[idx])
+                && new != old
+            {
+                let old = old.clone();
+                rename_label_references(&mut self.steps, &old, new);
+                for sub in &mut self.subs {
+                    rename_label_references(&mut sub.steps, &old, new);
+                }
+            }
+            keep_children(&mut step, &self.steps[idx]);
+            let old = std::mem::replace(&mut self.steps[idx], step);
+            if std::mem::discriminant(&old) != std::mem::discriminant(&self.steps[idx]) {
+                // A window with the steps inside it has nothing to show now.
+                self.forget_positions(Some(idx));
+            }
+        } else {
+            let at = self.selected_step.map_or(self.steps.len(), |s| (s + 1).min(self.steps.len()));
+            self.insert_step(at, step);
+        }
+    }
+
+    /// The list of steps the flow panel shows, if not the main one.
+    fn flow_branch(&self) -> Option<BranchCtx> {
+        match self.flow_sub_view.as_ref()? {
+            FlowSubView::Sub(name) => {
+                self.subs.iter().position(|sub| &sub.name == name).map(BranchCtx::SubSteps)
+            }
+            FlowSubView::Group(i) => Some(BranchCtx::GroupSteps(*i)),
+            FlowSubView::Repeat(i) => Some(BranchCtx::RepeatSteps(*i)),
+        }
+    }
+
+    /// Insert a step into the list of steps the flow panel shows.
+    fn insert_in_flow(&mut self, at: usize, step: MacroStep) {
+        if let Some(ctx) = self.flow_branch() {
+            let mut branch = ctx.get_steps(&self.steps, &self.subs).to_vec();
+            let at = at.min(branch.len());
+            branch.insert(at, step);
+            self.set_branch(&ctx, branch);
+            self.flow_sub_selected = Some(at);
+        } else {
+            let at = at.min(self.steps.len());
+            self.insert_step(at, step);
+        }
     }
 
     pub(super) fn halt(&mut self) {
@@ -476,10 +708,9 @@ impl OptiVncApp {
                 {
                     self.s.mac.recording = true;
                     self.s.mac.last_recorded_at = None;
-                    self.s.mac.record_w = self.s.vnc_w;
-                    self.s.mac.record_h = self.s.vnc_h;
+                    self.fit_to_screen();
                     // Do NOT clear steps — new steps are appended after the existing ones
-                    self.s.mac.selected_step = self.s.mac.steps.len().checked_sub(1);
+                    self.s.mac.select(self.s.mac.steps.len().checked_sub(1));
                     self.s.status = "Recording… (appending)".into();
                 }
             }
@@ -560,7 +791,6 @@ impl OptiVncApp {
                     self.s.mac.mode = if drawing {
                         Mode::Normal
                     } else {
-                        self.s.mac.attach_to_step = self.s.mac.steps.len().saturating_sub(1);
                         Mode::DrawVerify
                     };
                 }
@@ -571,45 +801,74 @@ impl OptiVncApp {
             // Save / Load
             if ui.button("💾 Save").clicked() {
                 let default_name = format!("{}.json", self.s.mac.macro_name);
-                if let Some(path) = rfd::FileDialog::new()
-                    .add_filter("Macro JSON", &["json"])
-                    .set_file_name(&default_name)
-                    .save_file()
-                {
+                if let Some(path) = ask_for_file(Some(&default_name)) {
                     let path_str = path.to_string_lossy().to_string();
-                    let m = Macro {
-                        name: self.s.mac.macro_name.clone(),
-                        steps: self.s.mac.steps.clone(),
-                        record_w: self.s.mac.record_w,
-                        record_h: self.s.mac.record_h,
-                        subs: self.s.mac.subs.clone(),
-                    };
+                    let m = self.s.mac.to_macro();
                     match m.save(&path_str) {
-                        Ok(_) => self.s.status = format!("Saved → {path_str}"),
+                        Ok(_) => {
+                            self.s.status = format!("Saved → {path_str}");
+                            if types_text(&m.steps) || m.subs.iter().any(|s| types_text(&s.steps)) {
+                                self.s.status += "  ⚠ Typed text is in the file as it is, also a password";
+                            }
+                            self.s.mac.saved = Some(m);
+                        }
                         Err(e) => self.s.status = format!("Save error: {e}"),
                     }
                 }
             }
 
             if ui.button("📂 Load").clicked() {
-                if let Some(path) = rfd::FileDialog::new()
-                    .add_filter("Macro JSON", &["json"])
-                    .pick_file()
-                {
-                    match Macro::load(path.to_str().unwrap_or("")) {
-                        Ok(m) => {
-                            self.s.mac.macro_name = m.name.clone();
-                            self.s.mac.steps = m.steps;
-                            self.s.mac.record_w = m.record_w;
-                            self.s.mac.record_h = m.record_h;
-                            self.s.mac.subs = m.subs;
-                            self.s.mac.overlays.clear();
-                            self.s.status = format!("Loaded \"{}\"", self.s.mac.macro_name);
-                        }
-                        Err(e) => self.s.status = format!("Load error: {e}"),
-                    }
+                if self.s.mac.unsaved() {
+                    self.s.mac.confirm_load = true;
+                } else {
+                    self.load_macro();
                 }
             }
+    }
+
+    /// Ask for a macro file and put that macro in the editor.
+    fn load_macro(&mut self) {
+        let Some(path) = ask_for_file(None) else {
+            return;
+        };
+        match Macro::load(path.to_str().unwrap_or("")) {
+            Ok(m) => {
+                self.s.mac.macro_name = m.name.clone();
+                self.s.mac.steps = m.steps.clone();
+                self.s.mac.record_w = m.record_w;
+                self.s.mac.record_h = m.record_h;
+                self.s.mac.subs = m.subs.clone();
+                self.s.mac.saved = Some(m);
+                self.s.mac.overlays.clear();
+                self.s.mac.forget_positions(None);
+                self.s.status = format!("Loaded \"{}\"", self.s.mac.macro_name);
+            }
+            Err(e) => self.s.status = format!("Load error: {e}"),
+        }
+    }
+
+    /// Asks before a load replaces steps that are in no file.
+    fn confirm_load_dialog(&mut self, ctx: &egui::Context) {
+        if !self.s.mac.confirm_load {
+            return;
+        }
+        egui::Window::new("Load another macro?")
+            .collapsible(false)
+            .resizable(false)
+            .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
+            .show(ctx, |ui| {
+                ui.label("The macro in the editor has changes that are not saved. Loading another one drops them.");
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    if ui.button("Load another").clicked() {
+                        self.s.mac.confirm_load = false;
+                        self.load_macro();
+                    }
+                    if ui.button("Cancel").clicked() {
+                        self.s.mac.confirm_load = false;
+                    }
+                });
+            });
     }
 
     /// Right-hand panel: the step list or the flow graph.
@@ -646,6 +905,8 @@ impl OptiVncApp {
 
         // "Name this subroutine" modal
         self.sub_name_dialog(ctx);
+
+        self.confirm_load_dialog(ctx);
     }
 
     /// Verify regions, click targets and playback progress over the VNC image.
@@ -1011,57 +1272,90 @@ impl OptiVncApp {
 
     pub(super) fn record_double_click(&mut self, vx: u16, vy: u16) {
         if self.s.mac.recording && !self.s.read_only {
-            // Replace the single-click (and its preceding WaitMs) with a double-click
-            if matches!(self.s.mac.steps.last(), Some(MacroStep::Click { .. })) {
-                self.s.mac.steps.pop();
-                if matches!(self.s.mac.steps.last(), Some(MacroStep::WaitMs { .. })) {
-                    self.s.mac.steps.pop();
-                }
+            // Both clicks came as single ones too: they become this step.
+            let clicks = match &self.s.mac.steps[..] {
+                [.., MacroStep::Click { .. }, MacroStep::WaitMs { .. }, MacroStep::Click { .. }] => 3,
+                [.., MacroStep::Click { .. }, MacroStep::Click { .. }] => 2,
+                _ => return,
+            };
+            let first = self.s.mac.steps.len() - clicks;
+            let extracting = self.s.mac.pending_sub_group.map(|(_, hi)| hi);
+            if self.s.mac.edit_target.max(extracting) >= Some(first) {
+                self.s.mac.forget_positions(None);
             }
+            self.s.mac.steps.truncate(first);
             self.push_recorded_step(MacroStep::DoubleClick { x: vx, y: vy });
         }
     }
 
     pub(super) fn record_text(&mut self, text: &str) {
-                    // Record: merge consecutive characters into one TypeText step
-                    if self.s.mac.recording && !self.s.read_only {
-                        match self.s.mac.steps.last_mut() {
-                            Some(MacroStep::TypeText { text: existing }) => {
-                                // Extend the existing TypeText — no timing gap for continued typing
-                                existing.push_str(text);
-                            }
-                            _ => {
-                                self.push_recorded_step(MacroStep::TypeText { text: text.to_string() });
-                            }
-                        }
-                    }
+        // Record: merge consecutive characters into one TypeText step
+        if self.s.mac.recording && !self.s.read_only {
+            // Not into one that is being edited: Apply would drop them.
+            let last = self.s.mac.steps.len().checked_sub(1);
+            let edited = !self.s.mac.branch_edit_mode && self.s.mac.edit_target == last;
+            match self.s.mac.steps.last_mut() {
+                Some(MacroStep::TypeText { text: existing }) if !edited => {
+                    // Extend the existing TypeText — no timing gap for continued typing
+                    existing.push_str(text);
+                }
+                _ => {
+                    self.push_recorded_step(MacroStep::TypeText { text: text.to_string() });
+                }
+            }
+        }
     }
 
-    pub(super) fn record_key(&mut self, modifiers: egui::Modifiers, has_mod: bool, sym: u32) {
-                        if self.s.mac.recording && !self.s.read_only {
-                            if has_mod {
-                                let mut mods = Vec::new();
-                                if modifiers.shift {
-                                    mods.push(keysym::SHIFT_L);
-                                }
-                                if modifiers.ctrl {
-                                    mods.push(keysym::CTRL_L);
-                                }
-                                if modifiers.alt {
-                                    mods.push(keysym::ALT_L);
-                                }
-                                self.push_recorded_step(MacroStep::KeyCombo {
-                                    modifiers: mods,
-                                    key: sym,
-                                });
-                            } else {
-                                self.push_recorded_step(MacroStep::KeyPress { keysym: sym });
-                            }
-                        }
+    /// Record a key with the modifiers that were sent with it.
+    pub(super) fn record_key(&mut self, modifiers: egui::Modifiers, sym: u32) {
+        if self.s.mac.recording && !self.s.read_only {
+            let mut mods = Vec::new();
+            if modifiers.shift {
+                mods.push(keysym::SHIFT_L);
+            }
+            if modifiers.ctrl {
+                mods.push(keysym::CTRL_L);
+            }
+            if modifiers.alt {
+                mods.push(keysym::ALT_L);
+            }
+            self.push_recorded_step(if mods.is_empty() {
+                MacroStep::KeyPress { keysym: sym }
+            } else {
+                MacroStep::KeyCombo { modifiers: mods, key: sym }
+            });
+        }
+    }
+
+    /// Move the steps to the size the remote screen has now: what is
+    /// recorded from here on is for that size.
+    fn fit_to_screen(&mut self) {
+        let (width, height) = (self.s.vnc_w, self.s.vnc_h);
+        let mac = &mut self.s.mac;
+        if (mac.record_w, mac.record_h) == (width, height) || width == 0 || height == 0 {
+            return;
+        }
+        // An open dialog has a position of the old size filled in.
+        mac.close_step_editor();
+        let fitted = mac.to_macro().fitted(width, height);
+        mac.steps = fitted.steps;
+        mac.subs = fitted.subs;
+        (mac.record_w, mac.record_h) = (width, height);
+        for o in &mut mac.overlays {
+            if let Some(
+                MacroStep::VerifyRegion { x, y, w, h, .. }
+                | MacroStep::VerifyRegionOcr { x, y, w, h, .. }
+                | MacroStep::VerifyRegionImage { x, y, w, h, .. },
+            ) = mac.steps.get(o.step_idx)
+            {
+                (o.vnc_x, o.vnc_y, o.vnc_w, o.vnc_h) = (*x, *y, *w, *h);
+            }
+        }
     }
 
     /// Push a step while recording, inserting a WaitMs gap from the previous step if needed.
     fn push_recorded_step(&mut self, step: MacroStep) {
+        self.fit_to_screen();
         if let Some(last) = self.s.mac.last_recorded_at {
             let ms = last.elapsed().as_millis() as u64;
             if ms > 50 {
@@ -1069,8 +1363,8 @@ impl OptiVncApp {
             }
         }
         self.s.mac.last_recorded_at = Some(std::time::Instant::now());
-        self.s.mac.selected_step = Some(self.s.mac.steps.len());
         self.s.mac.steps.push(step);
+        self.s.mac.select(self.s.mac.steps.len().checked_sub(1));
     }
 
     // ── Sidebar: macro step list ──────────────────────────────────────────────
@@ -1307,7 +1601,7 @@ impl OptiVncApp {
                                     let lo = a.min(s);
                                     let hi = a.max(s);
                                     self.s.mac.pending_sub_group = Some((lo, hi));
-                                    self.s.mac.pending_sub_name = format!("Sub{}", self.s.mac.subs.len() + 1);
+                                    self.s.mac.pending_sub_name = self.s.mac.free_sub_name();
                                 }
                             }
                         }
@@ -1318,64 +1612,31 @@ impl OptiVncApp {
         // ── Apply mutations ───────────────────────────────────────────────────
 
         if let Some(idx) = to_delete {
-            self.s.mac.steps.remove(idx);
-            self.s.mac.overlays.retain(|o| o.step_idx != idx);
-            for o in &mut self.s.mac.overlays {
-                if o.step_idx > idx {
-                    o.step_idx -= 1;
-                }
-            }
-            match self.s.mac.selected_step {
-                Some(s) if s == idx => self.s.mac.selected_step = idx.checked_sub(1),
-                Some(s) if s > idx => self.s.mac.selected_step = Some(s - 1),
-                _ => {}
-            }
+            self.s.mac.delete_step(idx);
         }
 
         if let Some(idx) = to_edit {
-            self.s.mac.branch_edit_mode = false;
-            self.s.mac.step_draft = step_to_draft(&self.s.mac.steps[idx]);
-            self.s.mac.edit_target = Some(idx);
-            self.s.mac.step_editor_open = true;
+            let draft = step_to_draft(&self.s.mac.steps[idx]);
+            self.s.mac.open_step_editor(draft, Some(idx), false);
         }
 
         if let Some(ctx) = open_branch {
-            self.s.mac.branch_ctx = Some(ctx);
-            self.s.mac.branch_editor_open = true;
-            self.s.mac.branch_sel = None;
+            self.s.mac.open_branch_editor(ctx);
         }
 
         if let Some(sel) = self.s.mac.selected_step {
             if move_up && sel > 0 {
-                self.s.mac.steps.swap(sel, sel - 1);
-                for o in &mut self.s.mac.overlays {
-                    if o.step_idx == sel {
-                        o.step_idx = sel - 1;
-                    } else if o.step_idx == sel - 1 {
-                        o.step_idx = sel;
-                    }
-                }
-                self.s.mac.selected_step = Some(sel - 1);
+                self.s.mac.move_step(sel, sel - 1);
             }
             if move_down && sel + 1 < self.s.mac.steps.len() {
-                self.s.mac.steps.swap(sel, sel + 1);
-                for o in &mut self.s.mac.overlays {
-                    if o.step_idx == sel {
-                        o.step_idx = sel + 1;
-                    } else if o.step_idx == sel + 1 {
-                        o.step_idx = sel;
-                    }
-                }
-                self.s.mac.selected_step = Some(sel + 1);
+                self.s.mac.move_step(sel, sel + 1);
             }
         }
 
         // ── Add step button ───────────────────────────────────────────────────
         ui.separator();
         if ui.button("➕ Add step").clicked() {
-            self.s.mac.step_draft = StepDraft::for_type(0);
-            self.s.mac.edit_target = None;
-            self.s.mac.step_editor_open = true;
+            self.s.mac.open_step_editor(StepDraft::for_type(0), None, false);
         }
 
         // ── Subroutines ───────────────────────────────────────────────────────
@@ -1403,19 +1664,18 @@ impl OptiVncApp {
             });
         }
         if let Some(si) = sub_to_edit {
-            self.s.mac.branch_ctx = Some(BranchCtx::SubSteps(si));
-            self.s.mac.branch_editor_open = true;
-            self.s.mac.branch_sel = None;
+            self.s.mac.open_branch_editor(BranchCtx::SubSteps(si));
         }
         if let Some(si) = sub_to_delete {
             self.s.mac.subs.remove(si);
+            self.s.mac.forget_positions(self.s.mac.selected_step);
         }
 
         ui.horizontal(|ui| {
             ui.text_edit_singleline(&mut self.s.mac.new_sub_name);
             if ui.button("+ Sub").clicked() {
                 let name = self.s.mac.new_sub_name.trim().to_string();
-                if !name.is_empty() && !self.s.mac.subs.iter().any(|s| s.name == name) {
+                if !name.is_empty() && !self.s.mac.has_sub(&name) {
                     self.s.mac.subs.push(Sub {
                         name,
                         steps: vec![],
@@ -1510,16 +1770,7 @@ impl OptiVncApp {
                         });
                     }
                     VerifyMode::Image => {
-                        if self.s.mac.pending_ocr_text.is_empty() {
-                            // Re-use pending_ocr_text as a temporary reference_png store
-                            // (it's cleared when the dialog opens)
-                        }
-                        let captured = !self.s.mac.pending_label.starts_with('\x01'); // sentinel trick
-                        // Capture the reference now and show dimensions
-                        let ref_png = capture_region_png(
-                            &self.s.last_frame, self.s.vnc_w, self.s.vnc_h, x, y, w, h,
-                        );
-                        if ref_png.is_empty() {
+                        if self.s.last_frame.is_empty() {
                             ui.colored_label(
                                 egui::Color32::from_rgb(220, 80, 80),
                                 "⚠ No VNC frame available — connect and wait for a frame first.",
@@ -1538,7 +1789,6 @@ impl OptiVncApp {
                             ui.small("Defaults: tolerance = 10, match = 95 % of pixels.");
                             ui.small("Edit the step afterward to fine-tune.");
                         }
-                        let _ = captured; // suppress warning
                     }
                     VerifyMode::Ocr => {
                         if let Some(err) = &self.ocr_load_error.clone() {
@@ -1568,19 +1818,18 @@ impl OptiVncApp {
                                 ui.small("Run  ocrs <path>  in a terminal to test the models directly.");
                             }
 
-                            if !self.s.mac.pending_ocr_text.is_empty() {
-                                ui.add_space(2.0);
-                                ui.label("Expected text (edit if needed):");
-                                ui.text_edit_multiline(&mut self.s.mac.pending_ocr_text);
-                            } else if self.s.mac.ocr_ran_empty {
-                                ui.add_space(2.0);
+                            ui.add_space(2.0);
+                            ui.label("Expected text (edit if needed):");
+                            ui.text_edit_multiline(&mut self.s.mac.pending_ocr_text);
+                            let no_text = self.s.mac.pending_ocr_text.trim().is_empty();
+                            if no_text && self.s.mac.ocr_ran_empty {
                                 ui.colored_label(
                                     egui::Color32::from_rgb(200, 140, 0),
                                     "⚠ No text found — open the saved PNG to check what the engine sees.",
                                 );
                                 ui.small("Tips: select a larger area, ensure the VNC image is sharp, or zoom in.");
-                            } else {
-                                ui.small("Click \"Scan region text\" to recognize text in this region.");
+                            } else if no_text {
+                                ui.small("Click \"Scan region text\" to recognize text in this region, or type it.");
                             }
                         }
                     }
@@ -1593,15 +1842,15 @@ impl OptiVncApp {
 
                 ui.add_space(6.0);
                 ui.horizontal(|ui| {
-                    let ref_png_for_add = capture_region_png(
-                        &self.s.last_frame, self.s.vnc_w, self.s.vnc_h, x, y, w, h,
-                    );
                     let add_ok = match self.s.mac.pending_verify_mode {
                         VerifyMode::Color => true,
-                        VerifyMode::Image => !ref_png_for_add.is_empty(),
-                        VerifyMode::Ocr   => self.ocr_load_error.is_none(),
+                        VerifyMode::Image => !self.s.last_frame.is_empty(),
+                        VerifyMode::Ocr => {
+                            self.ocr_load_error.is_none()
+                                && !self.s.mac.pending_ocr_text.trim().is_empty()
+                        }
                     };
-                    if add_ok && (ui.button("Add").clicked() || enter) {
+                    if ui.add_enabled(add_ok, egui::Button::new("Add")).clicked() || (add_ok && enter) {
                         match self.s.mac.pending_verify_mode {
                             VerifyMode::Color => {
                                 let (er, eg, eb) = sample_region_color(
@@ -1617,7 +1866,7 @@ impl OptiVncApp {
                                 });
                                 let step_idx = self.s.mac.steps.len() - 1;
                                 self.s.mac.overlays.push(VerifyOverlay::new(
-                                    step_idx, x, y, w, h, &self.s.mac.pending_label, er, eg, eb,
+                                    step_idx, x, y, w, h, &self.s.mac.pending_label,
                                 ));
                                 let lbl = &self.s.mac.pending_label;
                                 self.s.status = format!(
@@ -1628,19 +1877,18 @@ impl OptiVncApp {
                                 let lbl = self.s.mac.pending_label.clone();
                                 self.s.mac.steps.push(MacroStep::VerifyRegionImage {
                                     x, y, w, h,
-                                    reference_png: ref_png_for_add,
+                                    reference_png: capture_region_png(
+                                        &self.s.last_frame, self.s.vnc_w, self.s.vnc_h, x, y, w, h,
+                                    ),
                                     tolerance: 10,
                                     match_pct: 0.95,
                                     timeout_ms: 3_000,
                                     label: lbl.clone(),
                                     on_timeout: vec![],
                                 });
-                                let (er, eg, eb) = sample_region_color(
-                                    &self.s.last_frame, self.s.vnc_w, self.s.vnc_h, x, y, w, h,
-                                );
                                 let step_idx = self.s.mac.steps.len() - 1;
                                 self.s.mac.overlays.push(VerifyOverlay::new(
-                                    step_idx, x, y, w, h, &lbl, er, eg, eb,
+                                    step_idx, x, y, w, h, &lbl,
                                 ));
                                 self.s.status = format!("Image verify \"{lbl}\" added ({w}×{h} px reference)");
                             }
@@ -1756,13 +2004,26 @@ impl OptiVncApp {
                     .get(self.s.mac.step_draft.type_idx)
                     .copied()
                     .unwrap_or("?");
+                let draft = &mut self.s.mac.step_draft;
+                let old_type = draft.type_idx;
                 egui::ComboBox::from_label("Type")
                     .selected_text(type_name)
                     .show_ui(ui, |ui| {
                         for (i, &name) in STEP_TYPE_NAMES.iter().enumerate() {
-                            ui.selectable_value(&mut self.s.mac.step_draft.type_idx, i, name);
+                            ui.selectable_value(&mut draft.type_idx, i, name);
                         }
                     });
+                if draft.type_idx != old_type {
+                    // The usual values of the new type, at the same place.
+                    let old = std::mem::take(draft);
+                    *draft = StepDraft {
+                        x: old.x,
+                        y: old.y,
+                        w: old.w,
+                        h: old.h,
+                        ..StepDraft::for_type(old.type_idx)
+                    };
+                }
                 ui.add_space(6.0);
 
                 // ── Type-specific fields ──────────────────────────────────────
@@ -2144,109 +2405,28 @@ impl OptiVncApp {
                         }
                     });
 
+                let draft = &self.s.mac.step_draft;
+                let no_text = matches!(draft.type_idx, 10 | 16) && draft.expected_text.trim().is_empty();
+                if no_text {
+                    ui.weak("Type the text to look for.");
+                }
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
-                    let is_branch = self.s.mac.branch_edit_mode;
-                    let edit_tgt = if is_branch {
-                        self.s.mac.branch_edit_target
-                    } else {
-                        self.s.mac.edit_target
-                    };
-                    let btn_label = if edit_tgt.is_some() { "Apply" } else { "Add" };
-                    if ui.button(btn_label).clicked() {
-                        let draft = if is_branch {
-                            self.s.mac.branch_draft.clone()
-                        } else {
-                            self.s.mac.step_draft.clone()
-                        };
-                        if let Some(mut step) = draft_to_step(&draft) {
-                            if is_branch {
-                                if let Some(ctx) = &self.s.mac.branch_ctx {
-                                    let mut working =
-                                        ctx.get_steps(&self.s.mac.steps, &self.s.mac.subs).to_vec();
-                                    if let Some(idx) = self.s.mac.branch_edit_target {
-                                        if let (
-                                            MacroStep::Group { steps: ns, .. },
-                                            MacroStep::Group { steps: os, .. },
-                                        ) = (&mut step, &working[idx])
-                                        {
-                                            *ns = os.clone();
-                                        }
-                                        working[idx] = step;
-                                    } else {
-                                        let at = self
-                                            .s.mac.branch_sel
-                                            .map(|s| (s + 1).min(working.len()))
-                                            .unwrap_or(working.len());
-                                        working.insert(at, step);
-                                        self.s.mac.branch_sel = Some(at);
-                                    }
-                                    ctx.clone()
-                                        .set_steps(&mut self.s.mac.steps, &mut self.s.mac.subs, working);
-                                }
-                                self.s.mac.branch_edit_target = None;
-                            } else {
-                                if let Some(idx) = self.s.mac.edit_target {
-                                    // Cascade-rename: if a Label's name changed, update all
-                                    // JumpTo steps (everywhere) that pointed to the old name.
-                                    if let (
-                                        MacroStep::Label { name: new_name },
-                                        MacroStep::Label { name: old_name },
-                                    ) = (&step, &self.s.mac.steps[idx])
-                                    {
-                                        if new_name != old_name {
-                                            let old = old_name.clone();
-                                            let new = new_name.clone();
-                                            rename_label_references(&mut self.s.mac.steps, &old, &new);
-                                            for sub in &mut self.s.mac.subs {
-                                                rename_label_references(&mut sub.steps, &old, &new);
-                                            }
-                                        }
-                                    }
-                                    // Preserve child steps when editing a Group or Repeat
-                                    if let (
-                                        MacroStep::Group { steps: new_s, .. },
-                                        MacroStep::Group { steps: old_s, .. },
-                                    ) = (&mut step, &self.s.mac.steps[idx])
-                                    {
-                                        *new_s = old_s.clone();
-                                    }
-                                    if let (
-                                        MacroStep::Repeat { steps: new_s, .. },
-                                        MacroStep::Repeat { steps: old_s, .. },
-                                    ) = (&mut step, &self.s.mac.steps[idx])
-                                    {
-                                        *new_s = old_s.clone();
-                                    }
-                                    self.s.mac.steps[idx] = step;
-                                } else {
-                                    let insert_at = self
-                                        .s.mac.selected_step
-                                        .map(|s| (s + 1).min(self.s.mac.steps.len()))
-                                        .unwrap_or(self.s.mac.steps.len());
-                                    self.s.mac.steps.insert(insert_at, step);
-                                    self.s.mac.selected_step = Some(insert_at);
-                                }
-                                self.s.mac.edit_target = None;
-                            }
-                            self.s.mac.step_editor_open = false;
-                            self.s.mac.branch_edit_mode = false;
-                        }
+                    let btn_label = if self.s.mac.edit_target.is_some() { "Apply" } else { "Add" };
+                    if ui.add_enabled(!no_text, egui::Button::new(btn_label)).clicked()
+                        && let Some(step) = draft_to_step(&self.s.mac.step_draft)
+                    {
+                        self.s.mac.apply_step(step);
+                        self.s.mac.close_step_editor();
                     }
                     if ui.button("Cancel").clicked() {
-                        self.s.mac.step_editor_open = false;
-                        self.s.mac.edit_target = None;
-                        self.s.mac.branch_edit_mode = false;
-                        self.s.mac.branch_edit_target = None;
+                        self.s.mac.close_step_editor();
                     }
                 });
             });
 
         if !open {
-            self.s.mac.step_editor_open = false;
-            self.s.mac.edit_target = None;
-            self.s.mac.branch_edit_mode = false;
-            self.s.mac.branch_edit_target = None;
+            self.s.mac.close_step_editor();
         }
     }
 
@@ -2276,11 +2456,16 @@ impl OptiVncApp {
                         confirmed = true;
                     }
                 });
+                let name = self.s.mac.pending_sub_name.trim();
+                let problem = self.s.mac.extract_problem(lo, hi, name);
+                confirmed &= problem.is_none();
+                if let Some(problem) = &problem {
+                    ui.colored_label(Color32::from_rgb(220, 80, 80), problem);
+                }
                 ui.add_space(6.0);
                 ui.horizontal(|ui| {
-                    let name_ok = !self.s.mac.pending_sub_name.trim().is_empty();
                     if ui
-                        .add_enabled(name_ok, egui::Button::new("Create"))
+                        .add_enabled(problem.is_none(), egui::Button::new("Create"))
                         .clicked()
                     {
                         confirmed = true;
@@ -2294,24 +2479,20 @@ impl OptiVncApp {
         if confirmed {
             let name = self.s.mac.pending_sub_name.trim().to_string();
             let extracted: Vec<MacroStep> = self.s.mac.steps.drain(lo..=hi).collect();
-            // Fix overlays
-            self.s.mac.overlays.retain(|o| o.step_idx < lo || o.step_idx > hi);
-            for o in &mut self.s.mac.overlays {
-                if o.step_idx > hi {
-                    o.step_idx -= hi - lo;
-                }
-            }
             // Insert a CallSub in place of the extracted steps
             self.s.mac.steps
                 .insert(lo, MacroStep::CallSub { name: name.clone() });
-            self.s.mac.selected_step = Some(lo);
-            self.s.mac.range_anchor = Some(lo);
+            self.s.mac.renumber_overlays(|i| match i {
+                i if i < lo => Some(i),
+                i if i > hi => Some(i - (hi - lo)),
+                _ => None,
+            });
+            self.s.mac.forget_positions(Some(lo));
             // Add the new subroutine
             self.s.mac.subs.push(crate::macro_engine::Sub {
                 name,
                 steps: extracted,
             });
-            self.s.mac.pending_sub_group = None;
         } else if cancelled {
             self.s.mac.pending_sub_group = None;
         }
@@ -2411,28 +2592,21 @@ impl OptiVncApp {
 
                 ui.separator();
                 if ui.button("➕ Add step").clicked() {
-                    self.s.mac.branch_draft = StepDraft::for_type(0);
-                    self.s.mac.branch_edit_target = None;
-                    self.s.mac.branch_edit_mode = true;
-                    self.s.mac.step_editor_open = true;
-                    // Copy current draft selection to branch draft
-                    self.s.mac.step_draft = self.s.mac.branch_draft.clone();
+                    self.s.mac.open_step_editor(StepDraft::for_type(0), None, true);
                 }
 
                 // Apply mutations to working copy then write back.
                 let mut updated = working.clone();
                 if let Some(j) = to_delete {
                     updated.remove(j);
-                    if self.s.mac.branch_sel == Some(j) {
-                        self.s.mac.branch_sel = j.checked_sub(1);
-                    }
+                    self.s.mac.branch_sel = match self.s.mac.branch_sel {
+                        Some(sel) if sel == j => j.checked_sub(1),
+                        Some(sel) if sel > j => Some(sel - 1),
+                        other => other,
+                    };
                 }
                 if let Some(j) = to_edit {
-                    self.s.mac.branch_draft = step_to_draft(&working[j]);
-                    self.s.mac.branch_edit_target = Some(j);
-                    self.s.mac.branch_edit_mode = true;
-                    self.s.mac.step_editor_open = true;
-                    self.s.mac.step_draft = self.s.mac.branch_draft.clone();
+                    self.s.mac.open_step_editor(step_to_draft(&working[j]), Some(j), true);
                 }
                 if let Some(sel) = self.s.mac.branch_sel {
                     if move_up && sel > 0 {
@@ -2444,16 +2618,15 @@ impl OptiVncApp {
                         self.s.mac.branch_sel = Some(sel + 1);
                     }
                 }
-                if updated != working {
-                    if let Some(ctx_ref) = self.s.mac.branch_ctx.clone() {
-                        ctx_ref.set_steps(&mut self.s.mac.steps, &mut self.s.mac.subs, updated);
-                    }
+                if updated != working
+                    && let Some(ctx_ref) = self.s.mac.branch_ctx.clone()
+                {
+                    self.s.mac.set_branch(&ctx_ref, updated);
                 }
             });
 
-        self.s.mac.branch_editor_open = open;
         if !open {
-            self.s.mac.branch_ctx = None;
+            self.s.mac.close_branch_editor();
         }
     }
 
@@ -2487,9 +2660,7 @@ impl OptiVncApp {
                                 .on_hover_text("Open the branch editor for this subroutine")
                                 .clicked()
                             {
-                                self.s.mac.branch_ctx = Some(BranchCtx::SubSteps(si));
-                                self.s.mac.branch_editor_open = true;
-                                self.s.mac.branch_sel = None;
+                                self.s.mac.open_branch_editor(BranchCtx::SubSteps(si));
                             }
                         }
                     }
@@ -2503,9 +2674,7 @@ impl OptiVncApp {
                                 .on_hover_text("Open the branch editor for this group")
                                 .clicked()
                             {
-                                self.s.mac.branch_ctx = Some(BranchCtx::GroupSteps(idx));
-                                self.s.mac.branch_editor_open = true;
-                                self.s.mac.branch_sel = None;
+                                self.s.mac.open_branch_editor(BranchCtx::GroupSteps(idx));
                             }
                         }
                     }
@@ -2519,9 +2688,7 @@ impl OptiVncApp {
                                 .on_hover_text("Open the branch editor for this repeat loop")
                                 .clicked()
                             {
-                                self.s.mac.branch_ctx = Some(BranchCtx::RepeatSteps(idx));
-                                self.s.mac.branch_editor_open = true;
-                                self.s.mac.branch_sel = None;
+                                self.s.mac.open_branch_editor(BranchCtx::RepeatSteps(idx));
                             }
                         }
                     }
@@ -2604,30 +2771,14 @@ impl OptiVncApp {
                     .button("➕")
                     .on_hover_text(format!("Add step ({hint})"))
                     .clicked()
-                    && !in_sub
                 {
-                    self.s.mac.step_draft = StepDraft::for_type(0);
-                    self.s.mac.edit_target = None;
-                    self.s.mac.branch_edit_mode = false;
-                    self.s.mac.step_editor_open = true;
-                    // Temporarily set selected_step so the editor inserts at the right place
-                    if let Some(s) = selected {
-                        self.s.mac.selected_step = Some(s);
+                    let branch = self.s.mac.flow_branch();
+                    let in_branch = branch.is_some();
+                    if in_branch {
+                        self.s.mac.branch_ctx = branch;
+                        self.s.mac.branch_sel = selected;
                     }
-                }
-                if ui
-                    .button("➕")
-                    .on_hover_text(format!("Add step ({hint})"))
-                    .clicked()
-                    && in_sub
-                {
-                    self.s.mac.branch_draft = StepDraft::for_type(0);
-                    self.s.mac.branch_edit_target = None;
-                    self.s.mac.branch_edit_mode = true;
-                    self.s.mac.step_editor_open = true;
-                    if let Some(ctx) = &self.s.mac.branch_ctx {
-                        let _ = ctx; // keep borrow alive
-                    }
+                    self.s.mac.open_step_editor(StepDraft::for_type(0), None, in_branch);
                 }
 
                 ui.separator();
@@ -2661,19 +2812,7 @@ impl OptiVncApp {
                         n += 1;
                     };
                     let new_step = MacroStep::Label { name: label_name };
-                    if in_sub {
-                        // Insert into the sub/group/repeat being viewed
-                        if let Some(ctx) = self.s.mac.branch_ctx.clone() {
-                            let mut branch = ctx.get_steps(&self.s.mac.steps, &self.s.mac.subs).to_vec();
-                            branch.insert(insert_pos.min(branch.len()), new_step);
-                            ctx.set_steps(&mut self.s.mac.steps, &mut self.s.mac.subs, branch);
-                            self.s.mac.flow_sub_selected = Some(insert_pos.min(display_steps.len()));
-                        }
-                    } else {
-                        let pos = insert_pos.min(self.s.mac.steps.len());
-                        self.s.mac.steps.insert(pos, new_step);
-                        self.s.mac.selected_step = Some(pos);
-                    }
+                    self.s.mac.insert_in_flow(insert_pos, new_step);
                 }
 
                 ui.separator();
@@ -2699,11 +2838,7 @@ impl OptiVncApp {
                             for lbl in &labels {
                                 if ui.selectable_label(false, lbl.as_str()).clicked() {
                                     let new_step = MacroStep::JumpTo { label: lbl.clone() };
-                                    if !in_sub {
-                                        let pos = insert_pos.min(self.s.mac.steps.len());
-                                        self.s.mac.steps.insert(pos, new_step);
-                                        self.s.mac.selected_step = Some(pos);
-                                    }
+                                    self.s.mac.insert_in_flow(insert_pos, new_step);
                                 }
                             }
                         });
@@ -2836,7 +2971,7 @@ impl OptiVncApp {
                         if in_sub {
                             self.s.mac.flow_sub_selected = Some(layout.step_idx);
                         } else {
-                            self.s.mac.selected_step = Some(layout.step_idx);
+                            self.s.mac.select(Some(layout.step_idx));
                         }
                     }
 
@@ -2857,9 +2992,7 @@ impl OptiVncApp {
                                         self.s.mac.subs.iter().position(|s| s.name == name)
                                     {
                                         // Sub exists but is empty: open its editor
-                                        self.s.mac.branch_ctx = Some(BranchCtx::SubSteps(si));
-                                        self.s.mac.branch_editor_open = true;
-                                        self.s.mac.branch_sel = None;
+                                        self.s.mac.open_branch_editor(BranchCtx::SubSteps(si));
                                     }
                                 }
                                 MacroStep::Group { steps: gs, .. } if !gs.is_empty() => {
@@ -2871,10 +3004,8 @@ impl OptiVncApp {
                                     self.s.mac.flow_sub_selected = None;
                                 }
                                 _ => {
-                                    self.s.mac.branch_edit_mode = false;
-                                    self.s.mac.step_draft = step_to_draft(step);
-                                    self.s.mac.edit_target = Some(layout.step_idx);
-                                    self.s.mac.step_editor_open = true;
+                                    let at = Some(layout.step_idx);
+                                    self.s.mac.open_step_editor(step_to_draft(step), at, false);
                                 }
                             }
                         } else {
@@ -3025,9 +3156,7 @@ impl OptiVncApp {
                     .on_hover_text("Edit pass-branch steps")
                     .clicked()
                 {
-                    self.s.mac.branch_ctx = Some(BranchCtx::IfPass(sel));
-                    self.s.mac.branch_editor_open = true;
-                    self.s.mac.branch_sel = None;
+                    self.s.mac.open_branch_editor(BranchCtx::IfPass(sel));
                 }
             });
             ui.horizontal(|ui| {
@@ -3045,7 +3174,7 @@ impl OptiVncApp {
             if redirect != orig_redirect {
                 let mut new_branch = branch;
                 set_jumpto_in_branch(&mut new_branch, redirect);
-                BranchCtx::IfPass(sel).set_steps(&mut self.s.mac.steps, &mut self.s.mac.subs, new_branch);
+                self.s.mac.set_branch(&BranchCtx::IfPass(sel), new_branch);
             }
             ui.add_space(4.0);
         }
@@ -3066,9 +3195,7 @@ impl OptiVncApp {
                     .on_hover_text("Edit fail-branch steps")
                     .clicked()
                 {
-                    self.s.mac.branch_ctx = Some(BranchCtx::IfFail(sel));
-                    self.s.mac.branch_editor_open = true;
-                    self.s.mac.branch_sel = None;
+                    self.s.mac.open_branch_editor(BranchCtx::IfFail(sel));
                 }
             });
             ui.horizontal(|ui| {
@@ -3086,7 +3213,7 @@ impl OptiVncApp {
             if redirect != orig_redirect {
                 let mut new_branch = branch;
                 set_jumpto_in_branch(&mut new_branch, redirect);
-                BranchCtx::IfFail(sel).set_steps(&mut self.s.mac.steps, &mut self.s.mac.subs, new_branch);
+                self.s.mac.set_branch(&BranchCtx::IfFail(sel), new_branch);
             }
             ui.add_space(4.0);
         }
@@ -3111,9 +3238,7 @@ impl OptiVncApp {
                     .on_hover_text("Edit what runs when the condition is not met")
                     .clicked()
                 {
-                    self.s.mac.branch_ctx = Some(BranchCtx::OnTimeout(sel));
-                    self.s.mac.branch_editor_open = true;
-                    self.s.mac.branch_sel = None;
+                    self.s.mac.open_branch_editor(BranchCtx::OnTimeout(sel));
                 }
             });
             ui.horizontal(|ui| {
@@ -3131,7 +3256,7 @@ impl OptiVncApp {
             if redirect != orig_redirect {
                 let mut new_branch = branch;
                 set_jumpto_in_branch(&mut new_branch, redirect);
-                BranchCtx::OnTimeout(sel).set_steps(&mut self.s.mac.steps, &mut self.s.mac.subs, new_branch);
+                self.s.mac.set_branch(&BranchCtx::OnTimeout(sel), new_branch);
             }
 
             if known_labels.is_empty() {
@@ -3188,6 +3313,18 @@ impl OptiVncApp {
 }
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
+
+/// Ask for the file to save as (with a suggested name) or to open.
+#[cfg(not(test))]
+fn ask_for_file(save_as: Option<&str>) -> Option<std::path::PathBuf> {
+    let dialog = rfd::FileDialog::new().add_filter("Macro JSON", &["json"]);
+    match save_as {
+        Some(name) => dialog.set_file_name(name).save_file(),
+        None => dialog.pick_file(),
+    }
+}
+#[cfg(test)]
+use ui_tests::ask_for_file;
 
 fn fmt_step(s: &MacroStep) -> String {
     match s {
@@ -3717,6 +3854,24 @@ fn set_jumpto_in_branch(branch: &mut Vec<MacroStep>, target: Option<String>) {
     }
 }
 
+/// Whether `wanted` holds for any of `steps` or of the steps inside them.
+fn any_step(steps: &[MacroStep], wanted: &dyn Fn(&MacroStep) -> bool) -> bool {
+    steps.iter().any(|step| {
+        let inside = |list: &BranchCtx| {
+            any_step(list.get_steps(std::slice::from_ref(step), &[]), wanted)
+        };
+        wanted(step) || OWN_LISTS.iter().any(inside)
+    })
+}
+
+fn jumps_to(steps: &[MacroStep], label: &str) -> bool {
+    any_step(steps, &|step| matches!(step, MacroStep::JumpTo { label: to } if to == label))
+}
+
+fn types_text(steps: &[MacroStep]) -> bool {
+    any_step(steps, &|step| matches!(step, MacroStep::TypeText { .. }))
+}
+
 /// Recursively walk all steps (and nested branches) and update any
 /// `JumpTo { label }` whose label equals `old_name` to `new_name`.
 /// Also updates JumpTo steps embedded in on_pass / on_fail / on_timeout branches.
@@ -3799,6 +3954,10 @@ fn sample_region_color(
     }
     ((rs / n) as u8, (gs / n) as u8, (bs / n) as u8)
 }
+
+#[cfg(test)]
+#[path = "macro_ui_tests.rs"]
+mod ui_tests;
 
 #[cfg(test)]
 mod tests {
