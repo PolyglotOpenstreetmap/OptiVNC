@@ -1,7 +1,7 @@
 use bytes::{BufMut, BytesMut};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
 use tokio::sync::{Mutex, Notify, OwnedMutexGuard, RwLock};
 use tokio::task::JoinHandle;
@@ -10,6 +10,7 @@ use tracing::{debug, error, warn};
 use super::apple_auth;
 use super::auth;
 use super::encodings::{self, SUPPORTED_ENCODINGS};
+use super::pin_store::STORE_UNAVAILABLE;
 use super::protocol::*;
 use super::ra2;
 use super::stream::{BoxedStream, VncReader, VncWriter};
@@ -192,7 +193,18 @@ impl VncClient {
             && rsa_aes.load(Ordering::Relaxed)
         {
             warn!("TLS connect failed ({e}); retrying with RSA-AES");
-            result = connect_once(Security::Encrypted { only, tls: false }).await;
+            let retried = connect_once(Security::Encrypted { only, tls: false }).await;
+            // What is saved may be the certificate, which no RSA key matches:
+            // no reason to replace it, nor to go on without encryption.
+            if let Err(VncError::CertificateChanged { target, stored, .. }) = &retried
+                && stored != STORE_UNAVAILABLE
+            {
+                return Err(VncError::TlsError(format!(
+                    "{e}. The server also offers RSA-AES, but with a key other than the \
+                     certificate or key saved for {target}, so it was not used"
+                )));
+            }
+            result = retried;
         }
         match result {
             Err(VncError::TlsError(e)) if !only => {
@@ -496,7 +508,8 @@ impl VncClient {
                 updates: Arc::clone(&updates_clone),
             };
             if let Err(e) = reader_loop(
-                reader,
+                // Most fields are a few bytes, and each read is a system call.
+                BufReader::with_capacity(64 * 1024, reader),
                 fb_clone,
                 notify_clone,
                 updates_clone,
@@ -1141,7 +1154,7 @@ async fn send_fb_update_request(
 // --- Background reader loop ---
 
 async fn reader_loop(
-    mut reader: VncReader,
+    mut reader: impl AsyncRead + Unpin,
     framebuffer: Arc<RwLock<Framebuffer>>,
     notify: Arc<Notify>,
     updates: Arc<UpdateCounter>,
@@ -1211,7 +1224,7 @@ async fn resize(framebuffer: &RwLock<Framebuffer>, w: u16, h: u16) {
 }
 
 async fn handle_fb_update(
-    reader: &mut VncReader,
+    reader: &mut (impl AsyncRead + Unpin),
     framebuffer: &Arc<RwLock<Framebuffer>>,
     notify: &Arc<Notify>,
     updates: &UpdateCounter,
@@ -1356,6 +1369,8 @@ async fn handle_fb_update(
 mod hostile_tests;
 
 #[cfg(test)]
+// The guard of the pin store, which keeps other tests out until the end.
+#[allow(clippy::await_holding_lock)]
 mod scripted_tests {
     use super::*;
     use std::time::Duration;
@@ -1616,6 +1631,61 @@ mod scripted_tests {
         assert_eq!(picks(TlsPolicy::Prefer, types, true).await, types);
     }
 
+    /// The saved pin is the certificate's, so the server's RSA key never
+    /// matches it. That says nothing about the certificate.
+    #[tokio::test]
+    async fn a_failed_tls_is_not_taken_for_a_changed_certificate() {
+        let _store = vencrypt::test_store();
+        for policy in [TlsPolicy::Prefer, TlsPolicy::Require] {
+            let (listener, port) = listen().await;
+            assert!(vencrypt::pin_certificate("127.0.0.1", port, "ab"));
+            let server = async {
+                let types = [SECURITY_VENCRYPT, SECURITY_RA2, SECURITY_NONE];
+                let (mut s, _) = offer(&listener, b"RFB 003.008\n", &types).await;
+                s.write_all(&[9, 9]).await.unwrap();
+                rsa_key(&listener, &types).await
+            };
+            let (client, _) = tokio::join!(connect(port, policy), server);
+            let error = client.err().unwrap();
+            assert!(
+                matches!(&error, VncError::TlsError(e) if e.contains("VeNCrypt version 9.9")),
+                "{error}"
+            );
+            let again = tokio::time::timeout(Duration::from_millis(100), listener.accept()).await;
+            assert!(again.is_err(), "connected a third time");
+            // Still the certificate's.
+            assert!(vencrypt::KeyPin::check("127.0.0.1", port, b"key").is_err());
+            assert!(vencrypt::clear_pin("127.0.0.1", port));
+        }
+    }
+
+    /// Without a failed TLS before it, a changed RSA key is reported as such.
+    #[tokio::test]
+    async fn a_changed_rsa_key_is_reported() {
+        let _store = vencrypt::test_store();
+        let (listener, port) = listen().await;
+        assert!(vencrypt::pin_certificate("127.0.0.1", port, "ab"));
+        let types = [SECURITY_RA2, SECURITY_NONE];
+        let (client, _) =
+            tokio::join!(connect(port, TlsPolicy::Prefer), rsa_key(&listener, &types));
+        assert!(matches!(client.err(), Some(VncError::CertificateChanged { .. })));
+        assert!(vencrypt::clear_pin("127.0.0.1", port));
+    }
+
+    /// Take a connection that picks RSA-AES and send some key for it.
+    async fn rsa_key(listener: &TcpListener, types: &[u8]) {
+        let (mut s, picked) = offer(listener, b"RFB 003.008\n", types).await;
+        assert_eq!(picked, SECURITY_RA2);
+        let mut modulus = [0xff; 256];
+        modulus[0] = 0xc0;
+        let mut exponent = [0; 256];
+        exponent[253..].copy_from_slice(&[1, 0, 1]);
+        s.write_u32(2048).await.unwrap();
+        s.write_all(&modulus).await.unwrap();
+        s.write_all(&exponent).await.unwrap();
+        let _ = s.read_to_end(&mut Vec::new()).await;
+    }
+
     /// The offer changes between the two attempts: no encryption the client can
     /// use is left, and `Require` must not settle for less.
     #[tokio::test]
@@ -1640,6 +1710,91 @@ mod scripted_tests {
         assert!(server.await.unwrap());
     }
 
+    /// A server's key and certificate, self-signed.
+    #[cfg(not(windows))]
+    fn identity() -> (openssl::pkey::PKey<openssl::pkey::Private>, openssl::x509::X509) {
+        use openssl::{asn1::Asn1Time, hash::MessageDigest, pkey::PKey, rsa::Rsa, x509};
+        let key = PKey::from_rsa(Rsa::generate(2048).unwrap()).unwrap();
+        let mut name = x509::X509Name::builder().unwrap();
+        name.append_entry_by_text("CN", "test").unwrap();
+        let name = name.build();
+        let mut certificate = x509::X509::builder().unwrap();
+        certificate.set_version(2).unwrap();
+        certificate.set_subject_name(&name).unwrap();
+        certificate.set_issuer_name(&name).unwrap();
+        certificate.set_pubkey(&key).unwrap();
+        certificate.set_not_before(&Asn1Time::days_from_now(0).unwrap()).unwrap();
+        certificate.set_not_after(&Asn1Time::days_from_now(1).unwrap()).unwrap();
+        certificate.sign(&key, MessageDigest::sha256()).unwrap();
+        (key, certificate.build())
+    }
+
+    #[cfg(not(windows))]
+    fn fingerprint(certificate: &openssl::x509::X509) -> String {
+        let digest = certificate.digest(openssl::hash::MessageDigest::sha256()).unwrap();
+        digest.iter().map(|b| format!("{b:02x}")).collect()
+    }
+
+    /// Take one VeNCrypt connection with a certificate and show a screen.
+    #[cfg(not(windows))]
+    async fn serve_tls(
+        listener: &TcpListener,
+        (key, certificate): &(openssl::pkey::PKey<openssl::pkey::Private>, openssl::x509::X509),
+    ) -> std::io::Result<()> {
+        use openssl::ssl::{Ssl, SslAcceptor, SslMethod};
+        let types = [SECURITY_VENCRYPT, SECURITY_NONE];
+        let (mut s, picked) = offer(listener, b"RFB 003.008\n", &types).await;
+        assert_eq!(picked, SECURITY_VENCRYPT);
+        s.write_all(&[0, 2]).await?;
+        s.read_exact(&mut [0; 2]).await?;
+        s.write_all(&[0, 1]).await?;
+        s.write_u32(vencrypt::SUBTYPE_X509_NONE).await?;
+        s.read_u32().await?;
+        s.write_u8(1).await?;
+        let mut acceptor = SslAcceptor::mozilla_intermediate_v5(SslMethod::tls()).unwrap();
+        acceptor.set_private_key(key).unwrap();
+        acceptor.set_certificate(certificate).unwrap();
+        let ssl = Ssl::new(acceptor.build().context()).unwrap();
+        let mut s = tokio_openssl::SslStream::new(ssl, s).unwrap();
+        std::pin::Pin::new(&mut s).accept().await.map_err(std::io::Error::other)?;
+        s.write_u32(0).await?;
+        s.read_u8().await?;
+        s.write_all(&[0, 2, 0, 1]).await?;
+        s.write_all(&[32, 24, 0, 1, 0, 255, 0, 255, 0, 255, 16, 8, 0, 0, 0, 0]).await?;
+        s.write_u32(0).await?;
+        let _ = s.read_to_end(&mut Vec::new()).await;
+        Ok(())
+    }
+
+    #[cfg(not(windows))]
+    #[tokio::test]
+    async fn a_changed_certificate_is_reported_and_never_downgraded() {
+        let _store = vencrypt::test_store();
+        let (pinned, other) = (identity(), identity());
+        let (listener, port) = listen().await;
+        assert!(vencrypt::pin_certificate("127.0.0.1", port, &fingerprint(&pinned.1)));
+
+        let (client, served) =
+            tokio::join!(connect(port, TlsPolicy::Prefer), serve_tls(&listener, &other));
+        assert!(served.is_err());
+        match client.err() {
+            Some(VncError::CertificateChanged { stored, presented, .. }) => {
+                assert_eq!(stored, fingerprint(&pinned.1));
+                assert_eq!(presented, fingerprint(&other.1));
+            }
+            other => panic!("{other:?}"),
+        }
+        let again = tokio::time::timeout(Duration::from_millis(100), listener.accept()).await;
+        assert!(again.is_err(), "connected a second time");
+
+        let (client, ()) = tokio::join!(
+            async { connect(port, TlsPolicy::Prefer).await.map(|c| c.encrypted) },
+            async { serve_tls(&listener, &pinned).await.unwrap() }
+        );
+        assert!(client.unwrap());
+        assert!(vencrypt::clear_pin("127.0.0.1", port));
+    }
+
     #[tokio::test]
     async fn closing_stops_a_large_clipboard() {
         let (client, mut peer) = piped();
@@ -1660,6 +1815,56 @@ mod scripted_tests {
         }
         assert!(send.await.unwrap().is_err());
         assert!(read < 40_000, "{read} more bytes");
+    }
+
+    /// Gives what it holds and then nothing more; counts how often it is read.
+    struct Counted {
+        data: std::io::Cursor<Vec<u8>>,
+        reads: Arc<AtomicU64>,
+    }
+
+    impl tokio::io::AsyncRead for Counted {
+        fn poll_read(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+            buf: &mut tokio::io::ReadBuf<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            if self.data.position() == self.data.get_ref().len() as u64 {
+                return std::task::Poll::Pending;
+            }
+            self.reads.fetch_add(1, Ordering::Relaxed);
+            std::pin::Pin::new(&mut self.data).poll_read(cx, buf)
+        }
+    }
+
+    /// Each read is a system call, and an update can have thousands of fields.
+    #[tokio::test]
+    async fn many_small_rectangles_take_few_reads() {
+        const RECTS: u16 = 1000;
+        let mut update = vec![0, 0];
+        update.extend(RECTS.to_be_bytes());
+        for i in 0..RECTS {
+            update.extend([0, (i % 2) as u8, 0, 0, 0, 1, 0, 1, 0, 0, 0, 0]);
+            update.extend([255; 4]);
+        }
+        let reads = Arc::new(AtomicU64::new(0));
+        let from = Counted {
+            data: std::io::Cursor::new(update),
+            reads: Arc::clone(&reads),
+        };
+        let stream = Box::new(tokio::io::join(from, tokio::io::sink())) as BoxedStream;
+        let (r, w) = tokio::io::split(stream);
+        let info = ServerInfo {
+            width: 2,
+            height: 1,
+            name: String::new(),
+            pixel_format: PixelFormat::rgba32(),
+        };
+        let client = VncClient::start(r, w, info, PixelFormat::rgba32(), false);
+        client.wait_for_update_after(0, 5_000).await.unwrap();
+        assert_eq!(client.framebuffer.read().await.get_pixel(1, 0), (255, 255, 255, 255));
+        let reads = reads.load(Ordering::Relaxed);
+        assert!(reads < 10, "{reads} reads");
     }
 
     fn piped() -> (VncClient, tokio::io::DuplexStream) {

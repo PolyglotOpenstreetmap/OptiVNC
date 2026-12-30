@@ -255,7 +255,7 @@ pub(super) async fn run(
                     format!("{remote} is still being uploaded by another connection. Try again when that is done.")
                 })?;
                 if replace {
-                    client.files().upload_file(&local, &remote).await?;
+                    client.files().upload_file_streamed(&local, &remote).await?;
                 } else {
                     client.files().upload_new_file(&local, &remote).await?;
                 }

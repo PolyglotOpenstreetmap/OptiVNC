@@ -41,7 +41,7 @@ flutter_rust_bridge::frb_generated_boilerplate!(
     default_rust_auto_opaque = RustAutoOpaqueMoi,
 );
 pub(crate) const FLUTTER_RUST_BRIDGE_CODEGEN_VERSION: &str = "2.13.0";
-pub(crate) const FLUTTER_RUST_BRIDGE_CODEGEN_CONTENT_HASH: i32 = 394100558;
+pub(crate) const FLUTTER_RUST_BRIDGE_CODEGEN_CONTENT_HASH: i32 = -1279651134;
 
 // Section: executor
 
@@ -730,53 +730,6 @@ fn wire__crate__api__VncSession_disconnect_impl(
         },
     )
 }
-fn wire__crate__api__VncSession_is_connected_impl(
-    ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
-    rust_vec_len_: i32,
-    data_len_: i32,
-) -> flutter_rust_bridge::for_generated::WireSyncRust2DartSse {
-    FLUTTER_RUST_BRIDGE_HANDLER.wrap_sync::<flutter_rust_bridge::for_generated::SseCodec, _>(
-        flutter_rust_bridge::for_generated::TaskInfo {
-            debug_name: "VncSession_is_connected",
-            port: None,
-            mode: flutter_rust_bridge::for_generated::FfiCallMode::Sync,
-        },
-        move || {
-            let message = unsafe {
-                flutter_rust_bridge::for_generated::Dart2RustMessageSse::from_wire(
-                    ptr_,
-                    rust_vec_len_,
-                    data_len_,
-                )
-            };
-            let mut deserializer =
-                flutter_rust_bridge::for_generated::SseDeserializer::new(message);
-            let api_that = <RustOpaqueMoi<
-                flutter_rust_bridge::for_generated::RustAutoOpaqueInner<VncSession>,
-            >>::sse_decode(&mut deserializer);
-            deserializer.end();
-            transform_result_sse::<_, ()>((move || {
-                let mut api_that_guard = None;
-                let decode_indices_ =
-                    flutter_rust_bridge::for_generated::lockable_compute_decode_order(vec![
-                        flutter_rust_bridge::for_generated::LockableOrderInfo::new(
-                            &api_that, 0, false,
-                        ),
-                    ]);
-                for i in decode_indices_ {
-                    match i {
-                        0 => api_that_guard = Some(api_that.lockable_decode_sync_ref()),
-                        _ => unreachable!(),
-                    }
-                }
-                let api_that_guard = api_that_guard.unwrap();
-                let output_ok =
-                    Ok::<_, ()>(crate::api::VncSession::is_connected(&*api_that_guard))?;
-                std::result::Result::Ok(output_ok)
-            })())
-        },
-    )
-}
 fn wire__crate__api__VncSession_key_event_impl(
     port_: flutter_rust_bridge::for_generated::MessagePort,
     ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
@@ -1249,53 +1202,6 @@ fn wire__crate__api__VncSession_set_clipboard_impl(
         },
     )
 }
-fn wire__crate__api__VncSession_take_clipboard_impl(
-    ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
-    rust_vec_len_: i32,
-    data_len_: i32,
-) -> flutter_rust_bridge::for_generated::WireSyncRust2DartSse {
-    FLUTTER_RUST_BRIDGE_HANDLER.wrap_sync::<flutter_rust_bridge::for_generated::SseCodec, _>(
-        flutter_rust_bridge::for_generated::TaskInfo {
-            debug_name: "VncSession_take_clipboard",
-            port: None,
-            mode: flutter_rust_bridge::for_generated::FfiCallMode::Sync,
-        },
-        move || {
-            let message = unsafe {
-                flutter_rust_bridge::for_generated::Dart2RustMessageSse::from_wire(
-                    ptr_,
-                    rust_vec_len_,
-                    data_len_,
-                )
-            };
-            let mut deserializer =
-                flutter_rust_bridge::for_generated::SseDeserializer::new(message);
-            let api_that = <RustOpaqueMoi<
-                flutter_rust_bridge::for_generated::RustAutoOpaqueInner<VncSession>,
-            >>::sse_decode(&mut deserializer);
-            deserializer.end();
-            transform_result_sse::<_, ()>((move || {
-                let mut api_that_guard = None;
-                let decode_indices_ =
-                    flutter_rust_bridge::for_generated::lockable_compute_decode_order(vec![
-                        flutter_rust_bridge::for_generated::LockableOrderInfo::new(
-                            &api_that, 0, false,
-                        ),
-                    ]);
-                for i in decode_indices_ {
-                    match i {
-                        0 => api_that_guard = Some(api_that.lockable_decode_sync_ref()),
-                        _ => unreachable!(),
-                    }
-                }
-                let api_that_guard = api_that_guard.unwrap();
-                let output_ok =
-                    Ok::<_, ()>(crate::api::VncSession::take_clipboard(&*api_that_guard))?;
-                std::result::Result::Ok(output_ok)
-            })())
-        },
-    )
-}
 fn wire__crate__api__VncSession_type_text_impl(
     port_: flutter_rust_bridge::for_generated::MessagePort,
     ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
@@ -1576,37 +1482,6 @@ fn wire__crate__api__trust_certificate_impl(
                     .await,
                 )
             }
-        },
-    )
-}
-fn wire__crate__api__use_memory_pin_store_impl(
-    ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
-    rust_vec_len_: i32,
-    data_len_: i32,
-) -> flutter_rust_bridge::for_generated::WireSyncRust2DartSse {
-    FLUTTER_RUST_BRIDGE_HANDLER.wrap_sync::<flutter_rust_bridge::for_generated::SseCodec, _>(
-        flutter_rust_bridge::for_generated::TaskInfo {
-            debug_name: "use_memory_pin_store",
-            port: None,
-            mode: flutter_rust_bridge::for_generated::FfiCallMode::Sync,
-        },
-        move || {
-            let message = unsafe {
-                flutter_rust_bridge::for_generated::Dart2RustMessageSse::from_wire(
-                    ptr_,
-                    rust_vec_len_,
-                    data_len_,
-                )
-            };
-            let mut deserializer =
-                flutter_rust_bridge::for_generated::SseDeserializer::new(message);
-            deserializer.end();
-            transform_result_sse::<_, ()>((move || {
-                let output_ok = Ok::<_, ()>({
-                    crate::api::use_memory_pin_store();
-                })?;
-                std::result::Result::Ok(output_ok)
-            })())
         },
     )
 }
@@ -2191,25 +2066,25 @@ fn pde_ffi_dispatcher_primary_impl(
         }
         11 => wire__crate__api__VncSession_connect_impl(port, ptr, rust_vec_len, data_len),
         12 => wire__crate__api__VncSession_disconnect_impl(port, ptr, rust_vec_len, data_len),
-        14 => wire__crate__api__VncSession_key_event_impl(port, ptr, rust_vec_len, data_len),
-        15 => wire__crate__api__VncSession_listen_impl(port, ptr, rust_vec_len, data_len),
-        16 => wire__crate__api__VncSession_pointer_button_impl(port, ptr, rust_vec_len, data_len),
-        17 => wire__crate__api__VncSession_pointer_move_impl(port, ptr, rust_vec_len, data_len),
-        18 => wire__crate__api__VncSession_pointer_scroll_impl(port, ptr, rust_vec_len, data_len),
-        19 => wire__crate__api__VncSession_request_full_refresh_impl(
+        13 => wire__crate__api__VncSession_key_event_impl(port, ptr, rust_vec_len, data_len),
+        14 => wire__crate__api__VncSession_listen_impl(port, ptr, rust_vec_len, data_len),
+        15 => wire__crate__api__VncSession_pointer_button_impl(port, ptr, rust_vec_len, data_len),
+        16 => wire__crate__api__VncSession_pointer_move_impl(port, ptr, rust_vec_len, data_len),
+        17 => wire__crate__api__VncSession_pointer_scroll_impl(port, ptr, rust_vec_len, data_len),
+        18 => wire__crate__api__VncSession_request_full_refresh_impl(
             port,
             ptr,
             rust_vec_len,
             data_len,
         ),
-        21 => wire__crate__api__VncSession_set_clipboard_impl(port, ptr, rust_vec_len, data_len),
-        23 => wire__crate__api__VncSession_type_text_impl(port, ptr, rust_vec_len, data_len),
-        24 => wire__crate__api__sftp__create_ssh_key_impl(port, ptr, rust_vec_len, data_len),
-        25 => wire__crate__api__forget_certificate_impl(port, ptr, rust_vec_len, data_len),
-        26 => wire__crate__api__init_app_impl(port, ptr, rust_vec_len, data_len),
-        27 => wire__crate__api__sftp__read_ssh_key_impl(port, ptr, rust_vec_len, data_len),
-        28 => wire__crate__api__set_pin_store_callbacks_impl(port, ptr, rust_vec_len, data_len),
-        29 => wire__crate__api__trust_certificate_impl(port, ptr, rust_vec_len, data_len),
+        20 => wire__crate__api__VncSession_set_clipboard_impl(port, ptr, rust_vec_len, data_len),
+        21 => wire__crate__api__VncSession_type_text_impl(port, ptr, rust_vec_len, data_len),
+        22 => wire__crate__api__sftp__create_ssh_key_impl(port, ptr, rust_vec_len, data_len),
+        23 => wire__crate__api__forget_certificate_impl(port, ptr, rust_vec_len, data_len),
+        24 => wire__crate__api__init_app_impl(port, ptr, rust_vec_len, data_len),
+        25 => wire__crate__api__sftp__read_ssh_key_impl(port, ptr, rust_vec_len, data_len),
+        26 => wire__crate__api__set_pin_store_callbacks_impl(port, ptr, rust_vec_len, data_len),
+        27 => wire__crate__api__trust_certificate_impl(port, ptr, rust_vec_len, data_len),
         _ => unreachable!(),
     }
 }
@@ -2223,10 +2098,7 @@ fn pde_ffi_dispatcher_sync_impl(
     // Codec=Pde (Serialization + dispatch), see doc to use other codecs
     match func_id {
         10 => wire__crate__api__VncSession_ack_frame_impl(ptr, rust_vec_len, data_len),
-        13 => wire__crate__api__VncSession_is_connected_impl(ptr, rust_vec_len, data_len),
-        20 => wire__crate__api__VncSession_server_name_impl(ptr, rust_vec_len, data_len),
-        22 => wire__crate__api__VncSession_take_clipboard_impl(ptr, rust_vec_len, data_len),
-        30 => wire__crate__api__use_memory_pin_store_impl(ptr, rust_vec_len, data_len),
+        19 => wire__crate__api__VncSession_server_name_impl(ptr, rust_vec_len, data_len),
         _ => unreachable!(),
     }
 }

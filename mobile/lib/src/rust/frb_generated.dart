@@ -72,7 +72,7 @@ class OptiVncRust
   String get codegenVersion => '2.13.0';
 
   @override
-  int get rustContentHash => 394100558;
+  int get rustContentHash => -1279651134;
 
   static const kDefaultExternalLibraryLoaderConfig =
       ExternalLibraryLoaderConfig(
@@ -144,8 +144,6 @@ abstract class OptiVncRustApi extends BaseApi {
 
   Future<void> crateApiVncSessionDisconnect({required VncSession that});
 
-  bool crateApiVncSessionIsConnected({required VncSession that});
-
   Future<void> crateApiVncSessionKeyEvent({
     required VncSession that,
     required int keysym,
@@ -184,8 +182,6 @@ abstract class OptiVncRustApi extends BaseApi {
     required String text,
   });
 
-  String? crateApiVncSessionTakeClipboard({required VncSession that});
-
   Future<void> crateApiVncSessionTypeText({
     required VncSession that,
     required String text,
@@ -216,8 +212,6 @@ abstract class OptiVncRustApi extends BaseApi {
     required int port,
     required String fingerprint,
   });
-
-  void crateApiUseMemoryPinStore();
 
   RustArcIncrementStrongCountFnType
   get rust_arc_increment_strong_count_SftpSession;
@@ -711,35 +705,6 @@ class OptiVncRustApiImpl extends OptiVncRustApiImplPlatform
       );
 
   @override
-  bool crateApiVncSessionIsConnected({required VncSession that}) {
-    return handler.executeSync(
-      SyncTask(
-        callFfi: () {
-          final serializer = SseSerializer(generalizedFrbRustBinding);
-          sse_encode_Auto_Ref_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerVncSession(
-            that,
-            serializer,
-          );
-          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 13)!;
-        },
-        codec: SseCodec(
-          decodeSuccessData: sse_decode_bool,
-          decodeErrorData: null,
-        ),
-        constMeta: kCrateApiVncSessionIsConnectedConstMeta,
-        argValues: [that],
-        apiImpl: this,
-      ),
-    );
-  }
-
-  TaskConstMeta get kCrateApiVncSessionIsConnectedConstMeta =>
-      const TaskConstMeta(
-        debugName: "VncSession_is_connected",
-        argNames: ["that"],
-      );
-
-  @override
   Future<void> crateApiVncSessionKeyEvent({
     required VncSession that,
     required int keysym,
@@ -758,7 +723,7 @@ class OptiVncRustApiImpl extends OptiVncRustApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 14,
+            funcId: 13,
             port: port_,
           );
         },
@@ -794,7 +759,7 @@ class OptiVncRustApiImpl extends OptiVncRustApiImplPlatform
             pdeCallFfi(
               generalizedFrbRustBinding,
               serializer,
-              funcId: 15,
+              funcId: 14,
               port: port_,
             );
           },
@@ -839,7 +804,7 @@ class OptiVncRustApiImpl extends OptiVncRustApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 16,
+            funcId: 15,
             port: port_,
           );
         },
@@ -879,7 +844,7 @@ class OptiVncRustApiImpl extends OptiVncRustApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 17,
+            funcId: 16,
             port: port_,
           );
         },
@@ -921,7 +886,7 @@ class OptiVncRustApiImpl extends OptiVncRustApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 18,
+            funcId: 17,
             port: port_,
           );
         },
@@ -955,7 +920,7 @@ class OptiVncRustApiImpl extends OptiVncRustApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 19,
+            funcId: 18,
             port: port_,
           );
         },
@@ -986,7 +951,7 @@ class OptiVncRustApiImpl extends OptiVncRustApiImplPlatform
             that,
             serializer,
           );
-          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 20)!;
+          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 19)!;
         },
         codec: SseCodec(
           decodeSuccessData: sse_decode_String,
@@ -1022,7 +987,7 @@ class OptiVncRustApiImpl extends OptiVncRustApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 21,
+            funcId: 20,
             port: port_,
           );
         },
@@ -1044,35 +1009,6 @@ class OptiVncRustApiImpl extends OptiVncRustApiImplPlatform
       );
 
   @override
-  String? crateApiVncSessionTakeClipboard({required VncSession that}) {
-    return handler.executeSync(
-      SyncTask(
-        callFfi: () {
-          final serializer = SseSerializer(generalizedFrbRustBinding);
-          sse_encode_Auto_Ref_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerVncSession(
-            that,
-            serializer,
-          );
-          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 22)!;
-        },
-        codec: SseCodec(
-          decodeSuccessData: sse_decode_opt_String,
-          decodeErrorData: null,
-        ),
-        constMeta: kCrateApiVncSessionTakeClipboardConstMeta,
-        argValues: [that],
-        apiImpl: this,
-      ),
-    );
-  }
-
-  TaskConstMeta get kCrateApiVncSessionTakeClipboardConstMeta =>
-      const TaskConstMeta(
-        debugName: "VncSession_take_clipboard",
-        argNames: ["that"],
-      );
-
-  @override
   Future<void> crateApiVncSessionTypeText({
     required VncSession that,
     required String text,
@@ -1089,7 +1025,7 @@ class OptiVncRustApiImpl extends OptiVncRustApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 23,
+            funcId: 21,
             port: port_,
           );
         },
@@ -1119,7 +1055,7 @@ class OptiVncRustApiImpl extends OptiVncRustApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 24,
+            funcId: 22,
             port: port_,
           );
         },
@@ -1151,7 +1087,7 @@ class OptiVncRustApiImpl extends OptiVncRustApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 25,
+            funcId: 23,
             port: port_,
           );
         },
@@ -1180,7 +1116,7 @@ class OptiVncRustApiImpl extends OptiVncRustApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 26,
+            funcId: 24,
             port: port_,
           );
         },
@@ -1212,7 +1148,7 @@ class OptiVncRustApiImpl extends OptiVncRustApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 27,
+            funcId: 25,
             port: port_,
           );
         },
@@ -1257,7 +1193,7 @@ class OptiVncRustApiImpl extends OptiVncRustApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 28,
+            funcId: 26,
             port: port_,
           );
         },
@@ -1294,7 +1230,7 @@ class OptiVncRustApiImpl extends OptiVncRustApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 29,
+            funcId: 27,
             port: port_,
           );
         },
@@ -1313,28 +1249,6 @@ class OptiVncRustApiImpl extends OptiVncRustApiImplPlatform
     debugName: "trust_certificate",
     argNames: ["host", "port", "fingerprint"],
   );
-
-  @override
-  void crateApiUseMemoryPinStore() {
-    return handler.executeSync(
-      SyncTask(
-        callFfi: () {
-          final serializer = SseSerializer(generalizedFrbRustBinding);
-          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 30)!;
-        },
-        codec: SseCodec(
-          decodeSuccessData: sse_decode_unit,
-          decodeErrorData: null,
-        ),
-        constMeta: kCrateApiUseMemoryPinStoreConstMeta,
-        argValues: [],
-        apiImpl: this,
-      ),
-    );
-  }
-
-  TaskConstMeta get kCrateApiUseMemoryPinStoreConstMeta =>
-      const TaskConstMeta(debugName: "use_memory_pin_store", argNames: []);
 
   Future<void> Function(int, dynamic)
   encode_DartFn_Inputs_String_Output_opt_String_AnyhowException(
@@ -2744,9 +2658,6 @@ class VncSessionImpl extends RustOpaque implements VncSession {
   Future<void> disconnect() =>
       OptiVncRust.instance.api.crateApiVncSessionDisconnect(that: this);
 
-  bool isConnected() =>
-      OptiVncRust.instance.api.crateApiVncSessionIsConnected(that: this);
-
   /// Press or release one X11 keysym (modifiers included).
   Future<void> keyEvent({required int keysym, required bool down}) =>
       OptiVncRust.instance.api.crateApiVncSessionKeyEvent(
@@ -2807,12 +2718,6 @@ class VncSessionImpl extends RustOpaque implements VncSession {
 
   Future<void> setClipboard({required String text}) => OptiVncRust.instance.api
       .crateApiVncSessionSetClipboard(that: this, text: text);
-
-  /// Clipboard text pushed by the server since the last call (the same text
-  /// also arrives as a `Clipboard` event when a stream is active; whichever
-  /// is read first consumes it).
-  String? takeClipboard() =>
-      OptiVncRust.instance.api.crateApiVncSessionTakeClipboard(that: this);
 
   /// Type text as key presses (newline = Return, tab = Tab).
   Future<void> typeText({required String text}) => OptiVncRust.instance.api

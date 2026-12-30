@@ -88,54 +88,6 @@ impl Framebuffer {
         Ok(())
     }
 
-    /// Find a template image within the framebuffer using sum of squared differences.
-    /// `threshold` is 0.0–1.0; higher = stricter match required.
-    /// Returns top-left (x, y) of best match if it meets the threshold.
-    pub fn find_image(&self, template: &RgbaImage, threshold: f64) -> Option<(u32, u32)> {
-        let (tw, th) = (template.width() as usize, template.height() as usize);
-        let (fw, fh) = (self.width as usize, self.height as usize);
-        if tw > fw || th > fh {
-            return None;
-        }
-
-        let mut best_ssd = f64::MAX;
-        let mut best_pos = None;
-
-        for y in 0..=(fh - th) {
-            for x in 0..=(fw - tw) {
-                let ssd = self.ssd(template, x, y);
-                if ssd < best_ssd {
-                    best_ssd = ssd;
-                    best_pos = Some((x as u32, y as u32));
-                }
-            }
-        }
-
-        // Normalise: perfect match → 0.0, worst possible → 1.0
-        let max_possible = tw as f64 * th as f64 * 3.0 * 255.0_f64.powi(2);
-        let similarity = 1.0 - (best_ssd / max_possible).min(1.0);
-        if similarity >= threshold {
-            best_pos
-        } else {
-            None
-        }
-    }
-
-    fn ssd(&self, template: &RgbaImage, sx: usize, sy: usize) -> f64 {
-        let mut sum = 0.0f64;
-        for ty in 0..template.height() as usize {
-            for tx in 0..template.width() as usize {
-                let tp = template.get_pixel(tx as u32, ty as u32);
-                let (r, g, b, _) = self.get_pixel(sx + tx, sy + ty);
-                let dr = tp[0] as f64 - r as f64;
-                let dg = tp[1] as f64 - g as f64;
-                let db = tp[2] as f64 - b as f64;
-                sum += dr * dr + dg * dg + db * db;
-            }
-        }
-        sum
-    }
-
     /// Average RGB colour of a rectangular region.
     pub fn region_avg_color(&self, x: u16, y: u16, w: u16, h: u16) -> (u8, u8, u8) {
         // Only the part on screen counts.

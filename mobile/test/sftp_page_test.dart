@@ -33,6 +33,7 @@ void main() {
     documents = Directory.systemTemp.createTempSync('found');
     Directory('${documents.path}/OptiVNC').createSync();
     mockDocuments(documents);
+    api.sftpPins.clear();
   });
   tearDown(() => documents.deleteSync(recursive: true));
 
@@ -129,6 +130,76 @@ void main() {
     expect(find.text('good.txt'), findsOneWidget);
   });
 
+  testWidgets('an unreadable fingerprint blocks until it is forgotten', (
+    t,
+  ) async {
+    final store = saved()..unreadable.add(box.pinKey);
+    api.sftp = (_, _) async => FakeSftp({});
+    await open(t);
+    await tap(t, connect);
+    expect(api.sftpPins, isEmpty);
+    expect(find.textContaining('tap Forget fingerprint'), findsOneWidget);
+    await tap(t, find.text('Forget fingerprint'));
+    await tap(t, find.widgetWithText(FilledButton, 'Forget fingerprint'));
+    expect(store.values.containsKey(box.pinKey), false);
+    await tap(t, connect);
+    expect(api.sftpPins, [null]);
+  });
+
+  testWidgets('an unknown server is trusted only after approval', (t) async {
+    final store = saved()..values.remove(box.pinKey);
+    api.sftp = (_, _) async => api.sftpPins.last == 'SHA256:new'
+        ? FakeSftp({})
+        : throw const SftpFfiError.hostKeyUnknown(presented: 'SHA256:new');
+    await open(t);
+    await tap(t, connect);
+    expect(find.text('SHA256:new'), findsOneWidget);
+    expect(store.values.containsKey(box.pinKey), false);
+    await tap(t, find.text('Cancel'));
+    expect(store.values.containsKey(box.pinKey), false);
+    expect(api.sftpPins, [null]);
+    await tap(t, connect);
+    await tap(t, find.text('Trust and connect'));
+    expect(store.values[box.pinKey], 'SHA256:new');
+    expect(api.sftpPins, [null, null, 'SHA256:new']);
+    expect(find.byTooltip('Disconnect'), findsOneWidget);
+  });
+
+  const changed = SftpFfiError.hostKeyChanged(
+    pinned: 'SHA256:x',
+    presented: 'SHA256:other',
+  );
+
+  testWidgets('a changed fingerprint stops and saves nothing', (t) async {
+    final store = saved();
+    api.sftp = (_, _) async => throw changed;
+    await open(t);
+    final before = {...store.values};
+    await tap(t, connect);
+    expect(find.text('Server fingerprint changed'), findsOneWidget);
+    expect(find.textContaining('SHA256:other'), findsOneWidget);
+    await tap(t, find.text('Close'));
+    expect(store.values, before);
+    expect(api.sftpPins, ['SHA256:x']);
+    expect(find.byTooltip('Disconnect'), findsNothing);
+  });
+
+  testWidgets('a server that changes right after approval is refused', (
+    t,
+  ) async {
+    final store = saved()..values.remove(box.pinKey);
+    api.sftp = (_, _) async => throw api.sftpPins.last == null
+        ? const SftpFfiError.hostKeyUnknown(presented: 'SHA256:x')
+        : changed;
+    await open(t);
+    await tap(t, connect);
+    await tap(t, find.text('Trust and connect'));
+    expect(find.text('Server fingerprint changed'), findsOneWidget);
+    await tap(t, find.text('Close'));
+    expect(store.values[box.pinKey], 'SHA256:x');
+    expect(api.sftpPins, [null, 'SHA256:x']);
+  });
+
   // Last: the key is shared by all pages of the process.
   testWidgets('importing does not silently replace an unread key', (t) async {
     final store = saved()
@@ -141,5 +212,20 @@ void main() {
     await tap(t, find.text('Cancel'));
     expect(find.widgetWithText(TextField, 'Private key'), findsNothing);
     expect(store.values['ssh.key'], 'old key');
+  });
+
+  testWidgets('a key that stays unreadable can be replaced', (t) async {
+    final store = saved()
+      ..values['ssh.key'] = 'old key'
+      ..unreadable.add('ssh.key');
+    await open(t);
+    expect(find.textContaining('tap Import key'), findsOneWidget);
+    await t.ensureVisible(find.text('Import key'));
+    await tap(t, find.text('Import key'));
+    await tap(t, find.text('Replace key'));
+    await t.enterText(find.widgetWithText(TextField, 'Private key'), 'new key');
+    await settle(t);
+    await tap(t, find.text('Import'));
+    expect(store.values['ssh.key'], 'new key');
   });
 }

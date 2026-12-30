@@ -1,4 +1,4 @@
-//! Macro recording and playback on a [`VncSession`] (the `macros` feature).
+//! Macro playback on a [`VncSession`] (the `macros` feature).
 
 use std::future::Future;
 use std::pin::Pin;
@@ -6,23 +6,13 @@ use std::time::{Duration, Instant};
 
 use super::VncSession;
 use crate::error::{Result, VncError};
-use crate::macro_engine::{Macro, MacroRecorder, MacroStep, Sub};
+use crate::macro_engine::{Macro, MacroStep, Sub};
 
 /// Maximum depth of nested groups / subroutine calls while playing a macro, so
 /// a circular `CallSub` fails instead of recursing forever.
 const MAX_NEST_DEPTH: usize = 32;
 
 impl VncSession {
-    // ── Macro recording & playback ────────────────────────────────────────────
-
-    pub fn start_recording(&mut self) {
-        self.recorder = Some(MacroRecorder::new());
-    }
-
-    pub fn stop_recording(&mut self, name: impl Into<String>) -> Option<Macro> {
-        self.recorder.take().map(|r| r.finish(name))
-    }
-
     /// Play a macro, including its control flow: groups, repeats, branches,
     /// subroutines, labels/jumps, and verification steps (with their
     /// `on_timeout` recovery paths). A failed verification or an unsupported
@@ -372,13 +362,5 @@ impl VncSession {
             }
         }
         Ok(())
-    }
-
-    // ── Internal ──────────────────────────────────────────────────────────────
-
-    pub(super) fn rec(&mut self, step: MacroStep) {
-        if let Some(r) = &mut self.recorder {
-            r.record(step);
-        }
     }
 }

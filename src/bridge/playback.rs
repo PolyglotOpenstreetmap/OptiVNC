@@ -188,165 +188,21 @@ pub(super) async fn execute_macro(
             label,
         });
 
-        // Groups with nested steps and If* steps use exec_nested; all others use run_step.
         // `step_result` is `Result<Option<String>, String>`:
         //   Ok(None)        → continue normally
         //   Ok(Some(label)) → jump to that label
         //   Err(reason)     → step failed
         let step_result: Result<Option<String>, String> = match &steps[i] {
-            MacroStep::JumpTo { label } => Ok(Some(label.clone())),
-            MacroStep::Group { steps: nested, .. } => {
-                exec_nested(nested, scale_x, scale_y, &subs, client, event_tx, cmd_rx).await
-            }
-            MacroStep::Repeat {
-                count,
-                steps: nested,
-            } => {
-                let nested = nested.clone();
-                let mut result: Result<Option<String>, String> = Ok(None);
-                for _ in 0..*count {
-                    result =
-                        exec_nested(&nested, scale_x, scale_y, &subs, client, event_tx, cmd_rx)
-                            .await;
-                    match &result {
-                        Ok(None) => {} // keep looping
-                        _ => break,    // jump-out or error — propagate
-                    }
-                }
-                result
-            }
-            MacroStep::IfPixelMatch {
-                x,
-                y,
-                r,
-                g,
-                b,
-                tolerance,
-                on_pass,
-                on_fail,
-            } => {
-                let matched = {
-                    let c = match client.as_ref() {
-                        Some(c) => c,
-                        None => {
-                            i += 1;
-                            continue;
-                        }
-                    };
-                    c.request_update(true).await.ok();
-                    c.wait_for_update(200).await.ok();
-                    let fb = c.framebuffer.read().await;
-                    let (pr, pg, pb, _) =
-                        fb.get_pixel(sc(*x, scale_x) as usize, sc(*y, scale_y) as usize);
-                    let t = *tolerance as i32;
-                    (pr as i32 - *r as i32).abs() <= t
-                        && (pg as i32 - *g as i32).abs() <= t
-                        && (pb as i32 - *b as i32).abs() <= t
-                };
-                let branch = if matched { on_pass } else { on_fail };
-                exec_nested(branch, scale_x, scale_y, &subs, client, event_tx, cmd_rx).await
-            }
-            MacroStep::IfRegionMatch {
-                x,
-                y,
-                w,
-                h,
-                expected_r,
-                expected_g,
-                expected_b,
-                tolerance,
-                on_pass,
-                on_fail,
-            } => {
-                let (sx, sy) = (sc(*x, scale_x), sc(*y, scale_y));
-                let (sw, sh) = (sc_len(*x, *w, scale_x), sc_len(*y, *h, scale_y));
-                let matched = {
-                    let c = match client.as_ref() {
-                        Some(c) => c,
-                        None => {
-                            i += 1;
-                            continue;
-                        }
-                    };
-                    c.request_update(true).await.ok();
-                    c.wait_for_update(200).await.ok();
-                    let fb = c.framebuffer.read().await;
-                    let (r, g, b) = fb.region_avg_color(sx, sy, sw, sh);
-                    let t = *tolerance as i32;
-                    (r as i32 - *expected_r as i32).abs() <= t
-                        && (g as i32 - *expected_g as i32).abs() <= t
-                        && (b as i32 - *expected_b as i32).abs() <= t
-                };
-                let branch = if matched { on_pass } else { on_fail };
-                exec_nested(branch, scale_x, scale_y, &subs, client, event_tx, cmd_rx).await
-            }
-            MacroStep::IfOcrContains {
-                x,
-                y,
-                w,
-                h,
-                expected_text,
-                on_pass,
-                on_fail,
-            } => {
-                let (sx, sy) = (sc(*x, scale_x), sc(*y, scale_y));
-                let (sw, sh) = (sc_len(*x, *w, scale_x), sc_len(*y, *h, scale_y));
-                let engine_res = tokio::task::spawn_blocking(crate::ocr::load_engine)
-                    .await
-                    .map_err(|e| e.to_string())
-                    .and_then(|r| r.map_err(|e| e.to_string()));
-                let matched = match engine_res {
-                    Err(e) => {
-                        i += 1;
-                        let _ = event_tx.send(BridgeEvent::Error(e));
-                        continue;
-                    }
-                    Ok(engine) => {
-                        let engine = std::sync::Arc::new(engine);
-                        let c = match client.as_ref() {
-                            Some(c) => c,
-                            None => {
-                                i += 1;
-                                continue;
-                            }
-                        };
-                        c.request_update(true).await.ok();
-                        c.wait_for_update(200).await.ok();
-                        let (fb_data, fw, fh) = {
-                            let fb = c.framebuffer.read().await;
-                            (fb.data.clone(), fb.width, fb.height)
-                        };
-                        let expected = expected_text.clone();
-                        let recognized = tokio::task::spawn_blocking(move || {
-                            crate::ocr::recognize_region(&engine, &fb_data, fw, fh, sx, sy, sw, sh)
-                        })
-                        .await
-                        .map_err(|e| e.to_string())
-                        .and_then(|r| r.map_err(|e| e.to_string()));
-                        match recognized {
-                            Err(e) => {
-                                i += 1;
-                                let _ = event_tx.send(BridgeEvent::Error(e));
-                                continue;
-                            }
-                            Ok(text) => text.contains(expected.as_str()),
-                        }
-                    }
-                };
-                let branch = if matched { on_pass } else { on_fail };
-                exec_nested(branch, scale_x, scale_y, &subs, client, event_tx, cmd_rx).await
-            }
-            MacroStep::CallSub { name } => {
-                if let Some(sub) = subs.iter().find(|s| &s.name == name) {
-                    // Clone the steps to release the borrow on `subs` before the await.
-                    let sub_steps: Vec<MacroStep> = sub.steps.clone();
-                    exec_nested(
-                        &sub_steps, scale_x, scale_y, &subs, client, event_tx, cmd_rx,
-                    )
-                    .await
-                } else {
-                    Err(format!("Subroutine \"{name}\" not found"))
-                }
+            // Steps that hold or lead to others behave the same at every level.
+            MacroStep::JumpTo { .. }
+            | MacroStep::Group { .. }
+            | MacroStep::Repeat { .. }
+            | MacroStep::IfPixelMatch { .. }
+            | MacroStep::IfRegionMatch { .. }
+            | MacroStep::IfOcrContains { .. }
+            | MacroStep::CallSub { .. } => {
+                let step = std::slice::from_ref(&steps[i]);
+                exec_nested(step, scale_x, scale_y, &subs, client, event_tx, cmd_rx).await
             }
             _ => run_step(
                 &steps[i], i, total, scale_x, scale_y, client, event_tx, cmd_rx,
@@ -534,8 +390,8 @@ fn on_timeout_of(step: &MacroStep) -> Option<&[MacroStep]> {
 /// Prevents infinite loops from circular `CallSub` references.
 const MAX_NEST_DEPTH: usize = 32;
 
-/// Execute a slice of steps with no retry/pause logic (used for branches inside
-/// `Group`, `IfPixelMatch`, `IfRegionMatch`, and `IfOcrContains`).
+/// Execute a slice of steps with no retry/pause logic (used for the steps that
+/// hold others, and for `on_timeout` branches).
 /// Returns `Ok(Some(label))` when a `JumpTo` step is encountered — the label
 /// is propagated up to `execute_macro` which resolves it in the top-level list.
 /// Box::pin is required because the function is async-recursive.
@@ -1343,6 +1199,14 @@ mod stop_tests {
         stopped: Arc<AtomicBool>,
         on_event: impl Fn(&BridgeEvent, &mpsc::SyncSender<VncCommand>) + Send,
     ) -> Vec<String> {
+        play_unconnected(MacroStep::Click { x: 1, y: 1 }, stopped, on_event)
+    }
+
+    fn play_unconnected(
+        step: MacroStep,
+        stopped: Arc<AtomicBool>,
+        on_event: impl Fn(&BridgeEvent, &mpsc::SyncSender<VncCommand>) + Send,
+    ) -> Vec<String> {
         let (tx, event_rx) = mpsc::channel();
         let event_tx = EventTx::new(tx, Default::default());
         let (cmd_tx, mut cmd_rx) = mpsc::sync_channel(8);
@@ -1359,10 +1223,9 @@ mod stop_tests {
                 }
                 seen
             });
-            let click = vec![MacroStep::Click { x: 1, y: 1 }];
             let mut client = None;
             let playback =
-                execute_macro(click, Vec::new(), 1.0, 1.0, &mut client, &event_tx, &mut cmd_rx);
+                execute_macro(vec![step], Vec::new(), 1.0, 1.0, &mut client, &event_tx, &mut cmd_rx);
             runtime.block_on(stoppable(stopped, playback));
             drop(event_tx);
             seen.join().unwrap()
@@ -1386,6 +1249,26 @@ mod stop_tests {
             }
         });
         assert_eq!(seen.last().unwrap(), "PlaybackStopped", "{seen:?}");
+    }
+
+    #[test]
+    fn an_if_step_without_a_connection_is_not_skipped() {
+        let step = MacroStep::IfPixelMatch {
+            x: 0,
+            y: 0,
+            r: 0,
+            g: 0,
+            b: 0,
+            tolerance: 0,
+            on_pass: vec![],
+            on_fail: vec![],
+        };
+        let seen = play_unconnected(step, Default::default(), |event, commands| {
+            if matches!(event, BridgeEvent::PlaybackPaused { .. }) {
+                commands.send(VncCommand::PlayStop).unwrap();
+            }
+        });
+        assert!(seen.iter().any(|e| e.contains("Not connected")), "{seen:?}");
     }
 
     /// Abort at a failure pause arrives as a command, not through the flag.

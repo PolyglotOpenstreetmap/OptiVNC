@@ -1,6 +1,7 @@
 //! Native tests for the FFI layer against a scripted in-memory VNC peer.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
@@ -8,6 +9,7 @@ use tokio::sync::{Notify, mpsc};
 use optivnc_core::Session;
 use optivnc_core::input::{button, keysym};
 use optivnc_core::vnc::protocol::{PixelFormat, ServerInfo};
+use russh::server::{Auth, Server as _};
 
 use crate::api::{PointerButton, SessionEvent, VncFfiError, VncSession};
 use crate::pump;
@@ -437,4 +439,75 @@ async fn a_damaged_saved_key_is_reported_before_connecting() {
     )
     .await;
     assert!(matches!(result, Err(SftpFfiError::InvalidArgument { .. })));
+}
+
+/// An SSH server that refuses every password and counts them.
+#[derive(Clone, Default)]
+struct SshServer {
+    passwords: Arc<AtomicUsize>,
+}
+
+impl russh::server::Server for SshServer {
+    type Handler = Self;
+    fn new_client(&mut self, _: Option<std::net::SocketAddr>) -> Self {
+        self.clone()
+    }
+}
+
+impl russh::server::Handler for SshServer {
+    type Error = russh::Error;
+
+    async fn auth_password(&mut self, _: &str, _: &str) -> Result<Auth, Self::Error> {
+        self.passwords.fetch_add(1, Ordering::SeqCst);
+        Ok(Auth::reject())
+    }
+}
+
+#[tokio::test]
+async fn a_password_goes_only_to_a_server_with_the_pinned_key() {
+    use crate::api::sftp::{SftpFfiError, SftpSession, create_ssh_key};
+    let host_key = create_ssh_key("host".into()).ok().unwrap();
+    let config = Arc::new(russh::server::Config {
+        auth_rejection_time: Duration::from_millis(1),
+        keys: vec![russh::keys::PrivateKey::from_openssh(&host_key.private_text).unwrap()],
+        ..Default::default()
+    });
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let mut server = SshServer::default();
+    let passwords = server.passwords.clone();
+    tokio::spawn(async move {
+        let _ = server.run_on_socket(config, &listener).await;
+    });
+    let connect = async |pin: Option<&str>| {
+        SftpSession::connect(
+            "127.0.0.1".into(),
+            port,
+            "user".into(),
+            "secret".into(),
+            None,
+            pin.map(Into::into),
+        )
+        .await
+        .err()
+        .unwrap()
+    };
+
+    match connect(None).await {
+        SftpFfiError::HostKeyUnknown { presented } => assert_eq!(presented, host_key.fingerprint),
+        other => panic!("no pin: {other:?}"),
+    }
+    match connect(Some("SHA256:other")).await {
+        SftpFfiError::HostKeyChanged { pinned, presented } => {
+            assert_eq!(pinned, "SHA256:other");
+            assert_eq!(presented, host_key.fingerprint);
+        }
+        other => panic!("wrong pin: {other:?}"),
+    }
+    assert_eq!(passwords.load(Ordering::SeqCst), 0);
+    match connect(Some(&host_key.fingerprint)).await {
+        SftpFfiError::OperationFailed { .. } => {}
+        other => panic!("right pin: {other:?}"),
+    }
+    assert_eq!(passwords.load(Ordering::SeqCst), 1);
 }

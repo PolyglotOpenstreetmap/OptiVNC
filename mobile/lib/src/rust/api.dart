@@ -33,10 +33,6 @@ Future<void> setPinStoreCallbacks({
   clear: clear,
 );
 
-/// Go back to the in-memory pin store.
-void useMemoryPinStore() =>
-    OptiVncRust.instance.api.crateApiUseMemoryPinStore();
-
 /// Accept a changed certificate: pin `fingerprint` for `host:port`.
 /// Returns whether the pin was persisted; on failure nothing is pinned.
 Future<bool> trustCertificate({
@@ -78,8 +74,6 @@ abstract class VncSession implements RustOpaqueInterface {
   /// (unless the stream already ended with its own `Closed`).
   Future<void> disconnect();
 
-  bool isConnected();
-
   /// Press or release one X11 keysym (modifiers included).
   Future<void> keyEvent({required int keysym, required bool down});
 
@@ -117,11 +111,6 @@ abstract class VncSession implements RustOpaqueInterface {
   String serverName();
 
   Future<void> setClipboard({required String text});
-
-  /// Clipboard text pushed by the server since the last call (the same text
-  /// also arrives as a `Clipboard` event when a stream is active; whichever
-  /// is read first consumes it).
-  String? takeClipboard();
 
   /// Type text as key presses (newline = Return, tab = Tab).
   Future<void> typeText({required String text});
@@ -194,8 +183,8 @@ sealed class VncFfiError with _$VncFfiError implements FrbException {
   const factory VncFfiError.connectionClosed() = VncFfiError_ConnectionClosed;
 
   /// The pin store (Dart side) could not be read, so the stored pin is
-  /// unknown. The certificate was not judged; do NOT offer to trust or
-  /// replace a pin here. Fix the store and retry.
+  /// unknown. The certificate was not judged, so there is none to trust
+  /// here: retry, or forget the pin after the user confirmed that.
   const factory VncFfiError.pinStoreUnavailable({required String target}) =
       VncFfiError_PinStoreUnavailable;
 

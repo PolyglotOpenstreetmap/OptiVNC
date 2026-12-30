@@ -613,8 +613,6 @@ impl OptiVncApp {
         let from_file = initial.as_ref().is_some_and(|init| init.vnc_file.is_some());
         let password = launch_password(cli_password, from_file, keyring_password);
 
-        let auto_connect = stored_auto_connect || cli_auto_connect;
-
         let hosts = HostList::load(cc.storage, rules);
         let vnc_file = initial.as_ref().and_then(|init| init.vnc_file.clone());
 
@@ -668,7 +666,7 @@ impl OptiVncApp {
             .storage
             .and_then(|s| eframe::get_value::<TlsPolicy>(s, "tls_policy"))
             .unwrap_or_default();
-        let mut app = Self::assemble(s, hosts, tls_policy, auto_connect, connect_on_first_frame);
+        let mut app = Self::assemble(s, hosts, tls_policy, stored_auto_connect, connect_on_first_frame);
         app.rules = rules.clone();
         app.vnc_file_password = cc
             .storage
@@ -698,6 +696,14 @@ impl OptiVncApp {
         self.s.status = "Loaded .vnc file — click Connect to proceed".into();
         self.note_vnc_file(&path);
         self.s.current_vnc_path = Some(path);
+    }
+
+    /// "Open .vnc file…": the user picked `path`.
+    fn open_vnc_file(&mut self, path: std::path::PathBuf) {
+        match crate::vnc_file::read_vnc_file(&path) {
+            Ok(file) => self.fill_from_vnc_file(path, file),
+            Err(error) => self.s.status = error,
+        }
     }
 
     /// The form was just filled from the `.vnc` file at `path`. When its
@@ -1246,17 +1252,7 @@ impl OptiVncApp {
                     });
 
                     ui.add_space(6.0);
-                    let cb = ui.checkbox(&mut self.auto_connect, "Auto-connect on launch");
-                    if cb.changed() && self.auto_connect && !self.s.password.is_empty() {
-                        // Persist the password right now so it's in the keyring on the
-                        // next launch even if the user never clicked Connect this session.
-                        if let Ok(entry) = keyring::Entry::new(
-                            "optivnc",
-                            &format!("{}:{}", self.s.host, self.s.port_str),
-                        ) {
-                            noted(entry.set_password(&self.s.password)).ok();
-                        }
-                    }
+                    ui.checkbox(&mut self.auto_connect, "Auto-connect on launch");
 
                     ui.add_space(4.0);
                     ui.horizontal(|ui| {
@@ -1266,13 +1262,7 @@ impl OptiVncApp {
                                 .add_filter("VNC config", &["vnc"])
                                 .pick_file()
                             {
-                                if let Ok(content) = std::fs::read_to_string(&path) {
-                                    if let Some(cfg) = crate::vnc_file::parse_vnc_file(&content) {
-                                        self.fill_from_vnc_file(path, cfg);
-                                    } else {
-                                        self.s.status = "Could not parse .vnc file".into();
-                                    }
-                                }
+                                self.open_vnc_file(path);
                             }
                         }
 
@@ -2069,13 +2059,16 @@ impl OptiVncApp {
                         };
                         if let Some(path) = path {
                             let port = self.s.port_str.parse().unwrap_or(5900);
-                            let content = vnc_file_content(
-                                &self.s.host,
-                                port,
-                                &self.s.password,
-                                self.vnc_file_password,
-                            );
-                            match std::fs::write(&path, content) {
+                            let password = &self.s.password;
+                            let include = self.vnc_file_password;
+                            let written = if self.s.current_vnc_path.is_some() {
+                                let password = include.then_some(password.as_str());
+                                crate::vnc_file::update_vnc_file(&path, &self.s.host, port, password)
+                            } else {
+                                let content = vnc_file_content(&self.s.host, port, password, include);
+                                std::fs::write(&path, content).map_err(|e| e.to_string())
+                            };
+                            match written {
                                 Ok(()) => {
                                     self.s.status = format!("Saved {}", path.display());
                                     self.s.current_vnc_path = Some(path);
@@ -2182,7 +2175,7 @@ impl OptiVncApp {
                         }
 
                         #[cfg(feature = "macros")]
-                        self.record_key(egui::Modifiers { ctrl, ..modifiers }, has_mod, sym);
+                        self.record_key(egui::Modifiers { ctrl, ..modifiers }, sym);
                     } else {
                         // Release key first, then modifiers: what is down, as
                         // the modifier may have been let go before the key.
@@ -2235,11 +2228,13 @@ impl OptiVncApp {
 
     /// Forward a Ctrl+<key> chord to the remote: Ctrl_L down, key down/up, Ctrl_L up.
     #[inline]
-    fn send_ctrl_combo(&self, sym: u32) {
+    fn send_ctrl_combo(&mut self, sym: u32) {
         self.send_key(keysym::CTRL_L, true);
         self.send_key(sym, true);
         self.send_key(sym, false);
         self.send_key(keysym::CTRL_L, false);
+        #[cfg(feature = "macros")]
+        self.record_key(egui::Modifiers::CTRL, sym);
     }
 
     #[inline]

@@ -1,9 +1,12 @@
 //! Transfers against an in-process SFTP server with a made-up file tree.
 
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use russh_sftp::protocol::{Attrs, Data, File, Handle, Name, Status, StatusCode};
 use russh_sftp::server::Handler;
+use tokio::net::{TcpListener, TcpStream};
 
 use super::*;
 
@@ -27,6 +30,13 @@ struct Tree {
     opened: Vec<String>,
     refuse_writes: bool,
     refuse_removal: bool,
+    /// How long a read takes, and the most it gives.
+    read_time: Duration,
+    read_most: Option<usize>,
+    /// The longest read asked for.
+    longest_read: u32,
+    /// Done when the first data arrives.
+    on_write: Option<Box<dyn FnOnce() + Send>>,
 }
 
 impl Tree {
@@ -112,14 +122,18 @@ impl Handler for Server {
         offset: u64,
         len: u32,
     ) -> Result<Data, StatusCode> {
-        let tree = self.tree.lock().unwrap();
+        let read_time = self.tree.lock().unwrap().read_time;
+        tokio::time::sleep(read_time).await;
+        let mut tree = self.tree.lock().unwrap();
+        tree.longest_read = tree.longest_read.max(len);
+        let len = tree.read_most.map_or(len as usize, |most| most.min(len as usize));
         let data = match tree.follow(&path) {
             Some(Node::File(data)) => {
                 let rest = data.get(offset as usize..).unwrap_or_default();
-                rest[..rest.len().min(len as usize)].to_vec()
+                rest[..rest.len().min(len)].to_vec()
             }
             // Fail in the end, so that a broken client does not hang the test.
-            Some(Node::Device | Node::Disguised) if offset < 4 << 20 => vec![0; len as usize],
+            Some(Node::Device | Node::Disguised) if offset < 4 << 20 => vec![0; len],
             _ => return Err(StatusCode::Failure),
         };
         if data.is_empty() {
@@ -138,6 +152,9 @@ impl Handler for Server {
         let mut tree = self.tree.lock().unwrap();
         if tree.refuse_writes {
             return Err(StatusCode::Failure);
+        }
+        if let Some(act) = tree.on_write.take() {
+            act();
         }
         for (known, node) in &mut tree.nodes {
             if let Node::File(content) = node
@@ -220,8 +237,7 @@ async fn serve(nodes: &[(&str, Node)]) -> (Sftp, Arc<Mutex<Tree>>) {
         listed: false,
     };
     russh_sftp::server::run(far, server).await;
-    let inner = SftpSession::new(near).await.unwrap();
-    (Sftp { inner }, tree)
+    (Sftp::start(near).await.unwrap(), tree)
 }
 
 fn file(text: &str) -> Node {
@@ -412,4 +428,253 @@ async fn reading_text_stops_at_the_limit() {
         let error = sftp.read_text(path, 99_999).await.unwrap_err();
         assert!(error.contains("larger than 99999 bytes"), "{error}");
     }
+}
+
+/// Bytes that differ from one place to the next.
+fn pattern(size: usize) -> Vec<u8> {
+    (0..size).map(|i| (i % 251) as u8).collect()
+}
+
+#[tokio::test]
+async fn downloads_ask_for_large_pieces_and_stay_whole() {
+    const PIECE: usize = 128 * 1024;
+    let local = tempfile::tempdir().unwrap();
+    // A server may give less than was asked.
+    for most in [None, Some(1), Some(32 * 1024), Some(PIECE - 1)] {
+        for size in [0, 1, PIECE - 1, PIECE, PIECE + 1, 3 * PIECE + 7] {
+            if most == Some(1) && size > 1 {
+                continue; // Slow, and says no more.
+            }
+            let (sftp, tree) = serve(&[("/f", Node::File(pattern(size)))]).await;
+            tree.lock().unwrap().read_most = most;
+            let (new, kept) = (local.path().join("new"), local.path().join("kept"));
+            assert_eq!(sftp.download_new_file("/f", &new).await, Ok(size as u64));
+            sftp.download_file("/f", &kept).await.unwrap();
+            for path in [&new, &kept] {
+                let same = std::fs::read(path).unwrap() == pattern(size);
+                assert!(same, "{size} bytes, at most {most:?} at once");
+            }
+            assert_eq!(tree.lock().unwrap().longest_read as usize, PIECE);
+            std::fs::remove_file(new).unwrap();
+        }
+    }
+}
+
+/// Large pieces take their time on a slow link.
+#[tokio::test(start_paused = true)]
+async fn a_slow_download_is_not_given_up() {
+    let (sftp, tree) = serve(&[("/f", file("slow"))]).await;
+    tree.lock().unwrap().read_time = Duration::from_secs(20);
+    let local = tempfile::tempdir().unwrap();
+    let copy = local.path().join("f");
+    sftp.download_file("/f", &copy).await.unwrap();
+    assert_eq!(std::fs::read(copy).unwrap(), b"slow");
+}
+
+/// A link that has gone silent, noticed before the connection is given up.
+#[tokio::test(start_paused = true)]
+async fn a_download_that_gets_no_answer_says_so() {
+    let (sftp, tree) = serve(&[("/f", file("silent"))]).await;
+    tree.lock().unwrap().read_time = Duration::from_secs(3600);
+    let local = tempfile::tempdir().unwrap();
+    let copy = local.path().join("f");
+    let error = sftp.download_file("/f", &copy).await.unwrap_err();
+    assert_eq!(error, "Cannot download /f: the server did not answer in time");
+    assert!(!copy.exists());
+
+    // The same between two files: nothing at all comes back any more.
+    let (near, far) = tokio::io::duplex(1 << 16);
+    let (server_side, relayed) = tokio::io::duplex(1 << 16);
+    russh_sftp::server::run(server_side, Server { tree, listed: false }).await;
+    let (silence, silent) = tokio::sync::oneshot::channel();
+    tokio::spawn(async move {
+        let (mut far, mut relayed) = (far, relayed);
+        tokio::select! {
+            _ = tokio::io::copy_bidirectional(&mut far, &mut relayed) => {}
+            _ = silent => std::future::pending().await,
+        }
+    });
+    let sftp = Sftp::start(near).await.unwrap();
+    silence.send(()).unwrap();
+    let error = sftp.download_file("/f", &copy).await.unwrap_err();
+    assert_eq!(error, "Cannot open /f: the server did not answer in time");
+    let error = sftp.fetch_tree("/", &copy, &[], |_| false).await.unwrap_err();
+    assert_eq!(error, "Cannot list /: the server did not answer in time");
+}
+
+/// A large file is not read into memory first: what happens to it during the
+/// upload shows in the copy.
+#[tokio::test]
+async fn an_upload_that_replaces_a_file_reads_it_bit_by_bit() {
+    let (sftp, tree) = serve(&[("/f", file(""))]).await;
+    let local = tempfile::NamedTempFile::new().unwrap();
+    std::fs::write(local.path(), pattern(4 << 20)).unwrap();
+    let shortened = local.reopen().unwrap();
+    tree.lock().unwrap().on_write = Some(Box::new(move || shortened.set_len(2 << 20).unwrap()));
+    assert_eq!(sftp.upload_file(local.path(), "/f").await, Ok(2 << 20));
+    let tree = tree.lock().unwrap();
+    assert!(matches!(tree.find("/f"), Some(Node::File(data)) if *data == pattern(2 << 20)));
+}
+
+/// An SSH server with the tree behind SFTP; anybody may log in.
+struct Ssh {
+    tree: Arc<Mutex<Tree>>,
+    channel: Option<russh::Channel<russh::server::Msg>>,
+}
+
+impl russh::server::Handler for Ssh {
+    type Error = russh::Error;
+
+    async fn auth_password(&mut self, _: &str, _: &str) -> Result<russh::server::Auth, russh::Error> {
+        Ok(russh::server::Auth::Accept)
+    }
+
+    async fn channel_open_session(
+        &mut self,
+        channel: russh::Channel<russh::server::Msg>,
+        reply: russh::server::ChannelOpenHandle,
+        _: &mut russh::server::Session,
+    ) -> Result<(), russh::Error> {
+        self.channel = Some(channel);
+        reply.accept().await;
+        Ok(())
+    }
+
+    async fn subsystem_request(
+        &mut self,
+        id: russh::ChannelId,
+        _: &str,
+        session: &mut russh::server::Session,
+    ) -> Result<(), russh::Error> {
+        session.channel_success(id)?;
+        let server = Server {
+            tree: self.tree.clone(),
+            listed: false,
+        };
+        russh_sftp::server::run(self.channel.take().unwrap().into_stream(), server).await;
+        Ok(())
+    }
+}
+
+/// Connect over a link that carries `carries` bytes to the server and then
+/// goes silent both ways, without closing.
+async fn connect_over_link(carries: usize) -> SftpConnection {
+    let config = Arc::new(russh::server::Config {
+        keys: vec![
+            russh::keys::PrivateKey::random(&mut rand::rng(), russh::keys::Algorithm::Ed25519)
+                .unwrap(),
+        ],
+        ..Default::default()
+    });
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let far = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let ssh = Ssh {
+            tree: Default::default(),
+            channel: None,
+        };
+        let _ = russh::server::run_stream(config, stream, ssh).await.unwrap().await;
+    });
+    let link = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = link.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        let (near, _) = link.accept().await.unwrap();
+        let far = TcpStream::connect(far).await.unwrap();
+        let (mut from_near, mut to_near) = near.into_split();
+        let (mut from_far, mut to_far) = far.into_split();
+        let left = AtomicUsize::new(carries);
+        let there = async {
+            let mut piece = [0; 4096];
+            loop {
+                let n = from_near.read(&mut piece).await.unwrap_or(0);
+                if n == 0 {
+                    return;
+                }
+                if left.load(Ordering::SeqCst) < n {
+                    left.store(0, Ordering::SeqCst);
+                    std::future::pending::<()>().await;
+                }
+                left.fetch_sub(n, Ordering::SeqCst);
+                to_far.write_all(&piece[..n]).await.unwrap();
+            }
+        };
+        let back = async {
+            let mut piece = [0; 4096];
+            loop {
+                let n = from_far.read(&mut piece).await.unwrap_or(0);
+                if n == 0 {
+                    return;
+                }
+                if left.load(Ordering::SeqCst) == 0 {
+                    std::future::pending::<()>().await;
+                }
+                if to_near.write_all(&piece[..n]).await.is_err() {
+                    return;
+                }
+            }
+        };
+        tokio::select! {
+            _ = there => {}
+            _ = back => {}
+        }
+    });
+    let options = SshConnectOptions::new(
+        "127.0.0.1",
+        port,
+        "user",
+        vec!["any".into()],
+        "SSH-2.0-OptiVncTest_0",
+        Arc::new(crate::AcceptAllHostKeys),
+    );
+    SftpConnection::connect(options).await.unwrap()
+}
+
+#[tokio::test]
+async fn an_upload_over_a_dead_link_fails() {
+    let local = tempfile::NamedTempFile::new().unwrap();
+    std::fs::write(local.path(), pattern(4 << 20)).unwrap();
+    let connection = connect_over_link(500_000).await;
+    let upload = connection.files().upload_new_file(local.path(), "/f");
+    let ended = tokio::time::timeout(Duration::from_secs(8), upload).await;
+    let error = ended.expect("the upload hangs").unwrap_err();
+    assert!(error.contains("Connection lost"), "{error}");
+}
+
+/// As when only the server's SFTP program ends.
+#[tokio::test]
+async fn an_upload_ends_with_the_stream() {
+    let (near, far) = tokio::io::duplex(1 << 16);
+    let tree = Arc::new(Mutex::new(Tree::default()));
+    let (stop, stopped) = tokio::sync::oneshot::channel();
+    tree.lock().unwrap().on_write = Some(Box::new(|| stop.send(()).unwrap()));
+    let (server_side, relayed) = tokio::io::duplex(1 << 16);
+    let server = Server {
+        tree,
+        listed: false,
+    };
+    russh_sftp::server::run(server_side, server).await;
+    tokio::spawn(async move {
+        let (mut far, mut relayed) = (far, relayed);
+        tokio::select! {
+            _ = tokio::io::copy_bidirectional(&mut far, &mut relayed) => {}
+            _ = stopped => {}
+        }
+    });
+    let sftp = Sftp::start(near).await.unwrap();
+    let data = pattern(4 << 20);
+    let upload = sftp.upload_bytes("/f", &data, None, None);
+    let ended = tokio::time::timeout(Duration::from_secs(5), upload).await;
+    let error = ended.expect("the upload hangs").unwrap_err();
+    assert!(error.contains("Connection lost"), "{error}");
+}
+
+#[tokio::test]
+async fn an_idle_connection_stays_up() {
+    let connection = connect_over_link(usize::MAX).await;
+    // Longer than a dead one lasts.
+    tokio::time::sleep(crate::session::KEEPALIVE_INTERVAL * 6).await;
+    let local = tempfile::NamedTempFile::new().unwrap();
+    std::fs::write(local.path(), "still here").unwrap();
+    assert_eq!(connection.files().upload_new_file(local.path(), "/f").await, Ok(10));
 }

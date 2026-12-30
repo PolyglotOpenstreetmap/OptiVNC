@@ -75,6 +75,16 @@ impl Held {
         self.input.send_pointer(x, y, mask).await
     }
 
+    /// Move with the button down; it is let go where the pointer is by then.
+    async fn drag_to(&mut self, x: u16, y: u16, mask: u8) -> Result<()> {
+        for item in &mut self.items {
+            if let HeldItem::Pointer(..) = item {
+                *item = HeldItem::Pointer(x, y);
+            }
+        }
+        self.input.send_pointer(x, y, mask).await
+    }
+
     async fn release_button(&mut self, x: u16, y: u16) -> Result<()> {
         self.input.send_pointer(x, y, 0).await?;
         if let Some(i) = self
@@ -302,6 +312,26 @@ impl Session {
                 tokio::time::sleep(Duration::from_millis(60)).await;
             }
             Ok(())
+        }
+        .await;
+        held.finish(r).await
+    }
+
+    /// Drag with the left button, in small steps.
+    pub async fn drag(&self, from_x: u16, from_y: u16, to_x: u16, to_y: u16) -> Result<()> {
+        debug!("Drag ({from_x},{from_y}) → ({to_x},{to_y})");
+        let lerp = |a: u16, b: u16, t: f32| (a as f32 + (b as f32 - a as f32) * t) as u16;
+        let mut held = self.begin().await;
+        let r = async {
+            held.press_button(from_x, from_y, button::LEFT).await?;
+            tokio::time::sleep(Duration::from_millis(80)).await;
+            for step in 1..=10u8 {
+                let t = f32::from(step) / 10.0;
+                let (x, y) = (lerp(from_x, to_x, t), lerp(from_y, to_y, t));
+                held.drag_to(x, y, button::LEFT).await?;
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            held.release_button(to_x, to_y).await
         }
         .await;
         held.finish(r).await

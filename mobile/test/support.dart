@@ -15,15 +15,27 @@ const never = Duration(milliseconds: 5);
 class Store {
   Store(this.values) {
     _mock('plugins.it_nomads.com/flutter_secure_storage', (call) async {
-      final key = (call.arguments as Map)['key'] as String?;
+      final arguments = call.arguments as Map;
+      final key = arguments['key'] as String?;
+      final reset = (arguments['options'] as Map)['resetOnError'] != 'false';
+      if (reset) resetting.add('${call.method} $key');
       switch (call.method) {
         case 'read':
-          if (failReads.remove(key)) throw PlatformException(code: 'keystore');
+          if (failReads.remove(key) || unreadable.contains(key)) {
+            if (!reset) throw PlatformException(code: 'keystore');
+            // As the plugin does on Android: the value is gone.
+            values.remove(key);
+          }
           return values[key];
         case 'write':
-          values[key!] = (call.arguments as Map)['value'] as String;
+          final slow = slowWrite;
+          slowWrite = null;
+          await slow;
+          values[key!] = arguments['value'] as String;
+          unreadable.remove(key);
         case 'delete':
           values.remove(key);
+          unreadable.remove(key);
       }
       return null;
     });
@@ -32,6 +44,15 @@ class Store {
 
   /// Keys whose next read fails once.
   final failReads = <String?>{};
+
+  /// Keys whose value cannot be read until it is replaced or deleted.
+  final unreadable = <String?>{};
+
+  /// The next write waits for this.
+  Future<void>? slowWrite;
+
+  /// Calls that let the plugin delete what it cannot read.
+  final resetting = <String>[];
 }
 
 void _mock(String name, Future<Object?>? Function(MethodCall) handler) =>
@@ -72,6 +93,16 @@ class FakeApi implements OptiVncRustApi {
   Future<SftpSession> Function(String host, String password)? sftp;
   Future<VncSession> Function(String host, String? password)? vnc;
 
+  /// The encryption each VNC connection asked for.
+  final vncTls = <TlsMode>[];
+
+  /// Servers whose certificate was forgotten, and whether that works.
+  final forgotten = <String>[];
+  bool canForget = true;
+
+  /// The fingerprint each SFTP connection had to match.
+  final sftpPins = <String?>[];
+
   @override
   Future<SftpSession> crateApiSftpSftpSessionConnect({
     required String host,
@@ -80,7 +111,10 @@ class FakeApi implements OptiVncRustApi {
     required String password,
     String? privateKey,
     String? pinnedFingerprint,
-  }) => sftp!(host, password);
+  }) {
+    sftpPins.add(pinnedFingerprint);
+    return sftp!(host, password);
+  }
 
   @override
   Future<VncSession> crateApiVncSessionConnect({
@@ -89,7 +123,10 @@ class FakeApi implements OptiVncRustApi {
     String? username,
     String? password,
     required TlsMode tlsPolicy,
-  }) => vnc!(host, password);
+  }) {
+    vncTls.add(tlsPolicy);
+    return vnc!(host, password);
+  }
 
   @override
   Future<SshKeyPair> crateApiSftpReadSshKey({
@@ -98,11 +135,30 @@ class FakeApi implements OptiVncRustApi {
   }) async =>
       SshKeyPair(privateText: text, publicLine: 'pub $text', fingerprint: text);
 
+  /// What the app gave Rust to keep certificates with.
+  late FutureOr<String?> Function(String) readPin;
+  late FutureOr<bool> Function(String, String, int) writePin;
+  late FutureOr<bool> Function(String, int) clearPin;
+
+  @override
+  Future<void> crateApiSetPinStoreCallbacks({
+    required FutureOr<String?> Function(String) get_,
+    required FutureOr<bool> Function(String, String, int) set_,
+    required FutureOr<bool> Function(String, int) clear,
+  }) async {
+    readPin = get_;
+    writePin = set_;
+    clearPin = clear;
+  }
+
   @override
   Future<bool> crateApiForgetCertificate({
     required String host,
     required int port,
-  }) async => true;
+  }) async {
+    forgotten.add('$host:$port');
+    return canForget;
+  }
 
   @override
   dynamic noSuchMethod(Invocation i) =>

@@ -1,11 +1,15 @@
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
+use std::fmt::Display;
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
+use std::task::{Context, Poll};
 
 use cap_std::{ambient_authority, fs::Dir};
 use russh_sftp::client::SftpSession;
 use russh_sftp::protocol::{FileAttributes, OpenFlags};
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncSeekExt, AsyncWriteExt, SeekFrom};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncSeekExt, AsyncWrite, AsyncWriteExt, BufReader, ReadBuf, SeekFrom};
+use tokio::sync::watch;
 
 use super::{SshConnectOptions, SshKey, SshSession};
 
@@ -23,6 +27,30 @@ pub struct SftpEntry {
 /// An open SFTP subsystem on an [`SshSession`].
 pub struct Sftp {
     inner: SftpSession,
+    /// Ends with the stream beneath the session.
+    open: watch::Receiver<()>,
+}
+
+/// Tells when the server's side of the SFTP stream has ended. The library
+/// then leaves whoever waits for the answer to a write waiting for ever.
+struct WatchedReader<R> {
+    reader: R,
+    open: Option<watch::Sender<()>>,
+}
+
+impl<R: AsyncRead + Unpin> AsyncRead for WatchedReader<R> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        let before = buf.filled().len();
+        let read = Pin::new(&mut self.reader).poll_read(cx, buf);
+        if read.is_ready() && buf.filled().len() == before {
+            self.open = None;
+        }
+        read
+    }
 }
 
 /// An SFTP client that owns both the subsystem and the SSH connection beneath it.
@@ -84,6 +112,9 @@ impl DownloadSummary {
         Some(format!("Skipped {}: {}{more}.", self.skipped.len(), shown.join(", ")))
     }
 }
+
+/// How much of a file to ask for at once; every piece is a round trip.
+const DOWNLOAD_PIECE: usize = 128 * 1024;
 
 const BAD_NAME: &str = "name not allowed";
 const NAME_CLASH: &str = "same local name as another item";
@@ -157,10 +188,7 @@ impl SshSession {
             .request_subsystem(true, "sftp")
             .await
             .map_err(|e| format!("SFTP subsystem request failed: {}", e))?;
-        let inner = SftpSession::new(channel.into_stream())
-            .await
-            .map_err(|e| format!("SFTP session init failed: {}", e))?;
-        Ok(Sftp { inner })
+        Sftp::start(channel.into_stream()).await
     }
 }
 
@@ -443,7 +471,54 @@ fn authorized_key(line: &str) -> Option<&str> {
     words.next()
 }
 
+/// What went wrong, in words that make sense to a user: the library only says
+/// "Timeout" when no answer came.
+fn reason(error: impl Display) -> String {
+    match error.to_string() {
+        error if error == "Timeout" => "the server did not answer in time".into(),
+        error => error,
+    }
+}
+
 impl Sftp {
+    async fn start(
+        stream: impl AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    ) -> Result<Self, String> {
+        let config = russh_sftp::client::Config {
+            // Enough for `DOWNLOAD_PIECE` bytes on a slow link.
+            request_timeout_secs: 30,
+            ..Default::default()
+        };
+        let (sender, open) = watch::channel(());
+        let (reader, writer) = tokio::io::split(stream);
+        let reader = WatchedReader {
+            reader,
+            open: Some(sender),
+        };
+        let inner = SftpSession::new_with_config(tokio::io::join(reader, writer), config)
+            .await
+            .map_err(|e| format!("SFTP session init failed: {}", e))?;
+        Ok(Self { inner, open })
+    }
+
+    /// Do `work`, but give up as soon as the connection is lost.
+    async fn while_open<T, E: Display>(
+        &self,
+        work: impl Future<Output = Result<T, E>>,
+    ) -> Result<T, String> {
+        let mut open = self.open.clone();
+        let done = tokio::select! {
+            biased;
+            done = work => done.map_err(reason),
+            _ = open.changed() => Err(String::new()),
+        };
+        // Also when `work` noticed it first and says so in other words.
+        done.map_err(|e| match self.open.has_changed() {
+            Ok(_) => e,
+            Err(_) => "Connection lost".into(),
+        })
+    }
+
     /// Allow `key` to log in to this account by adding it to
     /// `authorized_keys`. Keys already there are kept. Returns whether the
     /// key had to be added.
@@ -453,7 +528,7 @@ impl Sftp {
     pub async fn install_key(&self, key: &SshKey) -> Result<bool, String> {
         let line = key.public_line()?;
         let blob = line.split(' ').nth(1).unwrap_or(&line);
-        let error = |e| format!("Cannot install the key in {AUTHORIZED_KEYS}: {e}");
+        let error = |e| format!("Cannot install the key in {AUTHORIZED_KEYS}: {}", reason(e));
         let exists = |path| async move { self.inner.try_exists(path).await.map_err(error) };
 
         if !exists(SSH_FOLDER).await? {
@@ -496,7 +571,7 @@ impl Sftp {
                 file.flush().await?;
                 file.shutdown().await
             };
-            written
+            self.while_open(written)
                 .await
                 .map_err(|e| format!("Cannot write {AUTHORIZED_KEYS}: {e}"))?;
             let after = self.inner.read(AUTHORIZED_KEYS).await.map_err(error)?;
@@ -533,7 +608,7 @@ impl Sftp {
             .inner
             .read_dir(path)
             .await
-            .map_err(|e| format!("Cannot list {}: {}", path, e))?;
+            .map_err(|e| format!("Cannot list {}: {}", path, reason(e)))?;
         let mut files: Vec<SftpEntry> = entries
             .into_iter()
             .map(|e| SftpEntry {
@@ -576,13 +651,13 @@ impl Sftp {
             .inner
             .open_with_flags(remote, flags)
             .await
-            .map_err(|e| format!("Cannot create {remote} (does it already exist?): {e}"))?;
-        match Self::write_remote(file, source, mtime, atime).await {
+            .map_err(|e| format!("Cannot create {remote} (does it already exist?): {}", reason(e)))?;
+        match self.write_remote(file, source, mtime, atime).await {
             Ok(bytes) => Ok(bytes),
             // The open above created the file, so it is ours to remove.
             Err(error) => Err(match self.inner.remove_file(remote).await {
                 Ok(()) => error,
-                Err(e) => format!("{error}. The incomplete {remote} could not be removed: {e}"),
+                Err(e) => format!("{error}. The incomplete {remote} could not be removed: {}", reason(e)),
             }),
         }
     }
@@ -598,11 +673,22 @@ impl Sftp {
             .inner
             .create(remote)
             .await
-            .map_err(|e| format!("Cannot create remote file: {}", e))?;
-        Self::write_remote(file, source, mtime, atime).await
+            .map_err(|e| format!("Cannot create remote file: {}", reason(e)))?;
+        self.write_remote(file, source, mtime, atime).await
     }
 
     async fn write_remote(
+        &self,
+        file: russh_sftp::client::fs::File,
+        source: impl AsyncRead + Unpin,
+        mtime: Option<u32>,
+        atime: Option<u32>,
+    ) -> Result<u64, String> {
+        self.while_open(Self::write_and_close(file, source, mtime, atime))
+            .await
+    }
+
+    async fn write_and_close(
         mut file: russh_sftp::client::fs::File,
         mut source: impl AsyncRead + Unpin,
         mtime: Option<u32>,
@@ -610,10 +696,10 @@ impl Sftp {
     ) -> Result<u64, String> {
         let bytes = tokio::io::copy(&mut source, &mut file)
             .await
-            .map_err(|e| format!("Write error: {}", e))?;
+            .map_err(|e| format!("Write error: {}", reason(e)))?;
         file.flush()
             .await
-            .map_err(|e| format!("Flush error: {}", e))?;
+            .map_err(|e| format!("Flush error: {}", reason(e)))?;
         if mtime.is_some() {
             let attrs = russh_sftp::protocol::FileAttributes {
                 mtime,
@@ -627,21 +713,18 @@ impl Sftp {
         // the runtime may be gone as soon as the caller's future returns.
         file.shutdown()
             .await
-            .map_err(|e| format!("Close error: {}", e))?;
+            .map_err(|e| format!("Close error: {}", reason(e)))?;
         Ok(bytes)
     }
 
-    /// Upload a local file to `remote`, preserving its timestamps. Returns the
-    /// number of bytes sent.
+    /// The same as [`Self::upload_file_streamed`].
     pub async fn upload_file(&self, local: &Path, remote: &str) -> Result<u64, String> {
-        let data = std::fs::read(local).map_err(|e| format!("Cannot read local file: {e}"))?;
-        let (mtime, atime) = local_file_times(local);
-        self.upload_bytes(remote, &data, mtime, atime).await?;
-        Ok(data.len() as u64)
+        self.upload_file_streamed(local, remote).await
     }
 
-    /// Upload with bounded memory. A failed transfer can leave a partial
-    /// file at the remote path.
+    /// Upload a local file to `remote`, replacing what is there and preserving
+    /// the timestamps, with bounded memory. Returns the number of bytes sent.
+    /// A failed transfer can leave a partial file at the remote path.
     pub async fn upload_file_streamed(&self, local: &Path, remote: &str) -> Result<u64, String> {
         let source = open_upload(local).await?;
         let (mtime, atime) = local_file_times(local);
@@ -721,7 +804,7 @@ impl Sftp {
         &self,
         remote: &str,
         known_file: bool,
-    ) -> Result<(russh_sftp::client::fs::File, Option<FileAttributes>), String> {
+    ) -> Result<(BufReader<russh_sftp::client::fs::File>, Option<FileAttributes>), String> {
         // Only opening a pipe can already block the server.
         if !known_file {
             check_regular(remote, self.inner.metadata(remote).await.ok().as_ref())?;
@@ -730,10 +813,10 @@ impl Sftp {
             .inner
             .open(remote)
             .await
-            .map_err(|e| format!("Cannot open {remote}: {e}"))?;
+            .map_err(|e| format!("Cannot open {remote}: {}", reason(e)))?;
         let attributes = source.metadata().await.ok();
         check_regular(remote, attributes.as_ref())?;
-        Ok((source, attributes))
+        Ok((BufReader::with_capacity(DOWNLOAD_PIECE, source), attributes))
     }
 
     /// Why an entry that is not listed as a file or directory cannot be
@@ -753,7 +836,7 @@ impl Sftp {
             Err(Error::Status(_)) if listed.file_type().is_symlink() => Some(BROKEN_LINK),
             Err(Error::Status(_)) if type_bits(listed) != 0 => Some(NOT_REGULAR),
             Err(Error::Status(_)) => None,
-            Err(e) => return Err(format!("Cannot inspect {remote}: {e}")),
+            Err(e) => return Err(format!("Cannot inspect {remote}: {}", reason(e))),
         })
     }
 
@@ -800,7 +883,7 @@ impl Sftp {
         #[cfg(not(unix))]
         drop(existing);
         let mut file = tokio::fs::File::from_std(file);
-        tokio::io::copy(&mut source, &mut file)
+        self.while_open(tokio::io::copy_buf(&mut source, &mut file))
             .await
             .map_err(|e| format!("Cannot download {remote}: {e}"))?;
         file.flush()
@@ -823,7 +906,8 @@ impl Sftp {
             .map_err(|e| format!("Cannot create download in {}: {e}", parent.display()))?;
         let (file, path) = temp.into_parts();
         let mut destination = tokio::fs::File::from_std(file);
-        let bytes = tokio::io::copy(&mut source, &mut destination)
+        let bytes = self
+            .while_open(tokio::io::copy_buf(&mut source, &mut destination))
             .await
             .map_err(|e| format!("Cannot download {remote}: {e}"))?;
         destination
@@ -851,7 +935,7 @@ impl Sftp {
                 f.take(limit.saturating_add(1))
                     .read_to_end(&mut buf)
                     .await
-                    .map_err(|e| format!("Read error on {path}: {e}"))?;
+                    .map_err(|e| format!("Read error on {path}: {}", reason(e)))?;
                 if buf.len() as u64 > limit {
                     return Err(format!("{path} is larger than {limit} bytes"));
                 }
@@ -866,7 +950,7 @@ impl Sftp {
         self.inner
             .remove_file(path.to_string())
             .await
-            .map_err(|e| format!("Cannot delete {}: {}", path, e))
+            .map_err(|e| format!("Cannot delete {}: {}", path, reason(e)))
     }
 
     /// Create a directory at a remote path whose parent already exists.
@@ -874,7 +958,7 @@ impl Sftp {
         self.inner
             .create_dir(path)
             .await
-            .map_err(|e| format!("Cannot create {path}: {e}"))
+            .map_err(|e| format!("Cannot create {path}: {}", reason(e)))
     }
 
     /// Remove a directory (succeeds only when it is empty).
@@ -882,7 +966,7 @@ impl Sftp {
         self.inner
             .remove_dir(path.to_string())
             .await
-            .map_err(|e| format!("Cannot delete {}: {}", path, e))
+            .map_err(|e| format!("Cannot delete {}: {}", path, reason(e)))
     }
 
     /// Whether `path` can be listed as a directory.
@@ -931,7 +1015,7 @@ impl Sftp {
                 .inner
                 .read_dir(&rdir)
                 .await
-                .map_err(|e| format!("Cannot list {}: {}", rdir, e))?
+                .map_err(|e| format!("Cannot list {}: {}", rdir, reason(e)))?
                 .collect();
             // Only create the local root once we know the remote one is readable.
             create_local_dir(destination, &ldir)?;

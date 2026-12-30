@@ -1,9 +1,9 @@
 import 'dart:convert';
 
 import 'package:flutter/foundation.dart';
-import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 
 import '../rust/api.dart';
+import '../secure_store.dart';
 
 class VncHost {
   VncHost(
@@ -79,12 +79,16 @@ final savedVncHosts = ValueNotifier<List<VncHost>>(const []);
 class VncStorage {
   const VncStorage();
 
-  static const _store = FlutterSecureStorage();
   static const _hosts = 'vnc.hosts';
 
   /// Saved servers, last used first.
   Future<List<VncHost>> readHosts() async {
-    final json = await _store.read(key: _hosts);
+    final json = await readSecure(
+      _hosts,
+      'the saved servers',
+      "clear this app's data in the settings of the phone. That also deletes "
+          'the saved passwords, server identities and SSH key.',
+    );
     if (json == null) return [];
     final Object? list;
     try {
@@ -97,22 +101,21 @@ class VncStorage {
   }
 
   Future<void> writeHosts(List<VncHost> hosts) =>
-      _store.write(key: _hosts, value: jsonEncode(hosts));
+      secureStore.write(key: _hosts, value: jsonEncode(hosts));
 
   Future<String?> readPassword(VncHost host) =>
-      _store.read(key: host.passwordKey);
+      readSecure(host.passwordKey, 'the saved password', 'type it again.');
 
   Future<void> savePassword(VncHost host, String password) =>
-      _store.write(key: host.passwordKey, value: password);
+      secureStore.write(key: host.passwordKey, value: password);
 
   Future<void> forgetPassword(VncHost host) =>
-      _store.delete(key: host.passwordKey);
+      secureStore.delete(key: host.passwordKey);
 }
 
 /// Keep the certificates of TLS servers in secure storage: the first one a
 /// server presents is remembered, and a different one stops the connection.
 Future<void> installPinStore() {
-  const store = FlutterSecureStorage();
   // Highest write generation seen per server, so a write that finishes after
   // Rust gave up on it cannot replace a newer one.
   final latest = <String, int>{};
@@ -141,13 +144,13 @@ Future<void> installPinStore() {
 
   return setPinStoreCallbacks(
     // A failed read must reach Rust as a failure: it then refuses to connect.
-    get_: (target) => store.read(key: key(target)),
+    get_: (target) => secureStore.read(key: key(target)),
     set_: (target, fingerprint, generation) => write(
       target,
       generation,
-      () => store.write(key: key(target), value: fingerprint),
+      () => secureStore.write(key: key(target), value: fingerprint),
     ),
     clear: (target, generation) =>
-        write(target, generation, () => store.delete(key: key(target))),
+        write(target, generation, () => secureStore.delete(key: key(target))),
   );
 }

@@ -7,7 +7,7 @@ use crate::test_passwords::{self, saved};
 use std::sync::mpsc::{Receiver, Sender, channel, sync_channel};
 
 // ── The app on an egui context, with the bridge's far ends in hand ───────────
-type Ends = (Receiver<VncCommand>, Sender<BridgeEvent>);
+pub(super) type Ends = (Receiver<VncCommand>, Sender<BridgeEvent>);
 fn session(host: &str, connected: bool) -> (VncSession, Ends) {
     let (cmd_tx, cmd_rx) = sync_channel(128);
     let (ev_tx, event_rx) = channel();
@@ -27,21 +27,21 @@ fn session(host: &str, connected: bool) -> (VncSession, Ends) {
     }
     (s, (cmd_rx, ev_tx))
 }
-fn picture(width: u16, height: u16) -> BridgeEvent {
+pub(super) fn picture(width: u16, height: u16) -> BridgeEvent {
     BridgeEvent::Frame {
         data: vec![255; width as usize * height as usize * 4],
         width,
         height,
     }
 }
-struct Rig {
+pub(super) struct Rig {
     ctx: egui::Context,
-    app: OptiVncApp,
-    a: Ends,
-    time: f64,
+    pub(super) app: OptiVncApp,
+    pub(super) a: Ends,
+    pub(super) time: f64,
     img: Rect,
-    texts: Vec<(String, Pos2)>,
-    mods: Modifiers,
+    pub(super) texts: Vec<(String, Pos2)>,
+    pub(super) mods: Modifiers,
 }
 fn walk(shape: &Shape, rig: &mut (Rect, Vec<(String, Pos2)>)) {
     match shape {
@@ -56,7 +56,7 @@ fn walk(shape: &Shape, rig: &mut (Rect, Vec<(String, Pos2)>)) {
     }
 }
 impl Rig {
-    fn new(connected: bool) -> Self {
+    pub(super) fn new(connected: bool) -> Self {
         test_passwords::install();
         let (s, a) = session("a.example", connected);
         let app = OptiVncApp::assemble(s, HostList::default(), TlsPolicy::default(), false, false);
@@ -74,7 +74,7 @@ impl Rig {
         }
         rig
     }
-    fn frame(&mut self, mut events: Vec<Event>) -> Vec<String> {
+    pub(super) fn frame(&mut self, mut events: Vec<Event>) -> Vec<String> {
         if self.mods.any() {
             events.insert(0, Event::ModifiersChanged(self.mods));
         }
@@ -98,10 +98,10 @@ impl Rig {
         out.textures_delta.clear();
         sent(&self.a.0)
     }
-    fn at(&self, fx: f32, fy: f32) -> Pos2 {
+    pub(super) fn at(&self, fx: f32, fy: f32) -> Pos2 {
         self.img.min + self.img.size() * vec2(fx, fy)
     }
-    fn click(&mut self, pos: Pos2, hold: f64) -> Vec<String> {
+    pub(super) fn click(&mut self, pos: Pos2, hold: f64) -> Vec<String> {
         let button = |pressed| Event::PointerButton {
             pos,
             button: PointerButton::Primary,
@@ -116,7 +116,7 @@ impl Rig {
         all.extend(self.frame(vec![]));
         all
     }
-    fn state<R>(&mut self, f: impl FnOnce(&mut VncSession) -> R) -> R {
+    pub(super) fn state<R>(&mut self, f: impl FnOnce(&mut VncSession) -> R) -> R {
         self.app.with_focused(|a| f(&mut a.s)).unwrap()
     }
 }
@@ -137,7 +137,7 @@ fn sent(rx: &Receiver<VncCommand>) -> Vec<String> {
         })
         .collect()
 }
-fn key(key: Key, pressed: bool, modifiers: Modifiers) -> Event {
+pub(super) fn key(key: Key, pressed: bool, modifiers: Modifiers) -> Event {
     Event::Key {
         key,
         physical_key: Some(key),
@@ -645,4 +645,118 @@ fn a_click_does_not_focus_a_session_embedded_in_the_main_window() {
     let p = r.at(0.5, 0.5);
     r.click(p, 0.0);
     assert_eq!(r.app.sessions.focused(), Some(a));
+}
+/// The program started on `initial`, with these settings from the last run.
+fn started(
+    settings: &crate::settings_file::tests::Memory,
+    initial: Option<crate::gui::InitialSettings>,
+) -> OptiVncApp {
+    test_passwords::install();
+    let mut cc = eframe::CreationContext::_new_kittest(egui::Context::default());
+    cc.storage = Some(settings);
+    OptiVncApp::with_rules(&cc, initial, &Rules::default())
+}
+#[test]
+fn opening_a_link_does_not_turn_on_auto_connect() {
+    for stored in [false, true] {
+        let mut settings = Default::default();
+        eframe::set_value(&mut settings, "auto_connect", &stored);
+        let link = crate::gui::InitialSettings {
+            host: "link.example".into(),
+            port: 5900,
+            password: None,
+            auto_connect: true,
+            vnc_file: None,
+        };
+        let mut app = started(&settings, Some(link));
+        assert!(app.connect_on_first_frame, "the link itself connects");
+        eframe::App::save(&mut app, &mut settings);
+        assert_eq!(eframe::get_value(&settings, "auto_connect"), Some(stored));
+    }
+}
+#[test]
+fn ticking_auto_connect_does_not_replace_a_password_that_works() {
+    let mut r = Rig::new(false);
+    let store = |password| {
+        keyring::Entry::new("optivnc", "tick.example:5900").unwrap().set_password(password).unwrap()
+    };
+    store("works");
+    r.state(|s| {
+        s.host = "tick.example".into();
+        s.password = "untested".into();
+    });
+    r.frame(vec![]);
+    click_text(&mut r, "Auto-connect on launch");
+    assert!(r.app.auto_connect);
+    assert_eq!(saved("tick.example:5900").as_deref(), Some("works"));
+}
+#[test]
+fn a_ticked_auto_connect_works_once_a_connection_has() {
+    let mut r = Rig::new(false);
+    r.state(|s| {
+        s.host = "auto.example".into();
+        s.password = "typed".into();
+    });
+    r.frame(vec![]);
+    click_text(&mut r, "Auto-connect on launch");
+    let mut settings = Default::default();
+    eframe::App::save(&mut r.app, &mut settings);
+    // No password is known yet: the next start does not try without one.
+    let next = started(&settings, None);
+    assert!(next.auto_connect && !next.connect_on_first_frame);
+
+    r.app.with_focused(|a| a.do_connect());
+    let attempt = r.state(|s| s.attempt_seq);
+    r.a.1
+        .send(BridgeEvent::Connected {
+            width: 8,
+            height: 6,
+            name: "auto".into(),
+            encrypted: false,
+            attempt,
+        })
+        .unwrap();
+    r.frame(vec![]);
+    eframe::App::save(&mut r.app, &mut settings);
+    let next = started(&settings, None);
+    assert!(next.auto_connect && next.connect_on_first_frame);
+    assert_eq!(next.focused_state().unwrap().password, "typed");
+}
+#[test]
+fn a_vnc_file_that_cannot_be_opened_says_why() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut r = Rig::new(false);
+    let mut open = |name: &str| {
+        r.app.with_focused(|a| a.open_vnc_file(dir.path().join(name)));
+        r.frame(vec![]);
+        r.frame(vec![]);
+        r.texts.iter().map(|(text, _)| text.clone()).collect::<Vec<_>>().join("\n")
+    };
+    let shown = open("missing.vnc");
+    assert!(shown.contains("Cannot read") && shown.contains("missing.vnc"), "{shown}");
+    std::fs::write(dir.path().join("list.vnc"), "a shopping list").unwrap();
+    assert!(open("list.vnc").contains("is not a .vnc file"));
+    std::fs::write(dir.path().join("old.vnc"), b"Host=old.example\ntitle=caf\xe9\n").unwrap();
+    assert!(open("old.vnc").contains("old.example"));
+}
+#[test]
+fn updating_the_opened_vnc_file_keeps_its_other_settings() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("x.vnc");
+    std::fs::write(&path, "[connection]\nHost=a.example\n[options]\nview_only=1\n").unwrap();
+    let mut r = Rig::new(false);
+    r.state(|s| {
+        s.password = "pw".into();
+        s.port_str = "5901".into();
+        s.current_vnc_path = Some(path.clone());
+        s.pending_save_connection = Some(SaveConnectionPrompt::New);
+    });
+    r.app.vnc_file_password = false;
+    r.frame(vec![]);
+    r.frame(vec![]);
+    click_text(&mut r, "📄 Update x.vnc");
+    assert_eq!(
+        std::fs::read_to_string(&path).unwrap(),
+        "[connection]\nHost=a.example\nPort=5901\n[options]\nview_only=1\n"
+    );
 }

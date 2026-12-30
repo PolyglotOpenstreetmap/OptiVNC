@@ -1,6 +1,8 @@
 //! Parse `.vnc` configuration files (INI-like format used by TigerVNC,
 //! TightVNC, RealVNC, and others) and register Windows file associations.
 
+use std::path::Path;
+
 use des::Des;
 use des::cipher::{BlockDecrypt, BlockEncrypt, KeyInit};
 
@@ -19,6 +21,27 @@ pub struct VncFileConfig {
 
 // ── Parsing ───────────────────────────────────────────────────────────────────
 
+/// The text of one line of a `.vnc` file, without a byte order mark.
+fn line_text(line: &[u8]) -> String {
+    String::from_utf8_lossy(line).trim_start_matches('\u{feff}').trim().to_string()
+}
+
+/// The lines of a `.vnc` file, each with whether it is about the connection:
+/// in the `[connection]` section, or anywhere when there is no such section.
+fn lines(content: &[u8]) -> impl Iterator<Item = (&[u8], bool)> {
+    let header = |line: &[u8]| Some(line_text(line)).filter(|text| text.starts_with('['));
+    let is_connection = |text: String| text.eq_ignore_ascii_case("[connection]");
+    let lines = content.split_inclusive(|byte| *byte == b'\n');
+    let mut inside = !lines.clone().filter_map(header).any(is_connection);
+    let sections = !inside;
+    lines.map(move |line| {
+        if sections && let Some(text) = header(line) {
+            inside = is_connection(text);
+        }
+        (line, inside)
+    })
+}
+
 /// Parse the textual content of a `.vnc` configuration file.
 /// Returns `None` when no `Host=` entry is found.
 pub fn parse_vnc_file(content: &str) -> Option<VncFileConfig> {
@@ -26,10 +49,10 @@ pub fn parse_vnc_file(content: &str) -> Option<VncFileConfig> {
     let mut port: u16 = 5900;
     let mut password: Option<String> = None;
 
-    for line in content.lines() {
-        let line = line.trim();
-        // Skip section headers and blank lines
-        if line.starts_with('[') || line.is_empty() {
+    for (line, about_connection) in lines(content.as_bytes()) {
+        let line = line_text(line);
+        // Skip section headers and other sections
+        if line.starts_with('[') || !about_connection {
             continue;
         }
         let Some((k, v)) = line.split_once('=') else {
@@ -73,6 +96,14 @@ pub fn parse_vnc_file(content: &str) -> Option<VncFileConfig> {
         port,
         password,
     })
+}
+
+/// Read the `.vnc` file at `path`. `Err` says why it cannot be used.
+pub fn read_vnc_file(path: &Path) -> Result<VncFileConfig, String> {
+    let bytes = std::fs::read(path)
+        .map_err(|error| format!("Cannot read {}: {error}", path.display()))?;
+    // Viewers on Windows write the code page of the computer.
+    parse_vnc_file(&String::from_utf8_lossy(&bytes)).ok_or_else(|| format!("{} is not a .vnc file", path.display()))
 }
 
 /// Split a `Host=` value into host and optional port.
@@ -127,6 +158,97 @@ pub fn write_vnc_file(host: &str, port: u16, password: Option<&str>) -> String {
         out.push_str(&format!("Password={}\n", encrypt_vnc_password(pw)));
     }
     out
+}
+
+/// Change the `.vnc` file at `path` to `host`/`port`/`password`, and leave
+/// everything else in it as it is.
+pub fn update_vnc_file(
+    path: &Path,
+    host: &str,
+    port: u16,
+    password: Option<&str>,
+) -> Result<(), String> {
+    let host = crate::hosts::bare(host);
+    let old = match std::fs::read(path) {
+        Ok(old) => old,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return std::fs::write(path, write_vnc_file(host, port, password))
+                .map_err(|error| error.to_string());
+        }
+        Err(error) => return Err(error.to_string()),
+    };
+    if parse_vnc_file(&String::from_utf8_lossy(&old)).is_none() {
+        return Err(format!("{} is no longer a .vnc file", path.display()));
+    }
+    crate::settings_file::overwrite(path, &updated_content(&old, host, port, password))
+        .map_err(|error| error.to_string())
+}
+
+fn updated_content(old: &[u8], host: &str, port: u16, password: Option<&str>) -> Vec<u8> {
+    let port_text = port.to_string();
+    let password = password.filter(|pw| !pw.is_empty()).map(encrypt_vnc_password);
+    let mut missing =
+        vec![("Host", Some(host)), ("Port", Some(&port_text)), ("Password", password.as_deref())];
+    let wanted = missing.clone();
+    let line_end = if old.windows(2).any(|pair| pair == b"\r\n") { "\r\n" } else { "\n" };
+    let mut new = Vec::new();
+    // Where a missing line goes: after the last of these, or the header.
+    let mut place = 0;
+    for (line, about_connection) in lines(old) {
+        let text = line_text(line);
+        if !about_connection || text.starts_with('[') {
+            new.extend_from_slice(line);
+            if about_connection && text.eq_ignore_ascii_case("[connection]") {
+                place = new.len();
+            }
+            continue;
+        }
+        let setting = text.split_once('=').and_then(|(key, value)| {
+            let (name, wanted) =
+                wanted.iter().find(|(name, _)| name.eq_ignore_ascii_case(key.trim()))?;
+            Some((*name, value.trim(), *wanted))
+        });
+        let Some((name, value, wanted)) = setting else {
+            new.extend_from_slice(line);
+            continue;
+        };
+        missing.retain(|(other, _)| *other != name);
+        let Some(wanted) = wanted else { continue };
+        let mut wanted = wanted.to_string();
+        if name == "Host" {
+            // The port may be with the host, where some viewers look for it.
+            match split_host_port(value) {
+                (old_host, None) if old_host == host => wanted = value.to_string(),
+                (old_host, Some(old_port)) if old_host == host && old_port == port => {
+                    wanted = value.to_string();
+                }
+                (_, Some(_)) if host.contains(':') => wanted = format!("[{host}]:{port}"),
+                (_, Some(_)) => wanted = format!("{host}:{port}"),
+                _ => {}
+            }
+        }
+        if wanted == value {
+            new.extend_from_slice(line);
+        } else {
+            let start = line.iter().position(|byte| *byte == b'=').map_or(0, |at| at + 1);
+            let spaces = line[start..].iter().take_while(|byte| matches!(byte, b' ' | b'\t'));
+            let start = start + spaces.count();
+            let end = line.trim_ascii_end().len().max(start);
+            new.extend_from_slice(&line[..start]);
+            new.extend_from_slice(wanted.as_bytes());
+            new.extend_from_slice(&line[end..]);
+        }
+        place = new.len();
+    }
+    let mut added: String = missing
+        .iter()
+        .filter_map(|(name, value)| Some(format!("{name}={}{line_end}", (*value)?)))
+        .collect();
+    if !added.is_empty() && place > 0 && new[place - 1] != b'\n' {
+        added.insert_str(0, line_end);
+    }
+    new.splice(place..place, added.into_bytes());
+    new
 }
 
 /// `host` with anything that isn't safe in a filename replaced by `_`.
@@ -376,5 +498,100 @@ mod tests {
         assert_eq!(cfg.host, "vnc.example.com");
         assert_eq!(cfg.port, 5901);
         assert_eq!(cfg.password.as_deref(), Some("hunter2"));
+    }
+
+    /// What `old` becomes when the file is updated.
+    fn updated(old: &[u8], host: &str, port: u16, password: Option<&str>) -> String {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("x.vnc");
+        std::fs::write(&path, old).unwrap();
+        update_vnc_file(&path, host, port, password).unwrap();
+        // One character for each byte, so that the bytes can be compared.
+        std::fs::read(&path).unwrap().into_iter().map(char::from).collect()
+    }
+
+    #[test]
+    fn updating_a_file_changes_only_host_port_and_password() {
+        let pw = encrypt_vnc_password("new");
+        // As TightVNC on a Windows computer with a Western code page has it.
+        let old = b"; caf\xe9\r\n[Connection]\r\nhost = a.example\r\nport=5900\r\npassword=0011223344556677\r\n\r\n\
+            [Options]\r\nPort=1\r\nTitle=caf\xe9\r\nview_only=1";
+        // The settings of another section are not the connection's.
+        let file = parse_vnc_file(&String::from_utf8_lossy(old)).unwrap();
+        assert_eq!((file.host.as_str(), file.port), ("a.example", 5900));
+        assert_eq!(
+            updated(old, "b.example", 5901, Some("new")),
+            format!(
+                "; caf\u{e9}\r\n[Connection]\r\nhost = b.example\r\nport=5901\r\npassword={pw}\r\n\r\n\
+                 [Options]\r\nPort=1\r\nTitle=caf\u{e9}\r\nview_only=1"
+            )
+        );
+        // A password the user chose not to store does not stay behind.
+        for none in [None, Some("")] {
+            let new = updated(old, "a.example", 5900, none);
+            assert!(!new.contains("password") && new.contains("view_only=1"), "{new}");
+        }
+    }
+
+    #[test]
+    fn updating_a_file_adds_what_is_missing_to_its_section() {
+        let pw = encrypt_vnc_password("new");
+        assert_eq!(
+            updated(b"\xef\xbb\xbf[connection]\nHost=h\n\n[options]\na=1\n", "h", 5901, Some("new")),
+            format!("\u{ef}\u{bb}\u{bf}[connection]\nHost=h\nPort=5901\nPassword={pw}\n\n[options]\na=1\n")
+        );
+        // Without a section, and without an end to the last line.
+        assert_eq!(updated(b"a=1\r\nHost=h", "h", 5901, None), "a=1\r\nHost=h\r\nPort=5901\r\n");
+    }
+
+    /// Some viewers read the port from there only.
+    #[test]
+    fn updating_a_file_keeps_the_port_that_is_with_the_host() {
+        let host = |old: &str, host, port| {
+            let new = updated(old.as_bytes(), host, port, None);
+            let file = parse_vnc_file(&new).unwrap();
+            assert_eq!((file.host.as_str(), file.port), (host, port));
+            new.lines().next().unwrap().to_string()
+        };
+        assert_eq!(host("Host=h::5901\n", "h", 5901), "Host=h::5901");
+        assert_eq!(host("Host=h:5901\n", "h", 5902), "Host=h:5902");
+        assert_eq!(host("Host=h:5901\n", "fe80::1", 5902), "Host=[fe80::1]:5902");
+    }
+
+    /// Typed or stored with its brackets.
+    #[test]
+    fn updating_a_file_writes_the_brackets_of_an_address_once() {
+        let first = |old: &str| updated(old.as_bytes(), "[::1]", 5901, None).lines().next().unwrap().to_string();
+        assert_eq!(first("Host=h:5900\n"), "Host=[::1]:5901");
+        assert_eq!(first("Host=[::1]:5901\n"), "Host=[::1]:5901");
+        assert_eq!(first("Host=::1\n"), "Host=::1");
+    }
+
+    #[test]
+    fn a_file_that_is_gone_is_written_anew_and_another_kind_is_left_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("x.vnc");
+        update_vnc_file(&path, "h", 5901, None).unwrap();
+        assert_eq!(read_vnc_file(&path).unwrap().port, 5901);
+        std::fs::write(&path, "a shopping list").unwrap();
+        assert!(update_vnc_file(&path, "h", 5901, None).is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "a shopping list");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn updating_a_linked_file_changes_the_file_itself() {
+        let dir = tempfile::tempdir().unwrap();
+        let (file, link) = (dir.path().join("x.vnc"), dir.path().join("link.vnc"));
+        std::fs::write(&file, "Host=h\nother=1\n").unwrap();
+        std::os::unix::fs::symlink(&file, &link).unwrap();
+        update_vnc_file(&link, "b", 5900, None).unwrap();
+        assert!(link.is_symlink());
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "Host=b\nPort=5900\nother=1\n");
+        // The file is gone, the link is not.
+        std::fs::remove_file(&file).unwrap();
+        update_vnc_file(&link, "c", 5900, None).unwrap();
+        assert!(link.is_symlink());
+        assert_eq!(read_vnc_file(&file).unwrap().host, "c");
     }
 }

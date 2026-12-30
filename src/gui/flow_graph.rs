@@ -230,9 +230,6 @@ pub fn draw_flow(
         // back-jump gets the highest lane (outermost/furthest from nodes).
         back_edges.sort_by_key(|(from, _to)| from.step_idx);
         let n = back_edges.len();
-        // inner_x_offset is the base (innermost) lane — always 0 when using
-        // the sorted order where lane 0 = shallowest arc = closest to nodes.
-        let inner_x_offset = 0.0_f32;
         for (lane, (from, to)) in back_edges.iter().enumerate() {
             // Deepest arc (last in sorted order) gets the largest x_offset = outermost
             let x_offset = (n - 1 - lane) as f32 * 14.0;
@@ -243,7 +240,6 @@ pub fn draw_flow(
                 to,
                 Color32::from_rgba_unmultiplied(120, 175, 255, 170),
                 x_offset,
-                inner_x_offset,
             );
         }
     }
@@ -551,11 +547,10 @@ fn draw_left_back_edge(
     from: &NodeLayout,
     to: &NodeLayout,
     col: Color32,
-    x_offset: f32,       // this arc's extra left offset from the base lane
-    inner_x_offset: f32, // the innermost lane offset (= 0 for lane 0)
+    x_offset: f32, // this arc's extra left offset from the base lane
 ) {
     let stroke = Stroke::new(1.5, col);
-    let base_left = origin.x + from.rect.min.x - 14.0 - inner_x_offset; // innermost lane X
+    let base_left = origin.x + from.rect.min.x - 14.0; // innermost lane X
     let left_x = origin.x + from.rect.min.x - 14.0 - x_offset; // this arc's X
 
     // Exit from the left-centre of the source node (JumpTo)
@@ -601,23 +596,6 @@ fn draw_left_back_edge(
         egui::FontId::proportional(9.0),
         col,
     );
-}
-
-#[allow(dead_code)]
-fn draw_dashed_line(painter: &Painter, a: Pos2, b: Pos2, stroke: Stroke, dash: f32, gap: f32) {
-    let diff = b - a;
-    let len = diff.length();
-    if len < 1.0 {
-        return;
-    }
-    let dir = diff / len;
-    let step = dash + gap;
-    let mut t = 0.0_f32;
-    while t < len {
-        let t2 = (t + dash).min(len);
-        painter.line_segment([a + dir * t, a + dir * t2], stroke);
-        t += step;
-    }
 }
 
 // ── Public helpers for the panel ──────────────────────────────────────────────

@@ -9,6 +9,7 @@ import 'package:path/path.dart' as p;
 import 'package:share_plus/share_plus.dart';
 
 import '../rust/api/sftp.dart';
+import '../secure_store.dart';
 import '../vnc/storage.dart';
 import 'key_card.dart';
 import 'storage.dart';
@@ -339,7 +340,13 @@ class _SftpWorkspaceState extends State<SftpWorkspace> {
 
   Future<void> _importKey() async {
     // The form also offers this when a stored key could not be read.
-    if (await _storage.readKey() != null &&
+    bool stored;
+    try {
+      stored = await _storage.readKey() != null;
+    } on UnreadableValue {
+      stored = true;
+    }
+    if (stored &&
         !await _confirm(
           'Replace the SSH key?',
           'This phone already has a key that could not be read. Importing '
