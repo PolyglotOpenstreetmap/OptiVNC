@@ -434,6 +434,49 @@ fn an_if_pixel_step_is_scaled() {
     }
 }
 
+/// Text that cannot be read, for want of the models or of an area, is not
+/// text that is absent: the user decides, at every level alike.
+#[test]
+fn an_if_text_step_that_cannot_read_pauses() {
+    for nested in [false, true] {
+        let server = Server::start(4, |_| {});
+        let step = MacroStep::IfOcrContains {
+            x: 0,
+            y: 0,
+            w: 0,
+            h: 0,
+            expected_text: "ok".into(),
+            on_pass: vec![text("y")],
+            on_fail: vec![text("n")],
+        };
+        let step = if nested { group(vec![step]) } else { step };
+        let bridge = play(&server, vec![step, text("z")], 1.0);
+        let end = outcome(&bridge);
+        assert!(end.starts_with("PlaybackPaused"), "nested {nested}: {end}");
+        assert!(server.input().is_empty());
+        bridge.cmd_tx.send(VncCommand::PlaySkip).unwrap();
+        assert_eq!(outcome(&bridge), "PlaybackDone");
+    }
+}
+
+#[test]
+fn a_jump_out_of_nested_steps_lands_on_the_label() {
+    let jump = MacroStep::JumpTo {
+        label: "end".into(),
+    };
+    let repeat = MacroStep::Repeat {
+        count: 3,
+        steps: vec![text("a"), if_red(0, 0, vec![], vec![jump])],
+    };
+    let label = MacroStep::Label { name: "end".into() };
+    let server = Server::start(4, |_| {});
+    let bridge = play(&server, vec![repeat, text("x"), label, text("z")], 1.0);
+    assert_eq!(outcome(&bridge), "PlaybackDone");
+    eventually("the step after the label", || {
+        server.input() == ["key a", "key z"]
+    });
+}
+
 #[test]
 fn the_last_pixel_stays_on_a_smaller_screen() {
     let server = Server::start(512, |s| s.set_pixel(511, 511, RED));
