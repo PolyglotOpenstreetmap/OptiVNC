@@ -92,7 +92,7 @@ impl From<VncError> for VncFfiError {
                 message: e.to_string(),
             },
             VncError::Protocol(m) => Self::Protocol { message: m },
-            VncError::AuthFailed(m) => Self::AuthFailed { message: m },
+            VncError::AuthFailed(m) | VncError::Refused(m) => Self::AuthFailed { message: m },
             e @ (VncError::UnsupportedSecurity(_) | VncError::UnsupportedEncoding(_)) => {
                 Self::Unsupported {
                     message: e.to_string(),

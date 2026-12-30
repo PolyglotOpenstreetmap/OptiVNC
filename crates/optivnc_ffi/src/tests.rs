@@ -202,6 +202,13 @@ async fn core_errors_map_to_typed_variants() {
         VncFfiError::from(VncError::AuthFailed("x".into())),
         VncFfiError::AuthFailed { .. }
     ));
+    // The phone app tells a blocked client from a wrong password by the text.
+    assert_eq!(
+        VncFfiError::from(VncError::Refused("too many".into())),
+        VncFfiError::AuthFailed {
+            message: "too many".into()
+        }
+    );
 }
 
 #[tokio::test]
