@@ -83,6 +83,16 @@ pub struct VncSession {
     /// try is *not* what the keyring already has on file for this host:port
     /// (i.e. the user typed it fresh, or corrected a stale/missing one).
     connecting_with_new_credential: bool,
+    /// The password that attempt was sent with; the form may change meanwhile.
+    connect_password: String,
+    /// The password in the form was typed there, not looked up for its host.
+    password_typed: bool,
+    /// The remote screen was drawn on the last frame, and got the keyboard.
+    /// Otherwise keys held there are released: their release is not seen.
+    canvas_drawn: bool,
+    keyboard_live: bool,
+    /// Tab went to the remote on the last frame.
+    tab_sent: bool,
     /// The current session runs inside a TLS tunnel.
     encrypted: bool,
     /// Set when the server's certificate differs from the pinned one and the
@@ -126,6 +136,8 @@ pub struct VncSession {
     /// redundant duplicate sends on frames where the mouse hasn't moved
     /// (egui reports `hovered()` every repaint, not just on movement).
     last_pointer_sent: Option<(u16, u16)>,
+    /// Where the mouse button now down (or just let go) was pressed.
+    press_pos: Option<egui::Pos2>,
 
     // ── Read-only ─────────────────────────────────────────────────────────────
     /// View only: mouse and keyboard input is not sent to the remote.
@@ -162,8 +174,38 @@ impl VncSession {
     fn begin_attempt(&mut self, port: u16) -> u64 {
         self.attempt_seq += 1;
         self.connect_target = Some((self.host.clone(), port));
+        self.connect_password = self.password.clone();
         self.confirmed_target = None;
         self.attempt_seq
+    }
+
+    /// The port in the form; an empty field stands for the usual one.
+    fn form_port(&self) -> Option<u16> {
+        match self.port_str.trim() {
+            "" => Some(crate::hosts::DEFAULT_VNC_PORT),
+            port => port.parse().ok().filter(|&port| port != 0),
+        }
+    }
+
+    /// Put a password that belongs to the form's host in the form.
+    fn fill_password(&mut self, password: String) {
+        self.password = password;
+        self.password_typed = false;
+    }
+
+    /// The form may have been edited since the last attempt: back to what
+    /// that was made with.
+    fn restore_attempt(&mut self) {
+        let Some((host, port)) = self.connect_target.clone() else {
+            return;
+        };
+        let port = port.to_string();
+        if self.host != host || self.port_str != port {
+            (self.host, self.port_str) = (host, port);
+            self.selected_connection = None;
+            self.current_vnc_path = None;
+        }
+        self.fill_password(self.connect_password.clone());
     }
 
     /// A `Connected` event for `attempt` arrived. Confirms the requested target
@@ -205,6 +247,15 @@ impl VncSession {
         }
     }
 
+    /// Move the remote pointer. Unlike a click or a key, a move is dropped
+    /// rather than waited for when the bridge is behind (a stalled connection):
+    /// there are so many that the window would freeze. False if it was not sent.
+    fn send_move(&self, x: u16, y: u16) -> bool {
+        let cmd = VncCommand::Pointer { x, y, buttons: 0 };
+        !(self.read_only && cmd.is_remote_input())
+            && self.bridge.as_ref().is_some_and(|b| b.cmd_tx.try_send(cmd).is_ok())
+    }
+
     /// A click or key press the read-only session held back, at `now`
     /// (egui seconds). The third within [`BLOCKED_INPUT_WINDOW`] shows the
     /// notice, and every later one while it shows keeps it up.
@@ -223,6 +274,16 @@ impl VncSession {
         for keysym in keys_down.into_iter().rev() {
             self.send_past_read_only(VncCommand::Key { keysym, down: false }).ok();
         }
+    }
+
+    /// [`Self::release_keys_down`], unless a macro is playing: the bridge
+    /// then drops the keys, and they are released when it ends.
+    fn release_keys_when_possible(&self) {
+        #[cfg(feature = "macros")]
+        if self.mac.play_ending {
+            return;
+        }
+        self.release_keys_down();
     }
 
     /// Whether the read-only notice shows at `now`.
@@ -334,6 +395,11 @@ impl VncSession {
             confirmed_target: None,
             attempt_seq: 0,
             connecting_with_new_credential: false,
+            connect_password: String::new(),
+            password_typed: false,
+            canvas_drawn: false,
+            keyboard_live: false,
+            tab_sent: false,
             encrypted: false,
             cert_prompt: None,
             current_vnc_path: None,
@@ -351,6 +417,7 @@ impl VncSession {
             texture: None,
             last_frame: Vec::new(),
             last_pointer_sent: None,
+            press_pos: None,
             #[cfg(feature = "macros")]
             mac: macro_ui::MacroState::default(),
             read_only: false,
@@ -536,6 +603,11 @@ impl OptiVncApp {
             confirmed_target: None,
             attempt_seq: 0,
             connecting_with_new_credential: false,
+            connect_password: String::new(),
+            password_typed: false,
+            canvas_drawn: false,
+            keyboard_live: false,
+            tab_sent: false,
             encrypted: false,
             cert_prompt: None,
             current_vnc_path: None,
@@ -553,6 +625,7 @@ impl OptiVncApp {
             texture: None,
             last_frame: Vec::new(),
             last_pointer_sent: None,
+            press_pos: None,
             #[cfg(feature = "macros")]
             mac: macro_ui::MacroState::default(),
             read_only: false,
@@ -589,7 +662,7 @@ impl OptiVncApp {
         self.s.host = file.host;
         self.s.port_str = file.port.to_string();
         let (stored, _ready) = Self::keyring_lookup(&self.s.host, &self.s.port_str);
-        self.s.password = crate::vnc_file::password_to_use(file.password, stored);
+        self.s.fill_password(crate::vnc_file::password_to_use(file.password, stored));
         self.s.selected_connection =
             self.hosts.find_vnc(&self.s.host, file.port).map(|host| host.nickname.clone());
         self.s.status = "Loaded .vnc file — click Connect to proceed".into();
@@ -768,6 +841,8 @@ impl OptiVncApp {
                     if !self.s.confirm_attempt(attempt) {
                         continue;
                     }
+                    // What follows is about this server and its password.
+                    self.s.restore_attempt();
                     self.s.encrypted = encrypted;
                     self.s.cert_prompt = None;
                     // Save the credential that just worked — this is the only
@@ -796,8 +871,11 @@ impl OptiVncApp {
                             warn!("keyring: could not open entry for '{keyring_key}': {e}")
                         }
                     }
-                    self.s.vnc_w = width;
-                    self.s.vnc_h = height;
+                    // The picture, sent before this event, knows the size better.
+                    if self.s.texture.is_none() {
+                        self.s.vnc_w = width;
+                        self.s.vnc_h = height;
+                    }
                     self.s.vnc_name = name.clone();
                     self.s.conn = ConnState::Connected;
                     self.s.status = format!(
@@ -832,9 +910,13 @@ impl OptiVncApp {
                 BridgeEvent::Disconnected if self.s.conn == ConnState::Connecting => {}
                 BridgeEvent::Disconnected => {
                     self.s.confirmed_target = None;
-                    self.s.conn = ConnState::Disconnected;
+                    self.s.pending_save_connection = None;
                     self.s.texture = None;
-                    self.s.status = "Disconnected".into();
+                    // An error just before says why; keep it in view.
+                    if !matches!(self.s.conn, ConnState::Error(_)) {
+                        self.s.conn = ConnState::Disconnected;
+                        self.s.status = "Disconnected".into();
+                    }
                 }
                 BridgeEvent::Frame { .. } => unreachable!("frames are handled above"),
                 BridgeEvent::Clipboard(text) => {
@@ -864,8 +946,14 @@ impl OptiVncApp {
 
     /// Show one remote-screen frame.
     fn apply_frame(&mut self, ctx: &egui::Context, data: Vec<u8>, width: u16, height: u16) {
+        if width == 0 || height == 0 {
+            return;
+        }
         let img =
             egui::ColorImage::from_rgba_unmultiplied([width as usize, height as usize], &data);
+        // The remote screen can change size at any time.
+        self.s.vnc_w = width;
+        self.s.vnc_h = height;
         self.s.last_frame = data;
         self.s.texture = Some(ctx.load_texture("vnc-fb", img, TextureOptions::LINEAR));
     }
@@ -873,7 +961,14 @@ impl OptiVncApp {
     // ── Connect / disconnect ──────────────────────────────────────────────────
 
     fn do_connect(&mut self) {
-        let port: u16 = self.s.port_str.parse().unwrap_or(5900);
+        let Some(port) = self.s.form_port() else {
+            let error = format!("\"{}\" is not a port number", self.s.port_str.trim());
+            self.s.status = format!("Error: {error}");
+            self.s.conn = ConnState::Error(error);
+            return;
+        };
+        self.s.port_str = port.to_string();
+        self.s.host = self.s.host.trim().to_string();
         // A certificate question belongs to the attempt that raised it.
         self.s.cert_prompt = None;
 
@@ -1077,6 +1172,8 @@ impl OptiVncApp {
                         });
                     crate::credentials::notice(ui);
 
+                    self.keep_password_with_its_host(&host_resp, &port_resp, &pw_resp);
+
                     // Enter in any field triggers connect
                     let enter = ui.ctx().input(|i| i.key_pressed(egui::Key::Enter));
                     let field_lost_focus = [&host_resp, &port_resp, &pw_resp]
@@ -1096,10 +1193,11 @@ impl OptiVncApp {
                         );
                         if ui.button("💾 Save as…").clicked()
                             && !self.s.new_nickname.trim().is_empty()
+                            && let Some(port) = self.s.form_port()
                         {
                             let nickname = std::mem::take(&mut self.s.new_nickname);
+                            self.s.port_str = port.to_string();
                             let host = self.s.host.clone();
-                            let port = self.s.port_str.parse().unwrap_or(5900);
                             self.request_save_connection(nickname, host, port);
                         }
                         if let Some(shown) = self
@@ -1165,7 +1263,7 @@ impl OptiVncApp {
                         #[cfg(target_os = "windows")]
                         if ui
                             .add_enabled(
-                                !self.s.host.trim().is_empty(),
+                                !self.s.host.trim().is_empty() && self.s.form_port().is_some(),
                                 egui::Button::new("🖥 Open in external viewer…"),
                             )
                             .on_hover_text(
@@ -1176,7 +1274,7 @@ impl OptiVncApp {
                             )
                             .clicked()
                         {
-                            let port = self.s.port_str.parse().unwrap_or(5900);
+                            let port = self.s.form_port().unwrap_or(5900);
                             self.s.status = match crate::vnc_file::open_with_external_viewer(
                                 &self.s.host,
                                 port,
@@ -1273,6 +1371,7 @@ impl OptiVncApp {
                 if let Some(p) = self.s.cert_prompt.take() {
                     // If it cannot be saved, it holds until OptiVNC closes.
                     crate::vnc::vencrypt::pin_certificate(&p.host, p.port, &p.presented);
+                    self.s.restore_attempt();
                     self.do_connect();
                 }
             } else if cancel {
@@ -1284,8 +1383,11 @@ impl OptiVncApp {
                 .on_hover_text("Delete the pinned TLS certificate for this host:port")
                 .clicked()
             {
-                let port: u16 = self.s.port_str.parse().unwrap_or(5900);
-                self.s.status = if crate::vnc::vencrypt::forget_pin(&self.s.host, port) {
+                self.s.status = if self
+                    .s
+                    .form_port()
+                    .is_some_and(|port| crate::vnc::vencrypt::forget_pin(self.s.host.trim(), port))
+                {
                     "Saved certificate removed — the next TLS connection will be trusted on first use".into()
                 } else {
                     "No saved certificate for this host".into()
@@ -1321,6 +1423,7 @@ impl OptiVncApp {
                 .sense(Sense::click_and_drag()),
         );
         let img = resp.rect;
+        self.s.canvas_drawn = true;
         let painter = ui.painter_at(img);
 
         // Frame the screen so its edges stay visible against a black
@@ -1353,7 +1456,23 @@ impl OptiVncApp {
         // ctx.wants_keyboard_input() is true only when a TextEdit/similar widget
         // has focus (e.g. the label dialog or the macro-name field), so this
         // naturally avoids stealing those keystrokes.
-        if !ctx.egui_wants_keyboard_input() {
+        // Tab belongs to the remote too: egui uses it to focus a button, on
+        // this frame or the next. Not when something here had the keyboard.
+        let tab = self.s.keyboard_live
+            && ctx.input(|i| {
+                i.events.iter().any(|e| {
+                    matches!(e, egui::Event::Key { key: egui::Key::Tab, pressed: true, .. })
+                })
+            });
+        if std::mem::replace(&mut self.s.tab_sent, tab) || tab {
+            ctx.memory_mut(|m| {
+                if let Some(id) = m.focused() {
+                    m.surrender_focus(id);
+                }
+            });
+        }
+        self.s.keyboard_live = !ctx.egui_wants_keyboard_input();
+        if self.s.keyboard_live {
             self.handle_keyboard(&ctx);
         }
 
@@ -1414,7 +1533,8 @@ impl OptiVncApp {
     }
 
     fn handle_normal_input(&mut self, resp: &egui::Response, img: Rect) {
-        let Some(pos) = resp.interact_pointer_pos() else {
+        // The first is only set while a button is involved.
+        let Some(pos) = resp.interact_pointer_pos().or_else(|| resp.hover_pos()) else {
             return;
         };
         if !img.contains(pos) {
@@ -1423,7 +1543,19 @@ impl OptiVncApp {
 
         let (vx, vy) = screen_to_vnc(pos, img, self.s.vnc_w, self.s.vnc_h);
 
-        if resp.clicked() {
+        if resp.is_pointer_button_down_on() {
+            self.s.press_pos = resp.ctx.input(|i| i.pointer.press_origin());
+        }
+        let press = self.s.press_pos;
+        // A button held longer than egui's click limit is still a click when
+        // the mouse stayed where it was.
+        let slow_click = |button| {
+            resp.drag_stopped_by(button)
+                && !resp.clicked_by(button)
+                && press.is_some_and(|press| press.distance(pos) <= 6.0)
+                && !resp.ctx.input(|i| i.has_touch_screen())
+        };
+        if resp.clicked() || slow_click(egui::PointerButton::Primary) {
             self.s.send_cmd(VncCommand::Pointer {
                     x: vx,
                     y: vy,
@@ -1439,7 +1571,7 @@ impl OptiVncApp {
             #[cfg(feature = "macros")]
             self.record_click(vx, vy);
         }
-        if resp.secondary_clicked() {
+        if resp.secondary_clicked() || slow_click(egui::PointerButton::Secondary) {
             self.s.send_cmd(VncCommand::Pointer {
                     x: vx,
                     y: vy,
@@ -1464,13 +1596,10 @@ impl OptiVncApp {
         // change — otherwise a stationary mouse floods the link with
         // identical PointerEvents, and on a slow/high-latency link (e.g. the
         // cloud relay) that backlog delays real clicks/keys behind it.
-        if resp.hovered() && self.s.last_pointer_sent != Some((vx, vy)) {
-            self.s.send_cmd(VncCommand::Pointer {
-                    x: vx,
-                    y: vy,
-                    buttons: 0,
-                })
-                .ok();
+        if resp.hovered()
+            && self.s.last_pointer_sent != Some((vx, vy))
+            && self.s.send_move(vx, vy)
+        {
             self.s.last_pointer_sent = Some((vx, vy));
         }
     }
@@ -1573,7 +1702,7 @@ impl OptiVncApp {
         self.s.host = address.host;
         self.s.port_str = address.vnc_port.to_string();
         let (pw, _ready) = Self::keyring_lookup(&self.s.host, &self.s.port_str);
-        self.s.password = pw;
+        self.s.fill_password(pw);
         // A list-backed connection: a .vnc file opened earlier no longer applies.
         self.s.current_vnc_path = None;
     }
@@ -1641,6 +1770,34 @@ impl OptiVncApp {
     }
 
     // ── Saved-connections list: add / overwrite ──────────────────────────────
+
+    /// Another host or port was typed into the form: a password that was
+    /// filled in for the one before goes, and once the field is left the
+    /// stored one for the new host comes. A typed password stays.
+    fn keep_password_with_its_host(
+        &mut self,
+        host: &Option<egui::Response>,
+        port: &Option<egui::Response>,
+        password: &Option<egui::Response>,
+    ) {
+        let any = |test: fn(&egui::Response) -> bool| [host, port].into_iter().flatten().any(test);
+        if password.as_ref().is_some_and(|field| field.changed()) {
+            self.s.password_typed = !self.s.password.is_empty();
+        }
+        if self.s.password_typed {
+            return;
+        }
+        if any(|field| field.changed()) {
+            self.s.password.clear();
+        }
+        if any(|field| field.lost_focus())
+            && self.s.password.is_empty()
+            && let Some(port) = self.s.form_port()
+        {
+            let (stored, _ready) = Self::keyring_lookup(self.s.host.trim(), &port.to_string());
+            self.s.fill_password(stored);
+        }
+    }
 
     /// Save `nickname` -> host:port to the connections list. If `nickname`
     /// is already used by another entry, stage an overwrite-confirmation
@@ -1912,8 +2069,12 @@ impl OptiVncApp {
         // Snapshot the event list so we can iterate without holding an input lock
         let events: Vec<egui::Event> = ctx.input(|i| i.events.clone());
 
-        for event in events {
+        let mut events = events.into_iter().peekable();
+        while let Some(event) = events.next() {
             match event {
+                // No release follows for a key held now.
+                egui::Event::WindowFocused(false) => self.s.release_keys_when_possible(),
+
                 // ── Printable text ────────────────────────────────────────────
                 egui::Event::Text(ref text) if !text.is_empty() => {
                     for ch in text.chars() {
@@ -1922,15 +2083,16 @@ impl OptiVncApp {
                         // keysym straight to a glyph, so sending the lowercase
                         // keysym + Shift yields 'a' — the separate Shift keysym is
                         // ignored. The X keysym for an ASCII char equals its code
-                        // point, so `ch as u32` is already correct.
+                        // point; `from_char` knows the others.
+                        let sym = keysym::from_char(ch);
                         if ch.is_uppercase() {
                             self.send_key(keysym::SHIFT_L, true);
-                            self.send_key(ch as u32, true);
-                            self.send_key(ch as u32, false);
+                            self.send_key(sym, true);
+                            self.send_key(sym, false);
                             self.send_key(keysym::SHIFT_L, false);
                         } else {
-                            self.send_key(ch as u32, true);
-                            self.send_key(ch as u32, false);
+                            self.send_key(sym, true);
+                            self.send_key(sym, false);
                         }
                     }
                     #[cfg(feature = "macros")]
@@ -1944,11 +2106,13 @@ impl OptiVncApp {
                     modifiers,
                     ..
                 } => {
-                    let has_mod = modifiers.ctrl || modifiers.alt || modifiers.mac_cmd;
+                    // Cmd stands for Ctrl, as it does for copy, cut and paste.
+                    let ctrl = modifiers.ctrl || modifiers.mac_cmd;
+                    let has_mod = ctrl || modifiers.alt;
                     let special = is_special_key(key);
 
                     // Plain printable key without modifiers → Event::Text handles it
-                    if !has_mod && !special {
+                    if !special && !(pressed && has_mod) {
                         continue;
                     }
 
@@ -1957,31 +2121,55 @@ impl OptiVncApp {
                     };
 
                     if pressed {
+                        // With Alt the character comes too, right after the
+                        // key: it is not typed a second time. It says best
+                        // what the key gives (another layout, or Shift).
+                        // Option on a Mac is for typing other characters.
+                        let mut sym = sym;
+                        if modifiers.alt
+                            && !special
+                            && let Some(egui::Event::Text(text)) = events.peek()
+                        {
+                            let mut typed = text.chars();
+                            if let (Some(ch), None) = (typed.next(), typed.next())
+                                && !ch.eq_ignore_ascii_case(&char::from_u32(sym).unwrap_or(ch))
+                            {
+                                if cfg!(target_os = "macos") {
+                                    continue;
+                                }
+                                sym = keysym::from_char(ch);
+                            }
+                            events.next();
+                        }
                         // Press modifiers first, then the key
-                        if modifiers.shift {
-                            self.send_key(keysym::SHIFT_L, true);
-                        }
-                        if modifiers.ctrl {
-                            self.send_key(keysym::CTRL_L, true);
-                        }
-                        if modifiers.alt {
-                            self.send_key(keysym::ALT_L, true);
+                        let held = [
+                            (modifiers.shift, keysym::SHIFT_L),
+                            (ctrl, keysym::CTRL_L),
+                            (modifiers.alt, keysym::ALT_L),
+                        ];
+                        let held = held.into_iter().filter(|(down, _)| *down).map(|(_, sym)| sym);
+                        for modifier in held.clone() {
+                            self.send_key(modifier, true);
                         }
                         self.send_key(sym, true);
+                        // A letter is let go at once, as when it is typed: its
+                        // release can name another key once Shift is up.
+                        if !special {
+                            self.send_key(sym, false);
+                            for modifier in held.rev() {
+                                self.send_key(modifier, false);
+                            }
+                        }
 
                         #[cfg(feature = "macros")]
-                        self.record_key(modifiers, has_mod, sym);
+                        self.record_key(egui::Modifiers { ctrl, ..modifiers }, has_mod, sym);
                     } else {
-                        // Release key first, then modifiers
-                        self.send_key(sym, false);
-                        if modifiers.alt {
-                            self.send_key(keysym::ALT_L, false);
-                        }
-                        if modifiers.ctrl {
-                            self.send_key(keysym::CTRL_L, false);
-                        }
-                        if modifiers.shift {
-                            self.send_key(keysym::SHIFT_L, false);
+                        // Release key first, then modifiers: what is down, as
+                        // the modifier may have been let go before the key.
+                        for sym in [sym, keysym::ALT_L, keysym::CTRL_L, keysym::SHIFT_L] {
+                            if self.s.keys_down.borrow().contains(&sym) {
+                                self.send_key(sym, false);
+                            }
                         }
                     }
                 }
@@ -2166,8 +2354,11 @@ impl OptiVncApp {
             a.do_disconnect();
             a.s.host = host;
             a.s.port_str = port.to_string();
+            a.s.current_vnc_path = None;
+            a.s.vnc_file_host = None;
+            a.s.selected_connection = None;
             let (password, _ready) = Self::keyring_lookup(&a.s.host, &a.s.port_str);
-            a.s.password = password;
+            a.s.fill_password(password);
             a.s.status.clear();
         });
         self.sync_session_labels();
@@ -2402,7 +2593,7 @@ impl OptiVncApp {
                 }
                 a.s.host = host.to_string();
                 a.s.port_str = port_str;
-                a.s.password.clear();
+                a.s.fill_password(String::new());
                 a.s.status.clear();
             });
         }
@@ -2416,7 +2607,7 @@ impl OptiVncApp {
             // password) only while nothing is typed, so a draft is never sent.
             let send = idle && ready && (!saved.is_empty() || a.s.password.is_empty());
             if ready && !saved.is_empty() {
-                a.s.password = saved;
+                a.s.fill_password(saved);
             }
             if send {
                 a.do_connect();
@@ -2578,6 +2769,16 @@ impl OptiVncApp {
         }
 
         self.now = ctx.input(|i| i.time);
+        // A session that did not get the keyboard on the last frame (its tab or
+        // workspace is hidden, or a text field has the focus) will not see the
+        // release of a key held there.
+        for session in self.sessions.iter_mut() {
+            let s = &mut session.state;
+            s.keyboard_live &= std::mem::take(&mut s.canvas_drawn);
+            if !s.keyboard_live {
+                s.release_keys_when_possible();
+            }
+        }
         // Poll bridge events for ALL sessions, not just the visible one.
         for id in self.sessions.ids() {
             self.with_session(id, |a| a.drain_events(ctx));
@@ -2603,6 +2804,9 @@ impl OptiVncApp {
             std::mem::swap(&mut self.s, st);
         });
         self.sessions = mgr;
+        if let Some(id) = outcome.focused {
+            self.sessions.note_focused(id);
+        }
         // Closing a window re-docks its session; nothing is lost.
         for id in outcome.close_requested {
             self.sessions.dock(id);
@@ -2657,6 +2861,15 @@ impl OptiVncApp {
             self.session_strip(ui);
         }
         self.show_detached_sessions(&ctx);
+
+        // Working in the main window makes its tab the focused session.
+        // Embedded windows have the same input, so there it says nothing.
+        if !ctx.embed_viewports()
+            && session_windows::in_use(&ctx)
+            && let Some(id) = self.sessions.active_docked()
+        {
+            self.sessions.note_focused(id);
+        }
 
         // Docked: the active tab fills the panel.
         match self.sessions.active_docked() {
@@ -2838,9 +3051,31 @@ fn egui_key_to_keysym(key: egui::Key) -> Option<u32> {
         egui::Key::Num7 => 0x37,
         egui::Key::Num8 => 0x38,
         egui::Key::Num9 => 0x39,
+        egui::Key::Space => 0x20,
+        egui::Key::Comma => 0x2c,
+        egui::Key::Period => 0x2e,
+        egui::Key::Slash => 0x2f,
+        egui::Key::Backslash => 0x5c,
+        egui::Key::Pipe => 0x7c,
+        egui::Key::Questionmark => 0x3f,
+        egui::Key::Exclamationmark => 0x21,
+        egui::Key::OpenBracket => 0x5b,
+        egui::Key::CloseBracket => 0x5d,
+        egui::Key::OpenCurlyBracket => 0x7b,
+        egui::Key::CloseCurlyBracket => 0x7d,
+        egui::Key::Backtick => 0x60,
+        egui::Key::Minus => 0x2d,
+        egui::Key::Plus => 0x2b,
+        egui::Key::Equals => 0x3d,
+        egui::Key::Colon => 0x3a,
+        egui::Key::Semicolon => 0x3b,
+        egui::Key::Quote => 0x27,
         _ => return None,
     })
 }
+
+#[cfg(test)]
+mod input_tests;
 
 #[cfg(test)]
 mod session_tests {
