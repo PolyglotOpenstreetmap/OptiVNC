@@ -538,6 +538,8 @@ impl DesktopApp {
                 }
                 Err(error) => {
                     self.rules_status = Some((error, true));
+                    // During a session the bar that shows it is rolled up.
+                    self.bars_open_until = ctx.input(|input| input.time) + BARS_MESSAGE;
                     true
                 }
             }
@@ -691,6 +693,8 @@ const BARS_EDGE: f32 = 4.0;
 /// How long rolled-down bars stay after the pointer leaves them, in seconds,
 /// so that a pointer brushing past the edge does not make them flicker.
 const BARS_LINGER: f64 = 0.6;
+/// How long they come down by themselves to show an error, in seconds.
+const BARS_MESSAGE: f64 = 6.0;
 /// Size of the tab that marks where the rolled-up bars are.
 const BARS_TAB: egui::Vec2 = egui::vec2(56.0, 12.0);
 
@@ -1233,5 +1237,18 @@ username = "other"
             assert_eq!(shown.contains("Not a usable vnc:// link: vnc://user@"), broken);
             assert!(!shown.contains("secret"));
         }
+    }
+
+    /// During a session the bar with the message is rolled up.
+    #[test]
+    fn a_broken_link_handed_over_rolls_the_bars_down_for_a_while() {
+        let ctx = egui::Context::default();
+        let cc = eframe::CreationContext::_new_kittest(ctx.clone());
+        let mut app = DesktopApp::new(&cc, None, None, None);
+        app.handed_over(&ctx, "");
+        assert_eq!(app.bars_open_until, 0.0);
+        app.handed_over(&ctx, "vnc://user@");
+        assert!(app.rules_status.as_ref().unwrap().0.contains("Not a usable"));
+        assert!(app.bars_open_until > ctx.input(|input| input.time) + BARS_LINGER);
     }
 }
