@@ -81,6 +81,19 @@ void main() {
     expect(hosts, ['three', 'one', 'two']);
   });
 
+  testWidgets('storage that stays unreadable is explained', (t) async {
+    Store({'vnc.hosts': '[]'}).unreadable.add('vnc.hosts');
+    api.vnc = (_, _) async =>
+        throw const VncFfiError.pinStoreUnavailable(target: 'box:5900');
+    await t.pumpWidget(MaterialApp(home: VncConnectPage(onLink: () {})));
+    await t.pumpAndSettle();
+    expect(find.textContaining("clear this app's data"), findsOneWidget);
+    expect(find.textContaining('PlatformException'), findsNothing);
+    await t.enterText(find.widgetWithText(TextField, 'Host'), 'box');
+    await connect(t);
+    expect(find.textContaining('remove the server'), findsOneWidget);
+  });
+
   testWidgets('the screen stays on after Reconnect', (t) async {
     Store({});
     final sessions = <FakeVnc>[];

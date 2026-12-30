@@ -83,7 +83,12 @@ class VncStorage {
 
   /// Saved servers, last used first.
   Future<List<VncHost>> readHosts() async {
-    final json = await secureStore.read(key: _hosts);
+    final json = await readSecure(
+      _hosts,
+      'the saved servers',
+      "clear this app's data in the settings of the phone. That also deletes "
+          'the saved passwords, server identities and SSH key.',
+    );
     if (json == null) return [];
     final Object? list;
     try {
@@ -99,7 +104,7 @@ class VncStorage {
       secureStore.write(key: _hosts, value: jsonEncode(hosts));
 
   Future<String?> readPassword(VncHost host) =>
-      secureStore.read(key: host.passwordKey);
+      readSecure(host.passwordKey, 'the saved password', 'type it again.');
 
   Future<void> savePassword(VncHost host, String password) =>
       secureStore.write(key: host.passwordKey, value: password);

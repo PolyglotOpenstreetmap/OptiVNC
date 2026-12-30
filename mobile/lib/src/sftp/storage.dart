@@ -34,7 +34,11 @@ class SftpStorage {
   static const _key = 'ssh.key';
 
   Future<Endpoint?> readLastEndpoint() async {
-    final json = await secureStore.read(key: _lastProfile);
+    final json = await readSecure(
+      _lastProfile,
+      'the last SFTP server',
+      'fill in the form and connect to replace it.',
+    );
     if (json == null) return null;
     final fields = jsonDecode(json);
     if (fields case {
@@ -51,15 +55,19 @@ class SftpStorage {
       secureStore.write(key: _lastProfile, value: jsonEncode(endpoint));
 
   /// The private key this phone logs in with, without a passphrase.
-  Future<String?> readKey() => secureStore.read(key: _key);
+  Future<String?> readKey() =>
+      readSecure(_key, 'the saved SSH key', 'tap Import key to replace it.');
 
   Future<void> saveKey(String privateText) =>
       secureStore.write(key: _key, value: privateText);
 
   Future<void> forgetKey() => secureStore.delete(key: _key);
 
-  Future<String?> readFingerprint(Endpoint endpoint) =>
-      secureStore.read(key: endpoint.pinKey);
+  Future<String?> readFingerprint(Endpoint endpoint) => readSecure(
+    endpoint.pinKey,
+    'the saved fingerprint of this server',
+    'tap Forget fingerprint and verify the server again.',
+  );
 
   Future<void> saveFingerprint(Endpoint endpoint, String fingerprint) =>
       secureStore.write(key: endpoint.pinKey, value: fingerprint);
@@ -68,7 +76,7 @@ class SftpStorage {
       secureStore.delete(key: endpoint.pinKey);
 
   Future<String?> readPassword(Endpoint endpoint) =>
-      secureStore.read(key: endpoint.passwordKey);
+      readSecure(endpoint.passwordKey, 'the saved password', 'type it again.');
 
   Future<void> savePassword(Endpoint endpoint, String password) =>
       secureStore.write(key: endpoint.passwordKey, value: password);

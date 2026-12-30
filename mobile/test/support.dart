@@ -28,6 +28,9 @@ class Store {
           }
           return values[key];
         case 'write':
+          final slow = slowWrite;
+          slowWrite = null;
+          await slow;
           values[key!] = arguments['value'] as String;
           unreadable.remove(key);
         case 'delete':
@@ -44,6 +47,9 @@ class Store {
 
   /// Keys whose value cannot be read until it is replaced or deleted.
   final unreadable = <String?>{};
+
+  /// The next write waits for this.
+  Future<void>? slowWrite;
 
   /// Calls that let the plugin delete what it cannot read.
   final resetting = <String>[];
@@ -87,6 +93,9 @@ class FakeApi implements OptiVncRustApi {
   Future<SftpSession> Function(String host, String password)? sftp;
   Future<VncSession> Function(String host, String? password)? vnc;
 
+  /// The fingerprint each SFTP connection had to match.
+  final sftpPins = <String?>[];
+
   @override
   Future<SftpSession> crateApiSftpSftpSessionConnect({
     required String host,
@@ -95,7 +104,10 @@ class FakeApi implements OptiVncRustApi {
     required String password,
     String? privateKey,
     String? pinnedFingerprint,
-  }) => sftp!(host, password);
+  }) {
+    sftpPins.add(pinnedFingerprint);
+    return sftp!(host, password);
+  }
 
   @override
   Future<VncSession> crateApiVncSessionConnect({

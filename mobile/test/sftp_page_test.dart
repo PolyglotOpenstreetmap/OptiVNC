@@ -33,6 +33,7 @@ void main() {
     documents = Directory.systemTemp.createTempSync('found');
     Directory('${documents.path}/OptiVNC').createSync();
     mockDocuments(documents);
+    api.sftpPins.clear();
   });
   tearDown(() => documents.deleteSync(recursive: true));
 
@@ -129,6 +130,22 @@ void main() {
     expect(find.text('good.txt'), findsOneWidget);
   });
 
+  testWidgets('an unreadable fingerprint blocks until it is forgotten', (
+    t,
+  ) async {
+    final store = saved()..unreadable.add(box.pinKey);
+    api.sftp = (_, _) async => FakeSftp({});
+    await open(t);
+    await tap(t, connect);
+    expect(api.sftpPins, isEmpty);
+    expect(find.textContaining('tap Forget fingerprint'), findsOneWidget);
+    await tap(t, find.text('Forget fingerprint'));
+    await tap(t, find.widgetWithText(FilledButton, 'Forget fingerprint'));
+    expect(store.values.containsKey(box.pinKey), false);
+    await tap(t, connect);
+    expect(api.sftpPins, [null]);
+  });
+
   // Last: the key is shared by all pages of the process.
   testWidgets('importing does not silently replace an unread key', (t) async {
     final store = saved()
@@ -141,5 +158,20 @@ void main() {
     await tap(t, find.text('Cancel'));
     expect(find.widgetWithText(TextField, 'Private key'), findsNothing);
     expect(store.values['ssh.key'], 'old key');
+  });
+
+  testWidgets('a key that stays unreadable can be replaced', (t) async {
+    final store = saved()
+      ..values['ssh.key'] = 'old key'
+      ..unreadable.add('ssh.key');
+    await open(t);
+    expect(find.textContaining('tap Import key'), findsOneWidget);
+    await t.ensureVisible(find.text('Import key'));
+    await tap(t, find.text('Import key'));
+    await tap(t, find.text('Replace key'));
+    await t.enterText(find.widgetWithText(TextField, 'Private key'), 'new key');
+    await settle(t);
+    await tap(t, find.text('Import'));
+    expect(store.values['ssh.key'], 'new key');
   });
 }

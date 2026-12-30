@@ -65,7 +65,7 @@ class _VncConnectPageState extends State<VncConnectPage> {
       savedVncHosts.value = hosts;
       if (hosts.isNotEmpty) await _fill(hosts.first);
     } catch (error) {
-      _error = 'Could not read the saved servers: $error';
+      _error = '$error';
     }
     if (!mounted) return;
     setState(() => _busy = false);
@@ -158,7 +158,7 @@ class _VncConnectPageState extends State<VncConnectPage> {
     try {
       await _fill(host);
     } catch (error) {
-      _error = 'Could not read the password.';
+      _error = '$error';
       await _finish();
       return;
     }
@@ -625,7 +625,8 @@ String describeVncError(Object? error, {bool requireTls = false}) {
     VncFfiError_CertificateChanged() => 'The server identity changed.',
     VncFfiError_PinStoreUnavailable() =>
       'The saved certificate could not be read, so the server was not '
-          'trusted. Try again.',
+          'trusted. Try again. If it keeps failing, remove the server from the '
+          'list and connect again; its identity is then trusted anew.',
     VncFfiError_ConnectionClosed() ||
     VncFfiError_SessionClosed() ||
     null => 'The connection was closed.',
