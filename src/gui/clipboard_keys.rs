@@ -24,27 +24,29 @@ impl egui::Plugin for ClipboardKeys {
     fn on_begin_pass(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
         let window = ctx.viewport_id();
+        // What came for an earlier request, before this pass adds its own.
+        let mut reply = vec![];
+        if let Some(target) = self.paste_into {
+            if window == ViewportId::ROOT && target != window {
+                let is_paste =
+                    |event: &mut Event| matches!(event, Event::Paste(_) | Event::PasteImage(_));
+                ctx.input_mut(|i| self.arrived.extend(i.events.extract_if(.., is_paste)));
+            } else if window == target && !self.arrived.is_empty() {
+                reply = std::mem::take(&mut self.arrived);
+                self.paste_into = None;
+            }
+        }
         let in_text_field = ctx.egui_wants_keyboard_input();
         let read_clipboard = ctx.input_mut(|i| translate(&mut i.events, in_text_field));
         if read_clipboard {
             self.paste_into = Some(window);
+            // For a window that was closed or docked before it got it.
+            self.arrived.clear();
             // Only the main window answers this, not one drawn inside its
-            // frame, so the text is passed on below.
+            // frame, so the text is passed on above.
             ctx.send_viewport_cmd_to(ViewportId::ROOT, ViewportCommand::RequestPaste);
         }
-        let Some(target) = self.paste_into else {
-            return;
-        };
-        ctx.input_mut(|i| {
-            if window == ViewportId::ROOT && target != window {
-                let is_paste =
-                    |event: &mut Event| matches!(event, Event::Paste(_) | Event::PasteImage(_));
-                self.arrived.extend(i.events.extract_if(.., is_paste));
-            } else if window == target && !self.arrived.is_empty() {
-                i.events.append(&mut self.arrived);
-                self.paste_into = None;
-            }
-        });
+        ctx.input_mut(|i| i.events.append(&mut reply));
     }
 }
 
@@ -107,6 +109,15 @@ mod tests {
         }
     }
 
+    fn command() -> Modifiers {
+        Modifiers::COMMAND
+            | if cfg!(target_os = "macos") {
+                Modifiers::MAC_CMD
+            } else {
+                Modifiers::CTRL
+            }
+    }
+
     /// Runs one pass of `window`; returns its events and whether the
     /// clipboard was asked for.
     fn pass(
@@ -141,12 +152,7 @@ mod tests {
     fn a_paste_for_the_remote_does_not_need_the_clipboard() {
         let ctx = egui::Context::default();
         ctx.add_plugin(ClipboardKeys::default());
-        let command = Modifiers::COMMAND
-            | if cfg!(target_os = "macos") {
-                Modifiers::MAC_CMD
-            } else {
-                Modifiers::CTRL
-            };
+        let command = command();
         let keys = [Key::C, Key::X, Key::V].map(|key| press(key, command));
         let (seen, asked) = pass(&ctx, ViewportId::ROOT, None, keys.to_vec());
         assert_eq!(seen, [Event::Copy, Event::Cut, Event::Paste(String::new())]);
@@ -168,12 +174,7 @@ mod tests {
 
     #[test]
     fn a_text_field_gets_the_clipboard_in_whichever_window_it_is() {
-        let command = Modifiers::COMMAND
-            | if cfg!(target_os = "macos") {
-                Modifiers::MAC_CMD
-            } else {
-                Modifiers::CTRL
-            };
+        let command = command();
         let field = Some(egui::Id::new("field"));
         for window in [ViewportId::ROOT, ViewportId::from_hash_of("session")] {
             let ctx = egui::Context::default();
@@ -191,5 +192,53 @@ mod tests {
                 assert_eq!(pass(&ctx, window, field, vec![]).0, text);
             }
         }
+    }
+
+    /// A paste in a separate window with nothing on the clipboard gets no
+    /// answer: the next one, for the remote in the main window, is not it.
+    #[test]
+    fn an_empty_paste_elsewhere_does_not_take_the_next_one() {
+        let ctx = egui::Context::default();
+        ctx.add_plugin(ClipboardKeys::default());
+        let window = ViewportId::from_hash_of("session");
+        let field = Some(egui::Id::new("field"));
+        pass(&ctx, window, field, vec![]);
+        assert!(pass(&ctx, window, field, vec![press(Key::V, command())]).1);
+        pass(&ctx, ViewportId::ROOT, None, vec![]);
+        let (main, _) = pass(&ctx, ViewportId::ROOT, None, vec![press(Key::V, command())]);
+        assert_eq!(main, [Event::Paste(String::new())]);
+    }
+
+    #[test]
+    fn text_for_a_window_that_is_gone_is_not_pasted_later() {
+        let ctx = egui::Context::default();
+        ctx.add_plugin(ClipboardKeys::default());
+        let field = Some(egui::Id::new("field"));
+        let text = |text: &str| vec![Event::Paste(text.into())];
+        let [gone, window] = ["gone", "session"].map(ViewportId::from_hash_of);
+        pass(&ctx, gone, field, vec![]);
+        pass(&ctx, gone, field, vec![press(Key::V, command())]);
+        pass(&ctx, ViewportId::ROOT, None, text("old"));
+        pass(&ctx, window, field, vec![]);
+        pass(&ctx, window, field, vec![press(Key::V, command())]);
+        pass(&ctx, ViewportId::ROOT, None, text("new"));
+        assert_eq!(pass(&ctx, window, field, vec![]).0, text("new"));
+    }
+
+    /// The second Ctrl+V comes in the same pass as the text of the first.
+    #[test]
+    fn two_quick_pastes_both_arrive() {
+        let ctx = egui::Context::default();
+        ctx.add_plugin(ClipboardKeys::default());
+        let window = ViewportId::from_hash_of("session");
+        let field = Some(egui::Id::new("field"));
+        let text = vec![Event::Paste("text".into())];
+        pass(&ctx, window, field, vec![]);
+        pass(&ctx, window, field, vec![press(Key::V, command())]);
+        pass(&ctx, ViewportId::ROOT, None, text.clone());
+        let second = pass(&ctx, window, field, vec![press(Key::V, command())]);
+        assert_eq!(second, (text.clone(), true));
+        pass(&ctx, ViewportId::ROOT, None, text.clone());
+        assert_eq!(pass(&ctx, window, field, vec![]).0, text);
     }
 }

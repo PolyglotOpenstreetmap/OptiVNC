@@ -3,59 +3,8 @@
 
 use super::*;
 use egui::{Event, Key, Modifiers, PointerButton, Pos2, Shape};
-use std::collections::HashMap;
+use crate::test_passwords::{self, saved};
 use std::sync::mpsc::{Receiver, Sender, channel, sync_channel};
-use std::sync::{Mutex, OnceLock};
-
-// ── A password store in memory ───────────────────────────────────────────────
-fn store() -> &'static Mutex<HashMap<String, Vec<u8>>> {
-    static S: OnceLock<Mutex<HashMap<String, Vec<u8>>>> = OnceLock::new();
-    S.get_or_init(Default::default)
-}
-#[derive(Debug)]
-struct Cred(String);
-impl keyring::credential::CredentialApi for Cred {
-    fn set_secret(&self, s: &[u8]) -> keyring::Result<()> {
-        store().lock().unwrap().insert(self.0.clone(), s.to_vec());
-        Ok(())
-    }
-    fn get_secret(&self) -> keyring::Result<Vec<u8>> {
-        store()
-            .lock()
-            .unwrap()
-            .get(&self.0)
-            .cloned()
-            .ok_or(keyring::Error::NoEntry)
-    }
-    fn delete_credential(&self) -> keyring::Result<()> {
-        store().lock().unwrap().remove(&self.0);
-        Ok(())
-    }
-    fn as_any(&self) -> &dyn std::any::Any {
-        self
-    }
-}
-struct Store;
-impl keyring::credential::CredentialBuilderApi for Store {
-    fn build(
-        &self,
-        _: Option<&str>,
-        service: &str,
-        user: &str,
-    ) -> keyring::Result<Box<keyring::Credential>> {
-        Ok(Box::new(Cred(format!("{service}/{user}"))))
-    }
-    fn as_any(&self) -> &dyn std::any::Any {
-        self
-    }
-}
-fn saved(key: &str) -> Option<String> {
-    store()
-        .lock()
-        .unwrap()
-        .get(&format!("optivnc/{key}"))
-        .map(|b| String::from_utf8(b.clone()).unwrap())
-}
 
 // ── The app on an egui context, with the bridge's far ends in hand ───────────
 type Ends = (Receiver<VncCommand>, Sender<BridgeEvent>);
@@ -108,8 +57,7 @@ fn walk(shape: &Shape, rig: &mut (Rect, Vec<(String, Pos2)>)) {
 }
 impl Rig {
     fn new(connected: bool) -> Self {
-        static ONCE: std::sync::Once = std::sync::Once::new();
-        ONCE.call_once(|| keyring::set_default_credential_builder(Box::new(Store)));
+        test_passwords::install();
         let (s, a) = session("a.example", connected);
         let app = OptiVncApp::assemble(s, HostList::default(), TlsPolicy::default(), false, false);
         let mut rig = Rig {
@@ -635,4 +583,66 @@ fn a_paste_without_text_reaches_the_remote() {
             ["+0xffe3", "+0x76", "-0x76", "-0xffe3"]
         );
     }
+}
+/// The bridge is busy, for example typing a long text.
+#[test]
+fn releasing_held_keys_does_not_wait_for_a_busy_session() {
+    let mut r = Rig::new(true);
+    r.frame(vec![key(Key::ArrowDown, true, Modifiers::SHIFT)]);
+    let fill = |s: &mut VncSession| {
+        let tx = &s.bridge.as_ref().unwrap().cmd_tx;
+        while tx.try_send(VncCommand::FullRefresh).is_ok() {}
+    };
+    r.state(fill);
+    let (done, watch) = channel();
+    std::thread::spawn(move || {
+        if watch.recv_timeout(Duration::from_secs(20)).is_err() {
+            eprintln!("the window is frozen");
+            std::process::exit(1);
+        }
+    });
+    let releases = |all: Vec<String>| -> Vec<String> {
+        all.into_iter().filter(|c| c.starts_with('-')).collect()
+    };
+    let both = ["-0xff54", "-0xffe1"];
+    // The focus goes elsewhere; the keys are released once there is room.
+    assert_eq!(releases(r.frame(vec![Event::WindowFocused(false)])), [""; 0]);
+    assert_eq!(releases(r.frame(vec![])), both);
+    assert_eq!(releases(r.frame(vec![])), [""; 0]);
+    // The same when read-only is switched on.
+    r.frame(vec![key(Key::ArrowDown, true, Modifiers::SHIFT)]);
+    r.state(fill);
+    r.state(|s| s.set_read_only(true));
+    sent(&r.a.0);
+    assert_eq!(releases(r.frame(vec![])), both);
+    done.send(()).unwrap();
+}
+/// What Windows gives for an accent key and then Alt+F: "´f".
+#[cfg(not(target_os = "macos"))]
+#[test]
+fn an_accent_before_an_alt_key_is_typed() {
+    let mut r = Rig::new(true);
+    let all = r.frame(vec![
+        key(Key::F, true, Modifiers::ALT),
+        Event::Text("´f".into()),
+    ]);
+    assert_eq!(
+        all,
+        ["+0xb4", "-0xb4", "+0xffe9", "+0x66", "-0x66", "-0xffe9"]
+    );
+}
+/// Without windows of their own, all sessions see the same clicks.
+#[test]
+fn a_click_does_not_focus_a_session_embedded_in_the_main_window() {
+    let mut r = Rig::new(true);
+    let a = r.app.sessions.focused().unwrap();
+    let (other, _ends) = session("b.example", true);
+    let b = r.app.sessions.open("b", "b", other);
+    r.app.sessions.detach(b);
+    r.app.sessions.focus(a);
+    assert!(r.ctx.embed_viewports());
+    r.frame(vec![]);
+    let p = r.at(0.5, 0.5);
+    r.click(p, 0.0);
+    assert_eq!(r.app.sessions.focused(), Some(a));
 }

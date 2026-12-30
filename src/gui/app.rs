@@ -150,6 +150,8 @@ pub struct VncSession {
     /// Keys whose press reached the remote and whose release has not yet,
     /// released when read-only is switched on so none stays down there.
     keys_down: std::cell::RefCell<Vec<u32>>,
+    /// Keys to release as soon as the bridge has room for it, last one first.
+    to_release: std::cell::RefCell<Vec<u32>>,
 
     // ── Status bar ────────────────────────────────────────────────────────────
     status: String,
@@ -243,6 +245,7 @@ impl VncSession {
         if let VncCommand::Key { keysym, down } = cmd {
             let mut keys_down = self.keys_down.borrow_mut();
             keys_down.retain(|&k| k != keysym);
+            self.to_release.borrow_mut().retain(|&k| k != keysym);
             if down {
                 keys_down.push(keysym);
             }
@@ -274,22 +277,41 @@ impl VncSession {
     }
 
     /// Release on the remote the keys whose press reached it and whose
-    /// release has not, past the read-only check.
+    /// release has not, past the read-only check. What the bridge has no room
+    /// for now is sent later (see `poll_session_events`): the window must not
+    /// freeze until a long text is typed.
     fn release_keys_down(&self) {
-        let keys_down = self.keys_down.take();
-        for keysym in keys_down.into_iter().rev() {
-            self.send_past_read_only(VncCommand::Key { keysym, down: false }).ok();
+        self.to_release.borrow_mut().append(&mut self.keys_down.borrow_mut());
+        self.send_releases();
+    }
+
+    fn send_releases(&self) {
+        use std::sync::mpsc::TrySendError;
+        let mut keys = self.to_release.borrow_mut();
+        while let Some(&keysym) = keys.last() {
+            let release = VncCommand::Key { keysym, down: false };
+            let sent = self.bridge.as_ref().map(|b| b.cmd_tx.try_send(release));
+            if matches!(sent, Some(Err(TrySendError::Full(_)))) {
+                return;
+            }
+            keys.pop();
         }
     }
 
     /// [`Self::release_keys_down`], unless a macro is playing: the bridge
     /// then drops the keys, and they are released when it ends.
     fn release_keys_when_possible(&self) {
-        #[cfg(feature = "macros")]
-        if self.mac.play_ending {
-            return;
+        if !self.drops_keys() {
+            self.release_keys_down();
         }
-        self.release_keys_down();
+    }
+
+    /// Whether a macro is playing, so that the bridge drops keys.
+    fn drops_keys(&self) -> bool {
+        #[cfg(feature = "macros")]
+        return self.mac.play_ending;
+        #[cfg(not(feature = "macros"))]
+        false
     }
 
     /// Whether the read-only notice shows at `now`.
@@ -430,6 +452,7 @@ impl VncSession {
             blocked_input: Vec::new(),
             read_only_notice_until: 0.0,
             keys_down: Default::default(),
+            to_release: Default::default(),
             status: "Disconnected".into(),
         }
     }
@@ -638,6 +661,7 @@ impl OptiVncApp {
             blocked_input: Vec::new(),
             read_only_notice_until: 0.0,
             keys_down: Default::default(),
+            to_release: Default::default(),
             status: "Disconnected".into(),
         };
         let tls_policy = cc
@@ -2086,26 +2110,7 @@ impl OptiVncApp {
 
                 // ── Printable text ────────────────────────────────────────────
                 egui::Event::Text(ref text) if !text.is_empty() => {
-                    for ch in text.chars() {
-                        // Uppercase: hold Shift and send the *uppercase* keysym
-                        // (for 'A' that's XK_A 0x41). Embedded RFB servers map a
-                        // keysym straight to a glyph, so sending the lowercase
-                        // keysym + Shift yields 'a' — the separate Shift keysym is
-                        // ignored. The X keysym for an ASCII char equals its code
-                        // point; `from_char` knows the others.
-                        let sym = keysym::from_char(ch);
-                        if ch.is_uppercase() {
-                            self.send_key(keysym::SHIFT_L, true);
-                            self.send_key(sym, true);
-                            self.send_key(sym, false);
-                            self.send_key(keysym::SHIFT_L, false);
-                        } else {
-                            self.send_key(sym, true);
-                            self.send_key(sym, false);
-                        }
-                    }
-                    #[cfg(feature = "macros")]
-                    self.record_text(text);
+                    self.send_text(text);
                 }
 
                 // ── Special keys and modifier combos ──────────────────────────
@@ -2139,14 +2144,20 @@ impl OptiVncApp {
                             && !special
                             && let Some(egui::Event::Text(text)) = events.peek()
                         {
-                            let mut typed = text.chars();
-                            if let (Some(ch), None) = (typed.next(), typed.next())
-                                && !ch.eq_ignore_ascii_case(&char::from_u32(sym).unwrap_or(ch))
-                            {
-                                if cfg!(target_os = "macos") {
+                            // An accent key before it that does not go with
+                            // it comes first in the same text (Windows).
+                            let mut accent = text.clone();
+                            if let Some(ch) = accent.pop() {
+                                let same = ch.eq_ignore_ascii_case(&char::from_u32(sym).unwrap_or(ch));
+                                if cfg!(target_os = "macos") && !(same && accent.is_empty()) {
                                     continue;
                                 }
-                                sym = keysym::from_char(ch);
+                                if !accent.is_empty() {
+                                    self.send_text(&accent);
+                                }
+                                if !same {
+                                    sym = keysym::from_char(ch);
+                                }
                             }
                             events.next();
                         }
@@ -2196,6 +2207,30 @@ impl OptiVncApp {
                 _ => {}
             }
         }
+    }
+
+    /// Type `text` on the remote.
+    fn send_text(&mut self, text: &str) {
+        for ch in text.chars() {
+            // Uppercase: hold Shift and send the *uppercase* keysym
+            // (for 'A' that's XK_A 0x41). Embedded RFB servers map a
+            // keysym straight to a glyph, so sending the lowercase
+            // keysym + Shift yields 'a' — the separate Shift keysym is
+            // ignored. The X keysym for an ASCII char equals its code
+            // point; `from_char` knows the others.
+            let sym = keysym::from_char(ch);
+            if ch.is_uppercase() {
+                self.send_key(keysym::SHIFT_L, true);
+                self.send_key(sym, true);
+                self.send_key(sym, false);
+                self.send_key(keysym::SHIFT_L, false);
+            } else {
+                self.send_key(sym, true);
+                self.send_key(sym, false);
+            }
+        }
+        #[cfg(feature = "macros")]
+        self.record_text(text);
     }
 
     /// Forward a Ctrl+<key> chord to the remote: Ctrl_L down, key down/up, Ctrl_L up.
@@ -2786,6 +2821,9 @@ impl OptiVncApp {
             s.keyboard_live &= std::mem::take(&mut s.canvas_drawn);
             if !s.keyboard_live {
                 s.release_keys_when_possible();
+            }
+            if !s.drops_keys() {
+                s.send_releases();
             }
         }
         // Poll bridge events for ALL sessions, not just the visible one.

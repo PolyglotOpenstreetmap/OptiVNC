@@ -2,7 +2,7 @@
 //! session of a [`SessionManager`]. All bookkeeping stays in the manager;
 //! this only draws and reports what the user asked for.
 
-use egui::{Context, Ui, ViewportBuilder, ViewportCommand, ViewportId};
+use egui::{Context, Ui, ViewportBuilder, ViewportClass, ViewportCommand, ViewportId};
 
 use crate::session_manager::{Placement, SessionId, SessionManager};
 
@@ -68,7 +68,7 @@ pub fn show_detached<T>(
             .with_min_inner_size([480.0, 320.0]);
         let vp = viewport_id(namespace, id);
         let mut closed = false;
-        ctx.show_viewport_immediate(vp, builder, |ui, _class| {
+        ctx.show_viewport_immediate(vp, builder, |ui, class| {
             if raise {
                 ui.ctx().send_viewport_cmd_to(vp, ViewportCommand::Focus);
             }
@@ -76,7 +76,8 @@ pub fn show_detached<T>(
             if ui.ctx().input(|i| i.viewport().close_requested()) {
                 closed = true;
             }
-            if in_use(ui.ctx()) {
+            // Embedded windows all have the same input: it says nothing there.
+            if class != ViewportClass::EmbeddedWindow && in_use(ui.ctx()) {
                 out.focused = Some(id);
             }
         });
