@@ -7,11 +7,15 @@
 use std::collections::HashMap;
 use std::io::{ErrorKind, Write as _};
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use std::time::Duration;
 
 const FILE: &str = "app.ron";
 const GOOD_COPY: &str = "app.ron.bak";
 const DAMAGED: &str = "app.ron.damaged";
+
+/// Good copies that could not be set aside yet: not to be replaced.
+static TO_SET_ASIDE: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
 
 /// Whether the window library will be able to read this.
 fn usable(bytes: &[u8]) -> bool {
@@ -41,6 +45,11 @@ pub(crate) fn back_up(folder: &Path) {
     if !usable(&bytes) || std::fs::read(&copy).is_ok_and(|old| old == bytes) {
         return;
     }
+    let waiting = TO_SET_ASIDE.lock().unwrap().contains(&copy);
+    if waiting && let Err(error) = set_aside(&copy) {
+        tracing::warn!("no backup of the settings, to keep the older one: {error}");
+        return;
+    }
     if let Err(error) = write_whole(&copy, &bytes) {
         tracing::warn!("could not back up the settings: {error}");
     }
@@ -68,7 +77,7 @@ pub(crate) fn repair(folder: &Path) -> Option<String> {
                 let copy = folder.join(GOOD_COPY);
                 return Some(match std::fs::read(&copy) {
                     Ok(bytes) if usable(&bytes) => {
-                        format!("{note} The last good copy is {}.", set_aside(&copy).display())
+                        format!("{note} The last good copy is {}.", keep(&copy))
                     }
                     _ => note,
                 });
@@ -90,7 +99,7 @@ pub(crate) fn repair(folder: &Path) -> Option<String> {
         Some(Err(error)) => format!(
             "The settings file was damaged and the good copy could not be put back ({error}), so \
              OptiVNC starts with empty settings. The good copy is {}. {kept}",
-            set_aside(&copy).display()
+            keep(&copy)
         ),
         None => format!(
             "The settings file was damaged and there is no good copy, so OptiVNC starts with empty settings. {kept}"
@@ -98,16 +107,35 @@ pub(crate) fn repair(folder: &Path) -> Option<String> {
     })
 }
 
-/// Rename the good copy, so that a backup of the empty settings does not
-/// replace it. Returns where it is.
-fn set_aside(copy: &Path) -> PathBuf {
-    let free = (1..100)
-        .map(|n| copy.with_file_name(format!("{FILE}.good-{n}")))
-        .find(|path| !path.exists());
-    match free {
-        Some(path) if std::fs::rename(copy, &path).is_ok() => path,
-        _ => copy.to_path_buf(),
+/// Keep the good copy when the settings start empty. Returns where it is.
+fn keep(copy: &Path) -> String {
+    match set_aside(copy) {
+        Ok(path) => path.display().to_string(),
+        Err(error) => format!(
+            "{}, to be renamed to {FILE}.good-… once that is possible ({error})",
+            copy.display()
+        ),
     }
+}
+
+/// Rename the good copy, so that a backup of the empty settings does not
+/// replace it. When that fails, [`back_up`] tries again first.
+fn set_aside(copy: &Path) -> std::io::Result<PathBuf> {
+    let mut n = 1;
+    let path = loop {
+        let path = copy.with_file_name(format!("{FILE}.good-{n}"));
+        if !path.exists() {
+            break path;
+        }
+        n += 1;
+    };
+    let done = std::fs::rename(copy, &path);
+    let mut waiting = TO_SET_ASIDE.lock().unwrap();
+    waiting.retain(|other| other != copy);
+    if done.is_err() {
+        waiting.push(copy.to_path_buf());
+    }
+    done.map(|()| path)
 }
 
 #[cfg(test)]
@@ -175,6 +203,49 @@ mod tests {
         back_up(folder);
         assert_eq!(read(folder, GOOD_COPY).as_deref(), Some("{}"));
         assert_eq!(read(folder, "app.ron.good-1").as_deref(), Some(OLD));
+    }
+
+    #[test]
+    fn many_older_good_copies_do_not_cost_the_last_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path();
+        std::fs::write(folder.join(GOOD_COPY), OLD).unwrap();
+        for n in 1..100 {
+            std::fs::write(folder.join(format!("{FILE}.good-{n}")), "{}").unwrap();
+        }
+        std::fs::create_dir(folder.join(FILE)).unwrap();
+        let note = repair(folder).unwrap();
+        assert!(note.contains("good-100"), "{note}");
+        assert_eq!(read(folder, "app.ron.good-100").as_deref(), Some(OLD));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_good_copy_that_cannot_be_renamed_yet_is_not_lost() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path();
+        let allow = |mode| {
+            std::fs::set_permissions(folder, std::fs::Permissions::from_mode(mode)).unwrap()
+        };
+        std::fs::write(folder.join(GOOD_COPY), OLD).unwrap();
+        std::fs::create_dir(folder.join(FILE)).unwrap();
+        // Nothing in the folder can be renamed (unless root runs this).
+        allow(0o555);
+        let note = repair(folder);
+        allow(0o755);
+        assert!(note.unwrap().contains("good-"));
+        // The empty settings are saved, and backed up.
+        std::fs::remove_dir(folder.join(FILE)).unwrap();
+        std::fs::write(folder.join(FILE), "{}").unwrap();
+        back_up(folder);
+        assert_eq!(read(folder, "app.ron.good-1").as_deref(), Some(OLD));
+        assert_eq!(read(folder, GOOD_COPY).as_deref(), Some("{}"));
+        // From then on backups go as usual.
+        std::fs::write(folder.join(FILE), NEW).unwrap();
+        back_up(folder);
+        assert_eq!(read(folder, GOOD_COPY).as_deref(), Some(NEW));
+        assert!(!folder.join("app.ron.good-2").exists());
     }
 
     #[test]

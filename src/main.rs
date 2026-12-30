@@ -341,4 +341,27 @@ mod tests {
         assert!(result.is_err());
         assert_eq!(logins.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
+
+    /// Says why instead of offering a login, before any password is sent.
+    #[tokio::test]
+    async fn a_busy_server_is_tried_again() {
+        for version in [b"RFB 003.008\n", b"RFB 003.003\n"] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let server = tokio::spawn(async move {
+                for _ in 0..2 {
+                    let (mut s, _) = listener.accept().await.unwrap();
+                    s.write_all(version).await.unwrap();
+                    s.read_exact(&mut [0; 12]).await.unwrap();
+                    let none: &[u8] = if version[10] == b'8' { &[0] } else { &[0; 4] };
+                    s.write_all(none).await.unwrap();
+                    s.write_all(&[0, 0, 0, 4, b'b', b'u', b's', b'y']).await.unwrap();
+                }
+            });
+            let result = connect_with_retry("127.0.0.1", port, Some("pw"), TlsPolicy::Off, 1).await;
+            assert!(result.err().unwrap().to_string().contains("busy"));
+            let twice = tokio::time::timeout(Duration::from_secs(5), server).await;
+            twice.expect("was not tried again").unwrap();
+        }
+    }
 }

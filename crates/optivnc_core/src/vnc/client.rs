@@ -253,7 +253,7 @@ impl VncClient {
             // 3.7/3.8: server sends count + list
             let num = reader.read_u8().await?;
             if num == 0 {
-                return Err(VncError::AuthFailed(read_reason(&mut reader).await?));
+                return Err(VncError::Refused(read_reason(&mut reader).await?));
             }
             let mut types = vec![0u8; num as usize];
             reader.read_exact(&mut types).await?;
@@ -318,7 +318,7 @@ impl VncClient {
                 // First, because a server that has blocked this client for a
                 // while says so in 3.3, whatever version it speaks otherwise.
                 0 => {
-                    return Err(VncError::AuthFailed(read_reason(&mut reader).await?));
+                    return Err(VncError::Refused(read_reason(&mut reader).await?));
                 }
                 _ if tls_only => {
                     return Err(VncError::TlsError(
@@ -1012,7 +1012,7 @@ mod version_tests {
         let refused =
             VncClient::connect_with_policy("127.0.0.1", port, None, TlsPolicy::Require).await;
         assert!(
-            matches!(refused, Err(VncError::AuthFailed(m)) if m == "Too many security failures")
+            matches!(refused, Err(VncError::Refused(m)) if m == "Too many security failures")
         );
     }
 }

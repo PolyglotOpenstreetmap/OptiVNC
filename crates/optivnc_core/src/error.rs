@@ -8,6 +8,10 @@ pub enum VncError {
     Protocol(String),
     #[error("Authentication failed: {0}")]
     AuthFailed(String),
+    /// The server turned the connection down before any login, because it is
+    /// busy or blocks this client for a while: later it may not.
+    #[error("The server refused the connection: {0}")]
+    Refused(String),
     #[error("{}", unsupported_message(*.0))]
     UnsupportedSecurity(u8),
     #[error("Unsupported encoding: {0}")]
