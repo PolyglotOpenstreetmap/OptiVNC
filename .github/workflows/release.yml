@@ -12,10 +12,8 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
-  # The builds a release cannot go without. The others (macos-aarch64, whose
-  # hosted runners are often unavailable) are added when they build, and the
-  # draft is made without them when they do not.
-  REQUIRED_PLATFORMS: linux-x86_64 linux-aarch64 windows-x64 windows-arm64 macos-x86_64
+  # The builds a release cannot go without.
+  REQUIRED_PLATFORMS: linux-x86_64 linux-aarch64 windows-x64 windows-arm64
 
 jobs:
   build:
@@ -29,8 +27,6 @@ jobs:
           - { platform: linux-aarch64, os: ubuntu-22.04-arm, target: aarch64-unknown-linux-gnu }
           - { platform: windows-x64, os: windows-latest, target: x86_64-pc-windows-msvc }
           - { platform: windows-arm64, os: windows-11-arm, target: aarch64-pc-windows-msvc }
-          - { platform: macos-aarch64, os: macos-latest, target: aarch64-apple-darwin }
-          - { platform: macos-x86_64, os: macos-latest, target: x86_64-apple-darwin }
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v5
@@ -77,10 +73,6 @@ jobs:
           for platform in $REQUIRED_PLATFORMS; do
             ls optivnc-*-"$platform"[.-]* >/dev/null 2>&1 \
               || { echo "::error::No $platform build: not making the draft"; exit 1; }
-          done
-          for platform in macos-aarch64; do
-            ls optivnc-*-"$platform"[.-]* >/dev/null 2>&1 \
-              || echo "::warning::No $platform build: the draft goes without it"
           done
       - name: Checksums
         working-directory: dist
