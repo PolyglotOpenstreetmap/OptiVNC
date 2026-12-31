@@ -10,6 +10,7 @@ import 'package:optivnc_mobile/src/rust/api/sftp.dart';
 import 'package:optivnc_mobile/src/rust/frb_generated.dart';
 import 'package:optivnc_mobile/src/sftp/storage.dart';
 import 'package:optivnc_mobile/src/sftp/workspace.dart';
+import 'package:optivnc_mobile/src/vnc/storage.dart';
 
 import 'support.dart';
 
@@ -34,6 +35,7 @@ void main() {
     Directory('${documents.path}/OptiVNC').createSync();
     mockDocuments(documents);
     api.sftpPins.clear();
+    lastVncConnection.value = null;
   });
   tearDown(() => documents.deleteSync(recursive: true));
 
@@ -87,6 +89,18 @@ void main() {
     await settle(t);
     expect(find.text('new.txt'), findsOneWidget);
     expect(find.text('box:22'), findsOneWidget);
+  });
+
+  testWidgets('a VNC connection leaves an open session alone', (t) async {
+    saved();
+    api.sftp = (_, _) async => FakeSftp({});
+    await open(t);
+    await tap(t, connect);
+    lastVncConnection.value = VncHost('desk', 5900);
+    await settle(t);
+    await tap(t, find.byTooltip('Disconnect'));
+    final host = find.widgetWithText(TextField, 'Host');
+    expect(t.widget<TextField>(host).controller!.text, 'box');
   });
 
   testWidgets('connecting again keeps the remembered password', (t) async {

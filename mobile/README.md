@@ -59,8 +59,10 @@ a link is ignored.
 
 The folder button next to a saved VNC server, or **Files on this server** in
 the menu of an open session, starts here with that server filled in; the
-desktop stays connected. The SFTP tab also offers your saved VNC servers. If
-the VNC login has a username, its saved password is filled in too.
+desktop stays connected. After a VNC connection the SFTP tab is filled in for
+that server too, unless you typed another address there; it also offers your
+saved VNC servers. If the VNC login has a username, its saved password is
+filled in too.
 
 Connect to an SFTP server with its hostname, port, username, and password or
 SSH key.

@@ -311,6 +311,7 @@ class _VncConnectPageState extends State<VncConnectPage> {
 
   Future<void> _remember(VncHost host, String password, bool remember) async {
     _filled = host;
+    lastVncConnection.value = host;
     try {
       // Never replace a list that could not be read.
       final known = _hostsRead ? _hosts : await _storage.readHosts();

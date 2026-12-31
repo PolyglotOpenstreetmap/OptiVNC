@@ -76,6 +76,10 @@ class VncHost {
 /// The saved VNC servers, last used first, as the SFTP form offers them.
 final savedVncHosts = ValueNotifier<List<VncHost>>(const []);
 
+/// The latest VNC connection since the app started; the SFTP tab proposes its
+/// host.
+final lastVncConnection = ValueNotifier<VncHost?>(null);
+
 class VncStorage {
   const VncStorage();
 
