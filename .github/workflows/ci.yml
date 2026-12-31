@@ -198,3 +198,14 @@ jobs:
         run: |
           flutter pub get
           flutter build ios --release --no-codesign
+      - name: Package the app (unsigned; sign it before installing)
+        working-directory: mobile/build/ios/iphoneos
+        run: |
+          mkdir Payload
+          mv Runner.app Payload/
+          zip -qry optivnc-ios-unsigned.ipa Payload
+      - uses: actions/upload-artifact@v4
+        with:
+          name: optivnc-ios-unsigned-ipa
+          path: mobile/build/ios/iphoneos/optivnc-ios-unsigned.ipa
+          if-no-files-found: error
