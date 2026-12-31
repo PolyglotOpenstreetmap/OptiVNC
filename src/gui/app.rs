@@ -138,6 +138,8 @@ pub struct VncSession {
     last_pointer_sent: Option<(u16, u16)>,
     /// Where the mouse button now down (or just let go) was pressed.
     press_pos: Option<egui::Pos2>,
+    /// Where the remote pointer is while a drag holds the left button there.
+    drag_at: Option<(u16, u16)>,
 
     // ── Read-only ─────────────────────────────────────────────────────────────
     /// View only: mouse and keyboard input is not sent to the remote.
@@ -260,9 +262,22 @@ impl VncSession {
     /// rather than waited for when the bridge is behind (a stalled connection):
     /// there are so many that the window would freeze. False if it was not sent.
     fn send_move(&self, x: u16, y: u16) -> bool {
-        let cmd = VncCommand::Pointer { x, y, buttons: 0 };
+        let buttons = if self.drag_at.is_some() { button::LEFT } else { 0 };
+        let cmd = VncCommand::Pointer { x, y, buttons };
         !(self.read_only && cmd.is_remote_input())
             && self.bridge.as_ref().is_some_and(|b| b.cmd_tx.try_send(cmd).is_ok())
+    }
+
+    /// Let go of the left button a drag holds, also when read-only. If the
+    /// bridge has no room now, the next frame tries again.
+    fn end_drag(&mut self) {
+        let Some((x, y)) = self.drag_at else { return };
+        let release = VncCommand::Pointer { x, y, buttons: 0 };
+        let sent = self.bridge.as_ref().map(|b| b.cmd_tx.try_send(release));
+        if !matches!(sent, Some(Err(std::sync::mpsc::TrySendError::Full(_)))) {
+            self.drag_at = None;
+            self.last_pointer_sent = Some((x, y));
+        }
     }
 
     /// A click or key press the read-only session held back, at `now`
@@ -446,6 +461,7 @@ impl VncSession {
             last_frame: Vec::new(),
             last_pointer_sent: None,
             press_pos: None,
+            drag_at: None,
             #[cfg(feature = "macros")]
             mac: macro_ui::MacroState::default(),
             read_only: false,
@@ -653,6 +669,7 @@ impl OptiVncApp {
             last_frame: Vec::new(),
             last_pointer_sent: None,
             press_pos: None,
+            drag_at: None,
             #[cfg(feature = "macros")]
             mac: macro_ui::MacroState::default(),
             read_only: false,
@@ -1557,19 +1574,60 @@ impl OptiVncApp {
 
     fn handle_normal_input(&mut self, resp: &egui::Response, img: Rect) {
         // The first is only set while a button is involved.
-        let Some(pos) = resp.interact_pointer_pos().or_else(|| resp.hover_pos()) else {
+        let mut pos = resp.interact_pointer_pos().or_else(|| resp.hover_pos());
+        let (vnc_w, vnc_h) = (self.s.vnc_w, self.s.vnc_h);
+        if self.s.drag_at.is_some() {
+            // Past the edge the drag goes on along it, also outside the window,
+            // where the response has no position.
+            pos = pos.or_else(|| resp.ctx.pointer_interact_pos());
+            if let Some(pos) = pos
+                && !self.s.read_only
+                && (resp.dragged() || resp.drag_stopped())
+            {
+                self.s.drag_at = Some(screen_to_vnc(pos, img, vnc_w, vnc_h));
+            }
+            if self.s.read_only || !resp.dragged_by(egui::PointerButton::Primary) {
+                #[cfg(feature = "macros")]
+                let to = self.s.drag_at;
+                self.s.end_drag();
+                #[cfg(feature = "macros")]
+                if let (Some(to), None) = (to, self.s.drag_at) {
+                    self.record_drag(to);
+                }
+                return;
+            }
+        }
+        let Some(pos) = pos else {
             return;
         };
-        if !img.contains(pos) {
+        if !img.contains(pos) && self.s.drag_at.is_none() {
             return;
         }
 
-        let (vx, vy) = screen_to_vnc(pos, img, self.s.vnc_w, self.s.vnc_h);
+        let (vx, vy) = screen_to_vnc(pos, img, vnc_w, vnc_h);
 
-        if resp.is_pointer_button_down_on() {
+        if resp.is_pointer_button_down_on() && resp.ctx.input(|i| i.pointer.any_pressed()) {
             self.s.press_pos = resp.ctx.input(|i| i.pointer.press_origin());
         }
         let press = self.s.press_pos;
+        if let Some(press) = press
+            && self.s.drag_at.is_none()
+            && resp.dragged_by(egui::PointerButton::Primary)
+            && press.distance(pos) > 6.0
+        {
+            // One drag per press, also when read-only ends it early.
+            self.s.press_pos = None;
+            let (x, y) = screen_to_vnc(press, img, vnc_w, vnc_h);
+            let hold = VncCommand::Pointer { x, y, buttons: button::LEFT };
+            if self.s.send_cmd(hold).is_ok() {
+                self.s.drag_at = Some((vx, vy));
+                self.s.last_pointer_sent = Some((x, y));
+                #[cfg(feature = "macros")]
+                {
+                    self.s.mac.drag_from = (x, y);
+                }
+            }
+        }
         // A button held longer than egui's click limit is still a click when
         // the mouse stayed where it was.
         let slow_click = |button| {
@@ -1609,17 +1667,19 @@ impl OptiVncApp {
                 .ok();
             #[cfg(feature = "macros")]
             self.record_right_click(vx, vy);
+            // A long touch is a right click: moving on after it is no drag.
+            self.s.press_pos = None;
         }
         #[cfg(feature = "macros")]
         if resp.double_clicked() {
             self.record_double_click(vx, vy);
         }
-        // Move (no buttons). egui reports `hovered()` on every repaint (~60/s)
-        // even when the pointer hasn't moved, so gate on an actual position
+        // Move (a drag holds the left button). egui reports `hovered()` on
+        // every repaint (~60/s) even when the pointer hasn't moved, so gate on an actual position
         // change — otherwise a stationary mouse floods the link with
         // identical PointerEvents, and on a slow/high-latency link (e.g. the
         // cloud relay) that backlog delays real clicks/keys behind it.
-        if resp.hovered()
+        if (resp.hovered() || self.s.drag_at.is_some())
             && self.s.last_pointer_sent != Some((vx, vy))
             && self.s.send_move(vx, vy)
         {
@@ -2813,7 +2873,11 @@ impl OptiVncApp {
         // release of a key held there.
         for session in self.sessions.iter_mut() {
             let s = &mut session.state;
-            s.keyboard_live &= std::mem::take(&mut s.canvas_drawn);
+            let drawn = std::mem::take(&mut s.canvas_drawn);
+            if !drawn {
+                s.end_drag();
+            }
+            s.keyboard_live &= drawn;
             if !s.keyboard_live {
                 s.release_keys_when_possible();
             }

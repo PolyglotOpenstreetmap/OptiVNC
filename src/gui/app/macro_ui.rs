@@ -315,6 +315,8 @@ pub(super) struct MacroState {
     // ── Interaction mode ──────────────────────────────────────────────────────
     mode: Mode,
     drag: Option<DragState>,
+    /// Where the left button went down for the drag on the remote.
+    pub(super) drag_from: (u16, u16),
     // ── Label dialog ──────────────────────────────────────────────────────────
     pending_region: Option<(u16, u16, u16, u16)>,
     /// The size of the remote screen `pending_region` was drawn on.
@@ -390,6 +392,7 @@ impl Default for MacroState {
             playing_step: None,
             mode: Mode::Normal,
             drag: None,
+            drag_from: (0, 0),
             pending_region: None,
             pending_size: (0, 0),
             pending_label: String::new(),
@@ -1277,6 +1280,13 @@ impl OptiVncApp {
             if self.s.mac.recording && !self.s.read_only {
                 self.push_recorded_step(MacroStep::RightClick { x: vx, y: vy });
             }
+    }
+
+    pub(super) fn record_drag(&mut self, (to_x, to_y): (u16, u16)) {
+        if self.s.mac.recording && !self.s.read_only {
+            let (from_x, from_y) = self.s.mac.drag_from;
+            self.push_recorded_step(MacroStep::Drag { from_x, from_y, to_x, to_y });
+        }
     }
 
     pub(super) fn record_double_click(&mut self, vx: u16, vy: u16) {

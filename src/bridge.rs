@@ -74,11 +74,6 @@ impl VncCommand {
             VncCommand::Pointer { .. } | VncCommand::Key { .. } | VncCommand::TypeText { .. }
         )
     }
-
-    /// Whether this moves the pointer with no button down.
-    fn only_moves_pointer(&self) -> bool {
-        matches!(self, VncCommand::Pointer { buttons: 0, .. })
-    }
 }
 
 // ── Events: VNC thread → UI ──────────────────────────────────────────────────
@@ -278,6 +273,8 @@ async fn bridge_loop(mut cmd_rx: mpsc::Receiver<VncCommand>, event_tx: EventTx) 
     let mut awaiting = false;
     // When we last wrote anything to the server (see `KEEPALIVE_INTERVAL`).
     let mut last_sent = Instant::now();
+    // The mouse buttons last sent: a pointer command that keeps them is a move.
+    let mut held = 0;
 
     loop {
         // Drain all pending commands before polling the framebuffer
@@ -291,7 +288,12 @@ async fn bridge_loop(mut cmd_rx: mpsc::Receiver<VncCommand>, event_tx: EventTx) 
                     return;
                 }
             };
-            let only_moves = cmd.only_moves_pointer();
+            let only_moves = match cmd {
+                VncCommand::Pointer { buttons, .. } => {
+                    std::mem::replace(&mut held, buttons) == buttons
+                }
+                _ => false,
+            };
             handle_command(cmd, &mut client, &event_tx, &mut cmd_rx).await;
             // Moves come many per second: the outstanding request answers what
             // they change, and one more for each would flood a slow server.
@@ -671,6 +673,16 @@ mod event_tx_tests {
 
     #[test]
     fn moving_the_mouse_does_not_ask_for_a_picture_each_time() {
+        moves_ask_for_few_pictures(0, 3);
+    }
+
+    #[test]
+    fn dragging_does_not_ask_for_a_picture_each_time() {
+        // One more than for moves: pressing the button is input.
+        moves_ask_for_few_pictures(crate::input::button::LEFT, 4);
+    }
+
+    fn moves_ask_for_few_pictures(buttons: u8, most: usize) {
         let (port, counts) = quiet_server();
         let bridge = Bridge::spawn();
         let connect = VncCommand::Connect {
@@ -682,7 +694,7 @@ mod event_tx_tests {
         };
         bridge.cmd_tx.send(connect).unwrap();
         for x in 0..20 {
-            bridge.cmd_tx.send(VncCommand::Pointer { x, y: 0, buttons: 0 }).unwrap();
+            bridge.cmd_tx.send(VncCommand::Pointer { x, y: 0, buttons }).unwrap();
             std::thread::sleep(Duration::from_millis(40));
         }
         let end = Instant::now() + Duration::from_secs(5);
@@ -692,7 +704,7 @@ mod event_tx_tests {
         let (requests, moves) = *counts.lock().unwrap();
         assert_eq!(moves, 20);
         // The whole picture, the changes to it, and one after connecting.
-        assert!(requests <= 3, "{requests} requests");
+        assert!(requests <= most, "{requests} requests");
     }
 
     #[test]
