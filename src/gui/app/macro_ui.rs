@@ -1283,7 +1283,8 @@ impl OptiVncApp {
     }
 
     pub(super) fn record_drag(&mut self, (to_x, to_y): (u16, u16)) {
-        if self.s.mac.recording && !self.s.read_only {
+        // Also when read-only ended it: the drag was made.
+        if self.s.mac.recording {
             let (from_x, from_y) = self.s.mac.drag_from;
             self.push_recorded_step(MacroStep::Drag { from_x, from_y, to_x, to_y });
         }

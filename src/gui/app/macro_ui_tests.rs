@@ -439,6 +439,22 @@ fn a_drag_is_recorded_as_one_step() {
 }
 
 #[test]
+fn no_drag_starts_while_a_macro_plays() {
+    let mut r = rig(vec![]);
+    r.state(|s| s.mac.play_ending = true);
+    let (from, to) = (r.at(0.25, 0.25), r.at(0.5, 0.5));
+    r.frame(vec![Event::PointerMoved(from)]);
+    r.frame(vec![Event::PointerButton {
+        pos: from,
+        button: egui::PointerButton::Primary,
+        pressed: true,
+        modifiers: Modifiers::NONE,
+    }]);
+    let all = r.frame(vec![Event::PointerMoved(to)]);
+    assert!(!all.iter().any(|c| c.ends_with(" 1")), "{all:?}");
+}
+
+#[test]
 fn a_double_click_is_recorded_as_one_step() {
     let mut r = rig(vec![]);
     press(&mut r, "● Record");
