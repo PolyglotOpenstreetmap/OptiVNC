@@ -553,6 +553,45 @@ fn a_drag_that_starts_next_to_the_screen_is_not_sent() {
     all.extend(r.frame(vec![left(to, false)]));
     assert!(!all.iter().any(|c| c.ends_with(" 1")), "{all:?}");
 }
+fn wheel(unit: egui::MouseWheelUnit, y: f32) -> Event {
+    Event::MouseWheel {
+        unit,
+        delta: vec2(0.0, y),
+        phase: egui::TouchPhase::Move,
+        source: egui::MouseWheelSource::Wheel,
+        modifiers: Modifiers::NONE,
+    }
+}
+#[test]
+fn the_wheel_scrolls_the_remote() {
+    use egui::MouseWheelUnit::{Line, Point};
+    let mut r = Rig::new(true);
+    let p = r.at(0.5, 0.5);
+    r.frame(vec![Event::PointerMoved(p)]);
+    r.frame(vec![]);
+    let (up, down, off) = ("mouse 400,300 8", "mouse 400,300 16", "mouse 400,300 0");
+    assert_eq!(r.frame(vec![wheel(Line, 1.0)]), [up, off]);
+    assert_eq!(r.frame(vec![wheel(Line, -2.0)]), [down, off, down, off]);
+    // The small steps of a touchpad add up.
+    assert_eq!(r.frame(vec![wheel(Point, -25.0)]), Vec::<String>::new());
+    assert_eq!(r.frame(vec![wheel(Point, -25.0)]), [down, off]);
+    r.state(|s| s.set_read_only(true));
+    assert_eq!(r.frame(vec![wheel(Line, 1.0)]), Vec::<String>::new());
+}
+#[test]
+fn the_wheel_keeps_a_drag_held_and_stays_here_next_to_the_screen() {
+    let mut r = Rig::new(true);
+    start_drag(&mut r);
+    let turn = wheel(egui::MouseWheelUnit::Line, -1.0);
+    assert_eq!(
+        r.frame(vec![turn.clone()]),
+        ["mouse 400,300 17", "mouse 400,300 1"]
+    );
+    let beside = r.at(0.5, 0.0) - vec2(0.0, 14.0);
+    r.frame(vec![left(r.at(0.5, 0.5), false)]);
+    r.frame(vec![Event::PointerMoved(beside)]);
+    assert_eq!(r.frame(vec![turn]), Vec::<String>::new());
+}
 #[test]
 fn a_drag_goes_on_when_the_mouse_leaves_the_window() {
     let mut r = Rig::new(true);

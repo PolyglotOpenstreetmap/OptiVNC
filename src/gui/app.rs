@@ -140,6 +140,9 @@ pub struct VncSession {
     press_pos: Option<egui::Pos2>,
     /// Where the remote pointer is while a drag holds the left button there.
     drag_at: Option<(u16, u16)>,
+    /// How far the wheel has turned (in steps, up is positive) since the last
+    /// step that was sent: a touchpad turns it a little at a time.
+    wheel: f32,
 
     // ── Read-only ─────────────────────────────────────────────────────────────
     /// View only: mouse and keyboard input is not sent to the remote.
@@ -159,6 +162,9 @@ pub struct VncSession {
     status: String,
 
 }
+
+/// How far a touchpad scrolls (in points) for one step of the wheel.
+const WHEEL_STEP_POINTS: f32 = 40.0;
 
 /// Clicks and key presses on a read-only session this close together (in
 /// seconds) count as the user trying to control it.
@@ -262,10 +268,49 @@ impl VncSession {
     /// rather than waited for when the bridge is behind (a stalled connection):
     /// there are so many that the window would freeze. False if it was not sent.
     fn send_move(&self, x: u16, y: u16) -> bool {
-        let buttons = if self.drag_at.is_some() { button::LEFT } else { 0 };
+        self.send_move_with(x, y, 0)
+    }
+
+    /// [`Self::send_move`] with these buttons down, besides that of a drag.
+    fn send_move_with(&self, x: u16, y: u16, buttons: u8) -> bool {
+        let buttons = buttons | if self.drag_at.is_some() { button::LEFT } else { 0 };
         let cmd = VncCommand::Pointer { x, y, buttons };
         !(self.read_only && cmd.is_remote_input())
             && self.bridge.as_ref().is_some_and(|b| b.cmd_tx.try_send(cmd).is_ok())
+    }
+
+    /// Send the wheel steps of this frame, each a press and release of a
+    /// button. Like moves, they are dropped when the bridge is behind.
+    fn send_wheel(&mut self, ctx: &egui::Context, (x, y): (u16, u16)) {
+        let turned: f32 = ctx.input(|i| {
+            i.events
+                .iter()
+                .map(|event| match event {
+                    egui::Event::MouseWheel { unit: egui::MouseWheelUnit::Point, delta, .. } => {
+                        delta.y / WHEEL_STEP_POINTS
+                    }
+                    egui::Event::MouseWheel { delta, .. } => delta.y,
+                    _ => 0.0,
+                })
+                .sum()
+        });
+        if turned * self.wheel < 0.0 {
+            self.wheel = 0.0;
+        }
+        self.wheel += turned;
+        let steps = self.wheel.trunc();
+        self.wheel -= steps;
+        let button = if steps > 0.0 { button::SCROLL_UP } else { button::SCROLL_DOWN };
+        for _ in 0..steps.abs() as u32 {
+            if !self.send_move_with(x, y, button) {
+                return;
+            }
+            if !self.send_move(x, y) {
+                // The next frame's move lets go of it.
+                self.last_pointer_sent = None;
+                return;
+            }
+        }
     }
 
     /// Let go of the left button a drag holds, also when read-only. If the
@@ -462,6 +507,7 @@ impl VncSession {
             last_pointer_sent: None,
             press_pos: None,
             drag_at: None,
+            wheel: 0.0,
             #[cfg(feature = "macros")]
             mac: macro_ui::MacroState::default(),
             read_only: false,
@@ -670,6 +716,7 @@ impl OptiVncApp {
             last_pointer_sent: None,
             press_pos: None,
             drag_at: None,
+            wheel: 0.0,
             #[cfg(feature = "macros")]
             mac: macro_ui::MacroState::default(),
             read_only: false,
@@ -1629,8 +1676,11 @@ impl OptiVncApp {
                 if self.s.drag_at.is_none() {
                     self.record_drag(at);
                 }
-            } else if self.s.last_pointer_sent != Some(at) && self.s.send_move(at.0, at.1) {
-                self.s.last_pointer_sent = Some(at);
+            } else {
+                if self.s.last_pointer_sent != Some(at) && self.s.send_move(at.0, at.1) {
+                    self.s.last_pointer_sent = Some(at);
+                }
+                self.s.send_wheel(&resp.ctx, at);
             }
             return;
         }
@@ -1701,6 +1751,9 @@ impl OptiVncApp {
             && self.s.send_move(vx, vy)
         {
             self.s.last_pointer_sent = Some((vx, vy));
+        }
+        if resp.hovered() {
+            self.s.send_wheel(&resp.ctx, (vx, vy));
         }
     }
 
