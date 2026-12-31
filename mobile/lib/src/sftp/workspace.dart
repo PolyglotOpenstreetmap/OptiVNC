@@ -8,6 +8,7 @@ import 'package:flutter/material.dart';
 import 'package:path/path.dart' as p;
 import 'package:share_plus/share_plus.dart';
 
+import '../port_field.dart';
 import '../rust/api/sftp.dart';
 import '../secure_store.dart';
 import '../vnc/storage.dart';
@@ -845,16 +846,10 @@ class _SftpWorkspaceState extends State<SftpWorkspace> {
                         ),
                       ),
                       const SizedBox(width: 12),
-                      SizedBox(
-                        width: 90,
-                        child: TextField(
-                          controller: _port,
-                          enabled: !_busy,
-                          onChanged: (_) => _addressEdited(),
-                          keyboardType: TextInputType.number,
-                          textInputAction: TextInputAction.next,
-                          decoration: const InputDecoration(labelText: 'Port'),
-                        ),
+                      PortField(
+                        controller: _port,
+                        enabled: !_busy,
+                        onChanged: (_) => _addressEdited(),
                       ),
                     ],
                   ),
