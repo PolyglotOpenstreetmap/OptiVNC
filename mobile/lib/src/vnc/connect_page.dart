@@ -5,6 +5,7 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 
 import '../platform.dart';
+import '../port_field.dart';
 import '../rust/api.dart';
 import '../sftp/workspace.dart';
 import 'address.dart';
@@ -311,6 +312,7 @@ class _VncConnectPageState extends State<VncConnectPage> {
 
   Future<void> _remember(VncHost host, String password, bool remember) async {
     _filled = host;
+    lastVncConnection.value = host;
     try {
       // Never replace a list that could not be read.
       final known = _hostsRead ? _hosts : await _storage.readHosts();
@@ -580,16 +582,10 @@ class _VncConnectPageState extends State<VncConnectPage> {
                 ),
               ),
               const SizedBox(width: 12),
-              SizedBox(
-                width: 90,
-                child: TextField(
-                  controller: _port,
-                  enabled: !_busy,
-                  onChanged: (_) => _addressEdited(),
-                  keyboardType: TextInputType.number,
-                  textInputAction: TextInputAction.next,
-                  decoration: const InputDecoration(labelText: 'Port'),
-                ),
+              PortField(
+                controller: _port,
+                enabled: !_busy,
+                onChanged: (_) => _addressEdited(),
               ),
             ],
           ),

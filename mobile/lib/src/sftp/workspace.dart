@@ -8,6 +8,7 @@ import 'package:flutter/material.dart';
 import 'package:path/path.dart' as p;
 import 'package:share_plus/share_plus.dart';
 
+import '../port_field.dart';
 import '../rust/api/sftp.dart';
 import '../secure_store.dart';
 import '../vnc/storage.dart';
@@ -64,6 +65,7 @@ class _SftpWorkspaceState extends State<SftpWorkspace> {
   void initState() {
     super.initState();
     _savedKey.addListener(_onKey);
+    if (widget.host == null) lastVncConnection.addListener(_onVncConnection);
     unawaited(
       _run('Loading saved connection', () async {
         await _loadKey();
@@ -86,6 +88,7 @@ class _SftpWorkspaceState extends State<SftpWorkspace> {
   @override
   void dispose() {
     _savedKey.removeListener(_onKey);
+    lastVncConnection.removeListener(_onVncConnection);
     _host.dispose();
     _port.dispose();
     _user.dispose();
@@ -96,6 +99,18 @@ class _SftpWorkspaceState extends State<SftpWorkspace> {
   }
 
   void _onKey() => _update(() {});
+
+  /// Propose the host of a new VNC connection, but leave an open session and
+  /// an address the user typed alone.
+  void _onVncConnection() {
+    final host = lastVncConnection.value;
+    final current = _host.text.trim().toLowerCase();
+    final typed = _filled == null && current.isNotEmpty;
+    if (host == null || _session != null || typed || current == host.host) {
+      return;
+    }
+    unawaited(_run('Filling in the server', () => _fillFrom(host)));
+  }
 
   Future<void> _loadKey() async {
     if (_key != null) return;
@@ -831,16 +846,10 @@ class _SftpWorkspaceState extends State<SftpWorkspace> {
                         ),
                       ),
                       const SizedBox(width: 12),
-                      SizedBox(
-                        width: 90,
-                        child: TextField(
-                          controller: _port,
-                          enabled: !_busy,
-                          onChanged: (_) => _addressEdited(),
-                          keyboardType: TextInputType.number,
-                          textInputAction: TextInputAction.next,
-                          decoration: const InputDecoration(labelText: 'Port'),
-                        ),
+                      PortField(
+                        controller: _port,
+                        enabled: !_busy,
+                        onChanged: (_) => _addressEdited(),
                       ),
                     ],
                   ),

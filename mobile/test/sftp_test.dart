@@ -25,6 +25,7 @@ void main() {
       plain.passwordKey: 'vnc-only',
     });
     savedVncHosts.value = [pi, plain];
+    lastVncConnection.value = null;
   });
 
   testWidgets('opens filled in for a VNC server', (tester) async {
@@ -40,6 +41,27 @@ void main() {
     // A password without a user name only opens the VNC server.
     await tester.tap(find.text('box'));
     expect(await form(tester), ['box', '22', '', '']);
+  });
+
+  testWidgets('the SFTP tab proposes the host of a VNC connection', (
+    tester,
+  ) async {
+    await tester.pumpWidget(const MaterialApp(home: SftpWorkspace()));
+    await tester.pumpAndSettle();
+    lastVncConnection.value = pi;
+    expect(await form(tester), ['192.0.2.1', '22', 'pi', 'account']);
+    lastVncConnection.value = plain;
+    expect(await form(tester), ['box', '22', '', '']);
+  });
+
+  testWidgets('a VNC connection does not replace a typed address', (
+    tester,
+  ) async {
+    await tester.pumpWidget(const MaterialApp(home: SftpWorkspace()));
+    await tester.pumpAndSettle();
+    await tester.enterText(find.widgetWithText(TextField, 'Host'), 'mine');
+    lastVncConnection.value = pi;
+    expect(await form(tester), ['mine', '22', '', '']);
   });
 
   testWidgets('offers to create or import a key', (tester) async {

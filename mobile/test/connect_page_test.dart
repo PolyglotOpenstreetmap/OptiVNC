@@ -6,6 +6,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:optivnc_mobile/src/home.dart';
 import 'package:optivnc_mobile/src/rust/api.dart';
 import 'package:optivnc_mobile/src/rust/frb_generated.dart';
+import 'package:optivnc_mobile/src/sftp/workspace.dart';
 import 'package:optivnc_mobile/src/vnc/address.dart';
 import 'package:optivnc_mobile/src/vnc/connect_page.dart';
 import 'package:optivnc_mobile/src/vnc/storage.dart';
@@ -22,6 +23,7 @@ void main() {
     api.forgotten.clear();
     api.canForget = true;
     savedVncHosts.value = const [];
+    lastVncConnection.value = null;
     awake = mockApp();
     final view =
         TestWidgetsFlutterBinding.instance.platformDispatcher.views.first;
@@ -287,6 +289,21 @@ void main() {
       find.textContaining('no usable address').hitTestable(),
       findsOneWidget,
     );
+  });
+
+  testWidgets('after a VNC connection the SFTP tab has its host', (t) async {
+    Store({});
+    api.vnc = (_, _) async => FakeVnc();
+    await t.pumpWidget(const MaterialApp(home: Home()));
+    await t.pumpAndSettle();
+    await t.enterText(find.widgetWithText(TextField, 'Host'), 'box');
+    await connect(t);
+    final host = find.descendant(
+      of: find.byType(SftpWorkspace, skipOffstage: false),
+      matching: find.widgetWithText(TextField, 'Host', skipOffstage: false),
+      skipOffstage: false,
+    );
+    expect(t.widget<TextField>(host).controller!.text, 'box');
   });
 
   testWidgets('a damaged list of servers does not stop saving', (t) async {
