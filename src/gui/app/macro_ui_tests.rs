@@ -413,6 +413,48 @@ fn click_twice(r: &mut Rig, x: f32, y: f32) {
 }
 
 #[test]
+fn a_drag_is_recorded_as_one_step() {
+    let mut r = rig(vec![]);
+    press(&mut r, "● Record");
+    let (from, to) = (r.at(0.25, 0.25), r.at(0.5, 0.5));
+    let button = |pos, pressed| Event::PointerButton {
+        pos,
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: Modifiers::NONE,
+    };
+    r.frame(vec![Event::PointerMoved(from)]);
+    r.frame(vec![button(from, true)]);
+    r.frame(vec![Event::PointerMoved(to)]);
+    r.frame(vec![button(to, false)]);
+    settle(&mut r);
+    let steps = steps(&mut r);
+    assert!(
+        matches!(
+            steps[..],
+            [MacroStep::Drag { from_x: 200, from_y: 150, to_x: 400, to_y: 300 }]
+        ),
+        "{steps:?}"
+    );
+}
+
+#[test]
+fn no_drag_starts_while_a_macro_plays() {
+    let mut r = rig(vec![]);
+    r.state(|s| s.mac.play_ending = true);
+    let (from, to) = (r.at(0.25, 0.25), r.at(0.5, 0.5));
+    r.frame(vec![Event::PointerMoved(from)]);
+    r.frame(vec![Event::PointerButton {
+        pos: from,
+        button: egui::PointerButton::Primary,
+        pressed: true,
+        modifiers: Modifiers::NONE,
+    }]);
+    let all = r.frame(vec![Event::PointerMoved(to)]);
+    assert!(!all.iter().any(|c| c.ends_with(" 1")), "{all:?}");
+}
+
+#[test]
 fn a_double_click_is_recorded_as_one_step() {
     let mut r = rig(vec![]);
     press(&mut r, "● Record");

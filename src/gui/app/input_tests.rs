@@ -440,22 +440,168 @@ fn a_slow_click_is_a_click() {
     let all = r.click(p, 1.0);
     assert!(all.contains(&"mouse 400,300 1".to_string()), "{all:?}");
 }
-#[test]
-fn a_drag_is_still_no_click() {
-    let mut r = Rig::new(true);
-    let (from, to) = (r.at(0.2, 0.2), r.at(0.6, 0.6));
-    let button = |pos, pressed| Event::PointerButton {
+/// Hold the left button at (0.25, 0.25) of the screen and move by 0.25.
+fn start_drag(r: &mut Rig) -> Vec<String> {
+    let (from, to) = (r.at(0.25, 0.25), r.at(0.5, 0.5));
+    let mut all = r.frame(vec![Event::PointerMoved(from)]);
+    all.extend(r.frame(vec![left(from, true)]));
+    all.extend(r.frame(vec![Event::PointerMoved(to)]));
+    all
+}
+fn left(pos: Pos2, pressed: bool) -> Event {
+    Event::PointerButton {
         pos,
         button: PointerButton::Primary,
         pressed,
         modifiers: Modifiers::NONE,
-    };
-    let mut all = r.frame(vec![Event::PointerMoved(from), button(from, true)]);
-    all.extend(r.frame(vec![Event::PointerMoved(to)]));
-    r.time += 1.0;
-    all.extend(r.frame(vec![button(to, false)]));
+    }
+}
+#[test]
+fn a_drag_holds_the_left_button_where_it_was_pressed_until_it_is_let_go() {
+    let mut r = Rig::new(true);
+    let mut all = start_drag(&mut r);
+    // Past the edge of the screen it goes on along that edge.
+    let outside = r.at(1.0, 0.5) + vec2(5.0, 0.0);
+    all.extend(r.frame(vec![Event::PointerMoved(outside)]));
+    all.extend(r.frame(vec![left(outside, false)]));
     all.extend(r.frame(vec![]));
+    assert_eq!(
+        all,
+        [
+            "mouse 200,150 0",
+            "mouse 200,150 1",
+            "mouse 400,300 1",
+            "mouse 799,300 1",
+            "mouse 799,300 0"
+        ]
+    );
+}
+#[test]
+fn a_held_button_that_moves_later_still_drags() {
+    let mut r = Rig::new(true);
+    let (from, to) = (r.at(0.25, 0.25), r.at(0.5, 0.5));
+    r.frame(vec![Event::PointerMoved(from)]);
+    r.frame(vec![left(from, true)]);
+    r.time += 1.0;
+    assert_eq!(r.frame(vec![]), Vec::<String>::new());
+    let mut all = r.frame(vec![Event::PointerMoved(to)]);
+    all.extend(r.frame(vec![left(to, false)]));
+    all.extend(r.frame(vec![]));
+    assert_eq!(all, ["mouse 200,150 1", "mouse 400,300 1", "mouse 400,300 0"]);
+}
+#[test]
+fn read_only_lets_go_of_a_drag_and_starts_none() {
+    let mut r = Rig::new(true);
+    start_drag(&mut r);
+    r.state(|s| s.set_read_only(true));
+    let mut all = r.frame(vec![]);
+    let to = r.at(0.7, 0.7);
+    all.extend(r.frame(vec![Event::PointerMoved(to)]));
+    all.extend(r.frame(vec![left(to, false)]));
+    assert_eq!(all, ["mouse 400,300 0"]);
+    assert_eq!(start_drag(&mut r), Vec::<String>::new());
+}
+#[test]
+fn escape_and_other_buttons_do_not_let_go_of_a_drag() {
+    let mut r = Rig::new(true);
+    start_drag(&mut r);
+    let at = r.at(0.5, 0.5);
+    let right = |pressed| Event::PointerButton {
+        pos: at,
+        button: PointerButton::Secondary,
+        pressed,
+        modifiers: Modifiers::NONE,
+    };
+    let mut all = r.frame(vec![key(Key::Escape, true, Modifiers::NONE)]);
+    all.extend(r.frame(vec![key(Key::Escape, false, Modifiers::NONE)]));
+    all.extend(r.frame(vec![right(true)]));
+    all.extend(r.frame(vec![right(false)]));
+    all.extend(r.frame(vec![]));
+    assert_eq!(all, ["+0xff1b", "-0xff1b"]);
+    let mut all = r.frame(vec![left(at, false)]);
+    all.extend(r.frame(vec![]));
+    assert_eq!(all, ["mouse 400,300 0"]);
+}
+#[test]
+fn a_drag_can_start_at_the_edge_and_be_over_in_one_frame() {
+    let mut r = Rig::new(true);
+    let from = r.at(1.0, 0.5) - vec2(3.0, 0.0);
+    let outside = from + vec2(12.0, 0.0);
+    r.frame(vec![Event::PointerMoved(from)]);
+    r.frame(vec![left(from, true)]);
+    let all = r.frame(vec![Event::PointerMoved(outside)]);
+    assert!(all[0].ends_with(",300 1"), "{all:?}");
+    assert_eq!(r.frame(vec![left(outside, false)]), ["mouse 799,300 0"]);
+
+    let (from, to) = (r.at(0.25, 0.25), r.at(0.5, 0.5));
+    r.frame(vec![Event::PointerMoved(from)]);
+    r.frame(vec![left(from, true)]);
+    let mut all = r.frame(vec![Event::PointerMoved(to), left(to, false)]);
+    all.extend(r.frame(vec![]));
+    assert_eq!(all, ["mouse 200,150 1", "mouse 400,300 0"]);
+}
+#[test]
+fn a_drag_that_starts_next_to_the_screen_is_not_sent() {
+    let mut r = Rig::new(true);
+    let p = r.at(0.25, 0.25);
+    r.click(p, 0.0);
+    let beside = r.at(0.5, 0.0) - vec2(0.0, 14.0);
+    let to = r.at(0.5, 0.5);
+    let mut all = r.frame(vec![Event::PointerMoved(beside)]);
+    all.extend(r.frame(vec![left(beside, true)]));
+    all.extend(r.frame(vec![Event::PointerMoved(to)]));
+    all.extend(r.frame(vec![left(to, false)]));
     assert!(!all.iter().any(|c| c.ends_with(" 1")), "{all:?}");
+}
+fn wheel(unit: egui::MouseWheelUnit, y: f32) -> Event {
+    Event::MouseWheel {
+        unit,
+        delta: vec2(0.0, y),
+        phase: egui::TouchPhase::Move,
+        source: egui::MouseWheelSource::Wheel,
+        modifiers: Modifiers::NONE,
+    }
+}
+#[test]
+fn the_wheel_scrolls_the_remote() {
+    use egui::MouseWheelUnit::{Line, Point};
+    let mut r = Rig::new(true);
+    let p = r.at(0.5, 0.5);
+    r.frame(vec![Event::PointerMoved(p)]);
+    r.frame(vec![]);
+    let (up, down, off) = ("mouse 400,300 8", "mouse 400,300 16", "mouse 400,300 0");
+    assert_eq!(r.frame(vec![wheel(Line, 1.0)]), [up, off]);
+    assert_eq!(r.frame(vec![wheel(Line, -2.0)]), [down, off, down, off]);
+    // The small steps of a touchpad add up.
+    assert_eq!(r.frame(vec![wheel(Point, -25.0)]), Vec::<String>::new());
+    assert_eq!(r.frame(vec![wheel(Point, -25.0)]), [down, off]);
+    r.state(|s| s.set_read_only(true));
+    assert_eq!(r.frame(vec![wheel(Line, 1.0)]), Vec::<String>::new());
+}
+#[test]
+fn the_wheel_keeps_a_drag_held_and_stays_here_next_to_the_screen() {
+    let mut r = Rig::new(true);
+    start_drag(&mut r);
+    let turn = wheel(egui::MouseWheelUnit::Line, -1.0);
+    assert_eq!(
+        r.frame(vec![turn.clone()]),
+        ["mouse 400,300 17", "mouse 400,300 1"]
+    );
+    let beside = r.at(0.5, 0.0) - vec2(0.0, 14.0);
+    r.frame(vec![left(r.at(0.5, 0.5), false)]);
+    r.frame(vec![Event::PointerMoved(beside)]);
+    assert_eq!(r.frame(vec![turn]), Vec::<String>::new());
+}
+#[test]
+fn a_drag_goes_on_when_the_mouse_leaves_the_window() {
+    let mut r = Rig::new(true);
+    start_drag(&mut r);
+    let outside = r.at(0.5, 0.5) - vec2(0.0, 900.0);
+    let mut all = r.frame(vec![Event::PointerGone]);
+    all.extend(r.frame(vec![Event::PointerMoved(outside)]));
+    all.extend(r.frame(vec![left(outside, false)]));
+    all.extend(r.frame(vec![]));
+    assert_eq!(all, ["mouse 400,0 1", "mouse 400,0 0"]);
 }
 #[test]
 fn another_host_does_not_keep_the_vnc_file_of_the_last_one() {
